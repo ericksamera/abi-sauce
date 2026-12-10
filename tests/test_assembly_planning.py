@@ -73,7 +73,7 @@ def test_sample_underscore_primer_names_group_by_what_comes_before() -> None:
     assert primer_stem("TBG-27") is None
 
 
-def test_samples_from_file_names_drop_the_primer_well_and_run_date() -> None:
+def test_samples_from_file_names_are_what_comes_before_the_primer() -> None:
     files = [
         "TBG-MG3_27-F_Zymo_G2_20220712.ab1",
         "TBG-MG3_1492-R_Zymo_G3_20220712.ab1",
@@ -88,12 +88,13 @@ def test_samples_from_file_names_drop_the_primer_well_and_run_date() -> None:
         "x_Water_A2_20220712.ab1",
     ]
     assert guess_samples_from_files(files) == {
-        # Each condition (kit, additive) is its own template.
-        "TBG-MG3_27-F_Zymo_G2_20220712.ab1": "TBG-MG3_Zymo",
-        "TBG-MG3_1492-R_Zymo_G3_20220712.ab1": "TBG-MG3_Zymo",
-        "TBG-MG3_27-F_with-Betaine_A1_20220714.ab1": "TBG-MG3_with-Betaine",
-        "TBG-MG3_1492-R_with-Betaine_A2_20220714.ab1": "TBG-MG3_with-Betaine",
-        "TBG-MG4_27-F_Norgen_B1_20220712.ab1": "TBG-MG4_Norgen",
+        # One biological sample, whatever the DNA prep or additive after the
+        # primer.
+        "TBG-MG3_27-F_Zymo_G2_20220712.ab1": "TBG-MG3",
+        "TBG-MG3_1492-R_Zymo_G3_20220712.ab1": "TBG-MG3",
+        "TBG-MG3_27-F_with-Betaine_A1_20220714.ab1": "TBG-MG3",
+        "TBG-MG3_1492-R_with-Betaine_A2_20220714.ab1": "TBG-MG3",
+        "TBG-MG4_27-F_Norgen_B1_20220712.ab1": "TBG-MG4",
         "TBG-56_1100-R_G1_20221221_203917.ab1": "TBG-56",
         "A1_EM3_F_20211013_183743.ab1": "EM3",  # a well first
         "F4_EM8_20211013_192006.ab1": "EM8",

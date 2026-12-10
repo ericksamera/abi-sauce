@@ -282,7 +282,7 @@ def _manifest_entry(computed_assembly: ComputedAssembly) -> dict[str, object]:
             "extend_internal_gap_score": definition.config.extend_internal_gap_score,
             "min_overlap_length": definition.config.min_overlap_length,
             "min_percent_identity": definition.config.min_percent_identity,
-            "quality_margin": definition.config.quality_margin,
+            "min_consensus_quality": definition.config.min_consensus_quality,
         },
         "consensus_record_name": (
             None

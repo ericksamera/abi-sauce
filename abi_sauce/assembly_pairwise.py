@@ -13,8 +13,8 @@ from abi_sauce.assembly_types import (
     AssemblyConflict,
     AssemblyResult,
     AssemblyStrand,
-    ConflictResolution,
 )
+from abi_sauce.consensus_calling import call_consensus
 from abi_sauce.models import SequenceRecord
 from abi_sauce.oriented_reads import prepare_trimmed_read
 from abi_sauce.trace_coordinates import trace_position_for_oriented_query_index
@@ -128,7 +128,7 @@ def assemble_trimmed_pair(
         right_oriented_sequence=best_right_alignment.sequence,
         right_oriented_qualities=best_right_alignment.qualities,
         chosen_right_orientation=best_right_alignment.strand,
-        quality_margin=resolved_config.quality_margin,
+        min_consensus_quality=resolved_config.min_consensus_quality,
         score=best_right_alignment.score,
     )
 
@@ -177,16 +177,36 @@ def _extract_assembly_result(
     right_oriented_sequence: str,
     right_oriented_qualities: list[int] | None,
     chosen_right_orientation: AssemblyStrand,
-    quality_margin: int,
+    min_consensus_quality: int,
     score: float,
 ) -> AssemblyResult:
-    target_indices = alignment.indices[0]
-    query_indices = alignment.indices[1]
+    target_indices = [int(index) for index in alignment.indices[0]]
+    query_indices = [int(index) for index in alignment.indices[1]]
+
+    def cell(
+        index: int, sequence: str, qualities: list[int] | None
+    ) -> tuple[str, int | None]:
+        if index < 0:
+            return "-", None
+        return sequence[index], None if qualities is None else int(qualities[index])
+
+    left_cells = [
+        cell(index, left_oriented_sequence, left_oriented_qualities)
+        for index in target_indices
+    ]
+    right_cells = [
+        cell(index, right_oriented_sequence, right_oriented_qualities)
+        for index in query_indices
+    ]
+    # Both reads vote in every column they span, gaps included, weighted by
+    # quality (abi_sauce.consensus_calling).
+    calls = call_consensus([left_cells, right_cells], min_quality=min_consensus_quality)
 
     aligned_left_chars: list[str] = []
     aligned_right_chars: list[str] = []
     match_line_chars: list[str] = []
     gapped_consensus_chars: list[str] = []
+    consensus_qualities: list[int] = []
     columns: list[AssemblyColumn] = []
     conflicts: list[AssemblyConflict] = []
 
@@ -194,51 +214,26 @@ def _extract_assembly_result(
     match_count = 0
     mismatch_count = 0
 
-    for column_index, (target_index, query_index) in enumerate(
-        zip(target_indices, query_indices, strict=True),
+    for column_index, (
+        resolved_target_index,
+        resolved_query_index,
+        (left_base, left_quality),
+        (right_base, right_quality),
+        call,
+    ) in enumerate(
+        zip(target_indices, query_indices, left_cells, right_cells, calls, strict=True),
         start=1,
     ):
-        resolved_target_index = int(target_index)
-        resolved_query_index = int(query_index)
-
-        left_base = (
-            "-"
-            if resolved_target_index < 0
-            else left_oriented_sequence[resolved_target_index]
-        )
-        right_base = (
-            "-"
-            if resolved_query_index < 0
-            else right_oriented_sequence[resolved_query_index]
-        )
         aligned_left_chars.append(left_base)
         aligned_right_chars.append(right_base)
-
-        left_quality = (
-            None
-            if resolved_target_index < 0 or left_oriented_qualities is None
-            else int(left_oriented_qualities[resolved_target_index])
-        )
-        right_quality = (
-            None
-            if resolved_query_index < 0 or right_oriented_qualities is None
-            else int(right_oriented_qualities[resolved_query_index])
-        )
         left_query_pos = (
             None if resolved_target_index < 0 else resolved_target_index + 1
         )
         right_query_pos = None if resolved_query_index < 0 else resolved_query_index + 1
 
-        consensus_base, resolution = _resolve_consensus_column(
-            left_base=left_base,
-            right_base=right_base,
-            left_quality=left_quality,
-            right_quality=right_quality,
-            quality_margin=quality_margin,
-        )
-        gapped_consensus_chars.append(
-            "-" if left_base == "-" and right_base == "-" else consensus_base
-        )
+        gapped_consensus_chars.append(call.base)
+        if call.base != "-":
+            consensus_qualities.append(call.quality)
 
         if left_base != "-" and right_base != "-":
             overlap_length += 1
@@ -271,8 +266,8 @@ def _extract_assembly_result(
             column_index=column_index,
             left_base=left_base,
             right_base=right_base,
-            consensus_base=consensus_base,
-            resolution=resolution,
+            consensus_base=call.base,
+            resolution=call.resolution,
             left_query_index=(
                 None if resolved_target_index < 0 else resolved_target_index
             ),
@@ -287,9 +282,10 @@ def _extract_assembly_result(
             right_trace_x=right_trace_x,
             is_overlap=left_base != "-" and right_base != "-",
             is_match=left_base != "-" and right_base != "-" and left_base == right_base,
+            consensus_quality=call.quality,
         )
         columns.append(column)
-        if resolution != "concordant":
+        if call.resolution != "concordant":
             conflicts.append(_conflict_from_column(column))
 
     percent_identity = (match_count / overlap_length) * 100.0 if overlap_length else 0.0
@@ -315,6 +311,7 @@ def _extract_assembly_result(
         ),
         columns=tuple(columns),
         conflicts=tuple(conflicts),
+        consensus_qualities=tuple(consensus_qualities),
     )
 
 
@@ -332,36 +329,6 @@ def _conflict_from_column(column: AssemblyColumn) -> AssemblyConflict:
         left_trace_x=column.left_trace_x,
         right_trace_x=column.right_trace_x,
     )
-
-
-def _resolve_consensus_column(
-    *,
-    left_base: str,
-    right_base: str,
-    left_quality: int | None,
-    right_quality: int | None,
-    quality_margin: int,
-) -> tuple[str, ConflictResolution]:
-    if left_base != "-" and right_base != "-":
-        if left_base == right_base:
-            return left_base, "concordant"
-        if (
-            left_quality is not None
-            and right_quality is not None
-            and abs(left_quality - right_quality) >= quality_margin
-        ):
-            return (
-                (left_base, "quality_resolved")
-                if left_quality > right_quality
-                else (right_base, "quality_resolved")
-            )
-        return "N", "ambiguous"
-
-    if left_base != "-":
-        return left_base, "single_read"
-    if right_base != "-":
-        return right_base, "single_read"
-    return "N", "ambiguous"
 
 
 def _replace_result_acceptance(
@@ -389,6 +356,7 @@ def _replace_result_acceptance(
         consensus_sequence=result.consensus_sequence,
         columns=result.columns,
         conflicts=result.conflicts,
+        consensus_qualities=result.consensus_qualities,
     )
 
 

@@ -421,6 +421,10 @@ class AlignmentViewer {
   load(data) {
     this.data = data;
     this.lowQuality = data.low_quality || LOW_QUALITY_DEFAULT;
+    // An assembly's consensus quality per column (255: none).
+    this.consensusQual = data.consensus_quals
+      ? decodeBytes(data.consensus_quals)
+      : null;
     this.palette = this.resolvePalette();
     this.textOnCache = new Map();
     this.rows = data.rows.map((row) => this.prepareRow(row));
@@ -620,6 +624,7 @@ class AlignmentViewer {
       low: "#ef4444",
       cover2: dark ? "rgba(34, 197, 94, 0.45)" : "rgba(22, 163, 74, 0.4)",
       cover1: dark ? "rgba(234, 179, 8, 0.45)" : "rgba(202, 138, 4, 0.4)",
+      weak: dark ? "rgba(234, 179, 8, 0.24)" : "rgba(202, 138, 4, 0.18)",
       font: getComputedStyle(this.root).fontFamily,
       codeFont,
     };
@@ -884,6 +889,10 @@ class AlignmentViewer {
           : p.trace[base] || INSERT_COLOUR;
       if (differs) {
         ctx.fillStyle = fill;
+        ctx.fillRect(cx + 0.5, tops.consensus + 1, cw - 1, ROW.consensus - 2);
+      } else if (base !== "-" && this.consensusWeak(column)) {
+        // An assembly's consensus base below the quality threshold.
+        ctx.fillStyle = p.weak;
         ctx.fillRect(cx + 0.5, tops.consensus + 1, cw - 1, ROW.consensus - 2);
       }
       if (letters) {
@@ -1250,6 +1259,24 @@ class AlignmentViewer {
       }
       ctx.stroke();
     }
+  }
+
+  consensusWeak(column) {
+    if (!this.consensusQual) return false;
+    const quality = this.consensusQual[column];
+    return quality !== 255 && quality < this.lowQuality;
+  }
+
+  // The lowest consensus quality over some columns, or null.
+  consensusQuality(start, end) {
+    if (!this.consensusQual) return null;
+    let lowest = null;
+    for (let column = start; column <= end; column += 1) {
+      const quality = this.consensusQual[column];
+      if (quality !== 255 && (lowest === null || quality < lowest))
+        lowest = quality;
+    }
+    return lowest;
   }
 
   // How a read's cell compares: with the reference, or (pairwise) the consensus.
@@ -1758,6 +1785,8 @@ class AlignmentViewer {
       const reference = this.reference.slice(start, end + 1);
       parts.push(`reference ${reference.replaceAll("-", "–") || "–"}`);
     }
+    const consensusQuality = this.consensusQuality(start, end);
+    if (consensusQuality !== null) parts.push(`consensus Q${consensusQuality}`);
     if (item?.run) parts.push(this.runText(item.run));
     // With several samples the allele panel below lists what each one has.
     const panel = this.renderAlleles(start, end);
@@ -1890,7 +1919,9 @@ class AlignmentViewer {
         "abi-av-empty",
         this.reference
           ? "The reads agree with the reference everywhere they cover it."
-          : "The two reads agree everywhere they overlap.",
+          : this.rows.length === 2
+            ? "The two reads agree everywhere they overlap."
+            : "The reads agree everywhere they overlap.",
       );
       td.colSpan = 7;
       tr.appendChild(td);

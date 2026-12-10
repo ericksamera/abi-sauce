@@ -257,3 +257,49 @@ def test_reads_shorter_than_the_minimum_length_start_unticked() -> None:
     # EM9_F keeps 20 bases: unticked, so EM9_R has nothing to join.
     assert "EM9_R: the only read of sample EM9" in text
     assert "EM9_F" not in text
+
+
+def test_an_assembly_can_be_reverse_complemented_from_the_page() -> None:
+    app = _assembly_app()
+    app.session_state["abi_sauce.assembly.auto_prompted_signature"] = "skip"
+    app.run()
+    em7 = _created(
+        app, "EM7", ("G1_EM7_F_20211013_183749.ab1", "H1_EM7_R_20211013_183750.ab1")
+    )
+    app.run()
+    assert not app.exception
+    before = _component_payload(app, "abi_sauce_alignment_viewer")
+    captions = " ".join(str(caption.value) for caption in app.caption)
+    assert "On the strand of EM7_F, its first read." in captions
+    labels = [getattr(button, "label", "") for button in app.get("download_button")]
+    assert {
+        "Download consensus FASTA",
+        "Download consensus FASTQ",
+        "Download alignment FASTA",
+    } <= set(labels)
+
+    app.toggle(key=f"assembly.reverse_complement.{em7}").set_value(True).run()
+    assert not app.exception
+    definition = read_assembly_session_state(app.session_state).assemblies_by_id[em7]
+    assert definition.reverse_complement
+    after = _component_payload(app, "abi_sauce_alignment_viewer")
+    complement = str.maketrans("ACGTN", "TGCAN")
+    assert after["consensus"] == before["consensus"].translate(complement)[::-1]
+    assert [row["strand"] for row in after["rows"]] == [
+        "reverse_complement" if row["strand"] == "forward" else "forward"
+        for row in before["rows"]
+    ]
+    captions = " ".join(str(caption.value) for caption in app.caption)
+    assert "Reverse-complemented: on the other strand from EM7_F" in captions
+
+
+def test_new_assemblies_can_be_made_reverse_complemented() -> None:
+    app = _assembly_app()
+    app.run()  # the dialog opens by itself
+    app.checkbox(key="assembly.dialog.new.reverse_complement").check().run()
+    [create] = [button for button in app.button if button.label.startswith("Create")]
+    create.click().run()
+    assert not app.exception
+    definitions = read_assembly_session_state(app.session_state).assemblies_by_id
+    assert definitions
+    assert all(definition.reverse_complement for definition in definitions.values())

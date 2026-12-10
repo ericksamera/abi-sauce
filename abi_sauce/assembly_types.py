@@ -25,7 +25,12 @@ class AssemblyConfig:
     extend_internal_gap_score: float = -1.0
     min_overlap_length: int = 25
     min_percent_identity: float = 70.0
+    # Reference alignments: a base wins a tie in the pooled consensus when its
+    # summed quality leads by this much.
     quality_margin: int = 3
+    # Assemblies: the consensus says N where its quality (the winning base's
+    # summed read qualities less the runner-up's) is below this; 0 never.
+    min_consensus_quality: int = 20
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,6 +69,9 @@ class AssemblyColumn:
     right_trace_x: int | None
     is_overlap: bool
     is_match: bool
+    # Phred-like: the consensus allele's summed read qualities less the
+    # runner-up's (see abi_sauce.consensus_calling).
+    consensus_quality: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,6 +96,8 @@ class AssemblyResult:
     consensus_sequence: str
     columns: tuple[AssemblyColumn, ...] = ()
     conflicts: tuple[AssemblyConflict, ...] = ()
+    # One per base of consensus_sequence.
+    consensus_qualities: tuple[int, ...] = ()
 
     @property
     def conflict_count(self) -> int:
@@ -139,6 +149,7 @@ class MultiAssemblyColumn:
     non_gap_member_count: int = 0
     gap_member_count: int = 0
     ambiguous: bool = False
+    consensus_quality: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -157,6 +168,8 @@ class MultiAssemblyResult:
     included_member_count: int = 0
     excluded_member_count: int = 0
     ambiguous_column_count: int = 0
+    # One per base of consensus_sequence.
+    consensus_qualities: tuple[int, ...] = ()
 
     @property
     def conflict_count(self) -> int:

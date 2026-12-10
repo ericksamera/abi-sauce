@@ -1,17 +1,18 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal
 
 from abi_sauce.assembly_exports import (
     consensus_record_from_multi_result,
     consensus_record_from_result,
+    reverse_complement_consensus,
 )
 from abi_sauce.assembly_multi import assemble_trimmed_multi
 from abi_sauce.assembly_pairwise import assemble_trimmed_pair
 from abi_sauce.assembly_state import AssemblyDefinition
-from abi_sauce.assembly_types import AssemblyComputationResult
+from abi_sauce.assembly_types import AssemblyComputationResult, MultiAssemblyResult
 from abi_sauce.models import SequenceRecord
 from abi_sauce.services.batch_trim import PreparedBatch
 
@@ -33,6 +34,9 @@ class ComputedAssembly:
     status: AssemblyComputationStatus
     status_reason: str | None = None
     consensus_record: SequenceRecord | None = None
+    # Shown and exported reverse-complemented relative to how the engine built
+    # it (see ``assembly_is_flipped``); the consensus record already is.
+    flipped: bool = False
 
     @property
     def is_accepted(self) -> bool:
@@ -59,9 +63,9 @@ def compute_saved_assembly(
         )
 
     if definition.engine_kind == "pairwise":
-        return _compute_saved_pairwise_assembly(prepared_batch, definition)
+        return _oriented(_compute_saved_pairwise_assembly(prepared_batch, definition))
     if definition.engine_kind == "multi":
-        return compute_saved_multi_assembly(prepared_batch, definition)
+        return _oriented(compute_saved_multi_assembly(prepared_batch, definition))
 
     return ComputedAssembly(
         definition=definition,
@@ -69,6 +73,47 @@ def compute_saved_assembly(
         status="invalid_definition",
         status_reason=f"unsupported assembly engine: {definition.engine_kind}",
         consensus_record=None,
+    )
+
+
+def assembly_is_flipped(
+    definition: AssemblyDefinition, result: AssemblyComputationResult | None
+) -> bool:
+    """Whether to reverse-complement the result as the engine built it.
+
+    An assembly reads on the strand of its first read, so that what you see
+    doesn't change when trims change which read is longest: the pairwise
+    engine builds on its first read already, the multi-read engine on its
+    longest. ``definition.reverse_complement`` flips that.
+    """
+    built_reversed = False
+    if isinstance(result, MultiAssemblyResult):
+        members = {member.source_filename: member for member in result.members}
+        first = next(
+            (
+                members[filename]
+                for filename in definition.source_filenames
+                if filename in members and members[filename].included
+            ),
+            None,
+        )
+        built_reversed = (
+            first is not None and first.chosen_orientation == "reverse_complement"
+        )
+    return built_reversed != definition.reverse_complement
+
+
+def _oriented(computed: ComputedAssembly) -> ComputedAssembly:
+    flipped = assembly_is_flipped(computed.definition, computed.result)
+    if not flipped:
+        return computed
+    record = computed.consensus_record
+    return replace(
+        computed,
+        flipped=True,
+        consensus_record=(
+            None if record is None else reverse_complement_consensus(record)
+        ),
     )
 
 

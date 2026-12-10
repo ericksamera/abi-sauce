@@ -12,8 +12,10 @@ are sample ``TBG-56``), or a primer label after another separator
 (``EM3-fwd`` / ``EM3-rev``). The user can edit any sample name in the dialog.
 
 Samples can come from file names instead, which are easier to rename than an
-ABI file's sample name: the file name without its primer, plate well and run
-date (``TBG-MG3_27-F_Zymo_G2_20220712.ab1`` is sample ``TBG-MG3_Zymo``).
+ABI file's sample name: the sample is what comes before the primer, and what
+follows it (DNA prep, additive, well, run date) only describes the read, so
+``TBG-MG3_27-F_Zymo_G2_20220712.ab1`` and ``TBG-MG3_27-F_with-Betaine_A1``
+are both sample ``TBG-MG3``.
 
 The engine follows the number of reads: two are joined pairwise, three or more
 are each aligned to the longest read (the multi-read engine). That engine
@@ -90,8 +92,8 @@ _UNDERSCORE_PRIMER: Final[re.Pattern[str]] = re.compile(
 # run dates and times the sequencer adds, a plate well (A1-P24), and a primer
 # token. In a file name every token is judged on its own, so only clear primer
 # tokens count: a direction alone, a vector, 16S or ITS primer, or a name with
-# a hyphenated direction (27-F, 1100-R, hisD-F). Words like Zymo, Water or
-# with-Betaine stay part of the sample.
+# a hyphenated direction (27-F, 1100-R, hisD-F). Words like Zymo or Water are
+# never taken for a primer.
 _DATE_TIME: Final[re.Pattern[str]] = re.compile(r"\d{6}|\d{8}|\d{12}|\d{14}")
 _WELL: Final[re.Pattern[str]] = re.compile(
     r"[a-p](?:0?[1-9]|1\d|2[0-4])", re.IGNORECASE
@@ -213,19 +215,28 @@ def file_read_label(filename: str) -> str:
 
 
 def sample_from_filename(filename: str) -> str:
-    """A read's sample from its file name: the label without the primer.
+    """A read's sample from its file name: what comes before the primer.
 
-    ``TBG-MG3_27-F_Zymo_G2_20220712.ab1`` is sample ``TBG-MG3_Zymo``,
-    ``TBG-56_1100-R_G1_20221221_203917.ab1`` is ``TBG-56`` and
-    ``A1_EM3_F_20211013_183743.ab1`` is ``EM3``. With no primer token, a
-    direction joined to the name is taken off (``EM3-F_A1`` is ``EM3``).
+    The sample is the biological sample; what follows the primer describes
+    the read (the DNA prep or PCR additive, the plate well, the run date), so
+    ``TBG-MG3_27-F_Zymo_G2_20220712.ab1`` and
+    ``TBG-MG3_1492-R_with-Betaine_A2_20220714.ab1`` are both ``TBG-MG3``.
+    A plate well before the sample is dropped (``A1_EM3_F_20211013_183743.ab1``
+    is ``EM3``). With no primer token, the name without its well and run date
+    is the sample, less a direction joined to it (``EM3-F_A1`` is ``EM3``).
     """
     tokens = _file_tokens(filename)
-    rest = [token for token in tokens if not _FILE_PRIMER.fullmatch(token)]
-    if all(_WELL.fullmatch(token) for token in rest):
-        # Only a well would be left (EM3-F_A1): a hyphenated "primer" was the
-        # name. Take off named primers alone.
-        rest = [token for token in tokens if not _FILE_NAMED_PRIMER.fullmatch(token)]
+    first = next(
+        (index for index, token in enumerate(tokens) if _FILE_PRIMER.fullmatch(token)),
+        None,
+    )
+    if first is not None:
+        head = _without_well(tokens[:first])
+        if head and not all(_WELL.fullmatch(token) for token in head):
+            return "_".join(head)
+    # No primer token, or only a well before it (EM3-F_A1: the hyphenated
+    # "primer" was the name): drop named primers alone.
+    rest = [token for token in tokens if not _FILE_NAMED_PRIMER.fullmatch(token)]
     removed = len(tokens) - len(rest)
     rest = _without_well(rest)
     if not rest:

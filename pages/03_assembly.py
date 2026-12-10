@@ -14,7 +14,10 @@ import streamlit as st
 from abi_sauce.alignment_planning import suggest_base_name
 from abi_sauce.alignment_viewer_actions import apply_open_read, apply_trim_read
 from abi_sauce.alignment_viewer_component import render_alignment_viewer
-from abi_sauce.assembly_exports import format_assembly_alignment_fasta
+from abi_sauce.assembly_exports import (
+    format_assembly_alignment_fasta,
+    reverse_complement_alignment_fasta,
+)
 from abi_sauce.assembly_planning import (
     AssemblyPlan,
     engine_for_reads,
@@ -32,6 +35,7 @@ from abi_sauce.assembly_state import (
     AssemblyEngineKind,
     create_assembly_definition,
     delete_assembly_definition,
+    set_assembly_reverse_complement,
     set_export_selected_assembly_ids,
     set_selected_assembly_id,
     sync_assembly_session_state,
@@ -47,8 +51,9 @@ from abi_sauce.assembly_types import (
 from abi_sauce.batch_retrim import trial_trim_results
 from abi_sauce.chromatogram import ChromatogramView, build_chromatogram_view
 from abi_sauce.chromatogram_figure import build_chromatogram_figure
+from abi_sauce.consensus_calling import DEFAULT_MIN_CONSENSUS_QUALITY
 from abi_sauce.exceptions import ExportError
-from abi_sauce.export import to_fasta
+from abi_sauce.export import to_fasta, to_fastq
 from abi_sauce.models import SequenceRecord, is_sequence_only
 from abi_sauce.read_navigation import clear_alignment_focus, read_alignment_focus
 from abi_sauce.services.assembly_compute import ComputedAssembly
@@ -100,12 +105,26 @@ _EDIT_NAME_WIDGET_KEY_PREFIX = "assembly.dialog.edit.name"
 _EDIT_READS_WIDGET_KEY_PREFIX = "assembly.dialog.edit.reads"
 _EDIT_MIN_OVERLAP_WIDGET_KEY_PREFIX = "assembly.dialog.edit.min_overlap"
 _EDIT_MIN_IDENTITY_WIDGET_KEY_PREFIX = "assembly.dialog.edit.min_identity"
-_EDIT_QUALITY_MARGIN_WIDGET_KEY_PREFIX = "assembly.dialog.edit.quality_margin"
+_EDIT_MIN_CONSENSUS_Q_WIDGET_KEY_PREFIX = "assembly.dialog.edit.min_consensus_quality"
+_EDIT_REVERSE_COMPLEMENT_WIDGET_KEY_PREFIX = "assembly.dialog.edit.reverse_complement"
 
 _CLASSIC_CHART_KEY = "assembly.classic_chart"
+_REVERSE_COMPLEMENT_KEY_PREFIX = "assembly.reverse_complement"
 _VIEWER_KEY_PREFIX = "assembly.viewer"
 _OPEN_READ_REQUEST_KEY = "assembly.open_read_request"
 _TRIM_NOTICE_KEY = "assembly.trim_notice"
+
+_CONSENSUS_QUALITY_HELP = (
+    "Each read votes for its base, or for a gap where it runs through a column "
+    "another read has an extra base in, weighted by its quality. The consensus "
+    "quality is the winner's summed quality less the runner-up's: two Q15 "
+    "reads against one Q40 read give Q10. Below this the consensus says N. "
+    "0 never calls N."
+)
+_CONSENSUS_CAPTION = (
+    "The consensus weighs each read by its quality: low-quality bases count for "
+    "little, and a single read's extra base is outvoted by the reads around it."
+)
 
 _ALIGNED_TRACE_ROW_HEIGHT_PX = 84
 _ALIGNED_TRACE_BASE_HEIGHT_PX = 72
@@ -415,16 +434,39 @@ def _render_assembly_section(
 ) -> None:
     """The alignment viewer, or the previous Plotly chart behind a toggle."""
     definition = computed_assembly.definition
-    heading_col, toggle_col = st.columns([6, 1.4], vertical_alignment="bottom")
+    heading_col, flip_col, toggle_col = st.columns(
+        [5, 1.6, 1.4], vertical_alignment="bottom"
+    )
     with heading_col:
         st.subheader("Aligned reads")
+    with flip_col:
+        flip_key = f"{_REVERSE_COMPLEMENT_KEY_PREFIX}.{definition.assembly_id}"
+        # Follow the saved setting (a dialog may have changed it).
+        st.session_state[flip_key] = definition.reverse_complement
+        st.toggle(
+            "Reverse-complement",
+            key=flip_key,
+            on_change=_store_reverse_complement,
+            args=(definition.assembly_id, flip_key),
+            help=(
+                "Show and export the whole assembly reverse-complemented: the "
+                "consensus, its FASTA and FASTQ, the alignment FASTA and the "
+                "reads below. Saved with the assembly."
+            ),
+        )
     with toggle_col:
         use_classic_chart = st.toggle(
             "Classic chart",
             key=_CLASSIC_CHART_KEY,
             help="Show the previous Plotly chart instead of the alignment viewer.",
         )
+    st.caption(_orientation_text(computed_assembly, prepared_batch))
     if use_classic_chart:
+        if computed_assembly.flipped:
+            st.caption(
+                "The classic chart shows the assembly as built, not "
+                "reverse-complemented."
+            )
         render_classic()
         return
     payload = build_assembly_viewer_payload_for(computed_assembly, prepared_batch)
@@ -455,27 +497,66 @@ def _render_assembly_section(
         clear_alignment_focus(st.session_state)
 
 
+def _store_reverse_complement(assembly_id: str, widget_key: str) -> None:
+    set_assembly_reverse_complement(
+        st.session_state,
+        assembly_id=assembly_id,
+        reverse_complement=bool(st.session_state.get(widget_key)),
+    )
+
+
+def _orientation_text(
+    computed_assembly: ComputedAssembly, prepared_batch: PreparedBatch
+) -> str:
+    """Which strand the assembly reads on, by its first read."""
+    definition = computed_assembly.definition
+    if not definition.source_filenames:
+        return ""
+    first = _read_name(prepared_batch, definition.source_filenames[0])
+    if definition.reverse_complement:
+        return (
+            f"Reverse-complemented: on the other strand from {first}, its first read."
+        )
+    return f"On the strand of {first}, its first read."
+
+
 def _render_consensus_downloads(
     *,
     consensus_record: SequenceRecord,
     result: AssemblyComputationResult,
+    flipped: bool = False,
 ) -> None:
     consensus_fasta = to_fasta(consensus_record, line_width=None)
     alignment_fasta = format_assembly_alignment_fasta(
         result,
         consensus_name=consensus_record.name,
     )
+    if flipped:
+        alignment_fasta = reverse_complement_alignment_fasta(alignment_fasta)
 
     st.subheader("Consensus FASTA")
     st.code(consensus_fasta, wrap_lines=True)
 
-    consensus_col, alignment_col = st.columns(2)
+    consensus_col, fastq_col, alignment_col = st.columns(3)
     with consensus_col:
         st.download_button(
             "Download consensus FASTA",
             data=consensus_fasta,
             file_name=f"{consensus_record.name}.fasta",
             mime="text/plain",
+        )
+    with fastq_col:
+        st.download_button(
+            "Download consensus FASTQ",
+            data=(
+                to_fastq(consensus_record)
+                if consensus_record.qualities is not None
+                else ""
+            ),
+            file_name=f"{consensus_record.name}.fastq",
+            mime="text/plain",
+            disabled=consensus_record.qualities is None,
+            help="With each base's consensus quality (Phred+33).",
         )
     with alignment_col:
         st.download_button(
@@ -736,10 +817,12 @@ def _create_assembly_dialog(
             horizontal=True,
             key=f"{_NEW_PREFIX}samples_from",
             help=(
-                "File names: the name without its primer, plate well and run "
-                "date, so TBG-MG3_27-F_Zymo_G2_20220712.ab1 is sample "
-                "TBG-MG3_Zymo. Renaming files is often easier than editing "
-                "the sample name stored in each ABI file."
+                "File names: the sample is what comes before the primer, so "
+                "TBG-MG3_27-F_Zymo_G2_20220712.ab1 and "
+                "TBG-MG3_1492-R_with-Betaine_A2_20220714.ab1 are both TBG-MG3; "
+                "the DNA prep, well and run date after the primer only "
+                "describe the read. Renaming files is often easier than "
+                "editing the sample name stored in each ABI file."
             ),
         )
         == "files"
@@ -784,8 +867,8 @@ def _create_assembly_dialog(
                 "Sample",
                 help=(
                     "Reads with the same sample name are one template and are "
-                    "joined together. From file names: the name without its "
-                    "primer (27-F, 1100-R, F, M13F…), plate well and run date. "
+                    "joined together. From file names: what comes before the "
+                    "primer (27-F, 1100-R, F, M13F…), without a plate well. "
                     "From ABI sample names: the name without its primer when "
                     "that pairs reads (TBG-56_1100-R is TBG-56). Edit it to "
                     "regroup."
@@ -840,6 +923,16 @@ def _create_assembly_dialog(
             or suggestion
         )
 
+    reverse_complement = st.checkbox(
+        "Reverse-complement the new assemblies",
+        key=f"{_NEW_PREFIX}reverse_complement",
+        help=(
+            "Each assembly reads on the strand of its first read (the first "
+            "listed under What you'll get). Tick to show and export them "
+            "reverse-complemented. You can flip any assembly later."
+        ),
+    )
+
     with st.expander("Advanced"):
         overlap_col, identity_col, margin_col = st.columns(3)
         with overlap_col:
@@ -864,18 +957,15 @@ def _create_assembly_dialog(
                 )
             )
         with margin_col:
-            quality_margin = int(
+            min_consensus_quality = int(
                 st.number_input(
-                    "Quality margin",
-                    min_value=1,
-                    step=1,
-                    value=3,
-                    key=f"{_NEW_PREFIX}margin",
-                    help=(
-                        "Where reads disagree, a base wins when its summed "
-                        "quality leads by at least this much; otherwise the "
-                        "consensus has N there."
-                    ),
+                    "Call N below consensus Q",
+                    min_value=0,
+                    max_value=90,
+                    step=5,
+                    value=DEFAULT_MIN_CONSENSUS_QUALITY,
+                    key=f"{_NEW_PREFIX}min_consensus_quality",
+                    help=_CONSENSUS_QUALITY_HELP,
                 )
             )
         st.caption(
@@ -885,6 +975,7 @@ def _create_assembly_dialog(
             "doesn't overlap it is left out. Scoring: match +1, mismatch −1, gap "
             "−3 to open and −1 per base, ends free."
         )
+        st.caption(_CONSENSUS_CAPTION)
 
     plan = plan_assemblies(
         reads=selected_reads,
@@ -939,9 +1030,10 @@ def _create_assembly_dialog(
                 config=AssemblyConfig(
                     min_overlap_length=min_overlap_length,
                     min_percent_identity=min_percent_identity,
-                    quality_margin=quality_margin,
+                    min_consensus_quality=min_consensus_quality,
                 ),
                 engine_kind=planned.engine_kind,
+                reverse_complement=reverse_complement,
             )
             for planned in plan.assemblies
         ]
@@ -996,14 +1088,26 @@ def _edit_assembly_dialog(
             key=f"{_EDIT_MIN_IDENTITY_WIDGET_KEY_PREFIX}.{definition.assembly_id}",
         )
     )
-    quality_margin = int(
+    min_consensus_quality = int(
         st.number_input(
-            "Quality margin for mismatch resolution",
-            min_value=1,
-            step=1,
-            value=definition.config.quality_margin,
-            key=f"{_EDIT_QUALITY_MARGIN_WIDGET_KEY_PREFIX}.{definition.assembly_id}",
+            "Call N below consensus Q",
+            min_value=0,
+            max_value=90,
+            step=5,
+            value=definition.config.min_consensus_quality,
+            key=f"{_EDIT_MIN_CONSENSUS_Q_WIDGET_KEY_PREFIX}.{definition.assembly_id}",
+            help=_CONSENSUS_QUALITY_HELP,
         )
+    )
+
+    reverse_complement = st.checkbox(
+        "Reverse-complement",
+        value=definition.reverse_complement,
+        key=f"{_EDIT_REVERSE_COMPLEMENT_WIDGET_KEY_PREFIX}.{definition.assembly_id}",
+        help=(
+            "The assembly reads on the strand of its first read; this shows "
+            "and exports it reverse-complemented."
+        ),
     )
 
     engine_kind = engine_for_reads(len(selected_reads))
@@ -1046,13 +1150,15 @@ def _edit_assembly_dialog(
             config=AssemblyConfig(
                 min_overlap_length=min_overlap_length,
                 min_percent_identity=min_percent_identity,
-                quality_margin=quality_margin,
+                quality_margin=definition.config.quality_margin,
+                min_consensus_quality=min_consensus_quality,
                 match_score=definition.config.match_score,
                 mismatch_score=definition.config.mismatch_score,
                 open_internal_gap_score=definition.config.open_internal_gap_score,
                 extend_internal_gap_score=definition.config.extend_internal_gap_score,
             ),
             engine_kind=engine_kind or definition.engine_kind,
+            reverse_complement=reverse_complement,
         )
         st.rerun()
 
@@ -1320,6 +1426,7 @@ if consensus_record is not None and consensus_record.sequence:
     _render_consensus_downloads(
         consensus_record=consensus_record,
         result=selected_result,
+        flipped=selected_computed_assembly.flipped,
     )
 
 if isinstance(selected_result, MultiAssemblyResult):

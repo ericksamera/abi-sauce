@@ -34,7 +34,7 @@ from __future__ import annotations
 
 import base64
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Final, Literal, cast
 
 import numpy as np
@@ -64,7 +64,7 @@ from abi_sauce.trace_coordinates import oriented_trim_interval
 from abi_sauce.trace_viewer import display_trim_windows
 from abi_sauce.trimming import TrimResult
 
-ALIGNMENT_VIEWER_PAYLOAD_VERSION: Final[int] = 5
+ALIGNMENT_VIEWER_PAYLOAD_VERSION: Final[int] = 6
 TRACE_SAMPLES_PER_COLUMN: Final[int] = 10
 LOW_QUALITY: Final[int] = 20
 # One read at this quality (or two at LOW_QUALITY) is enough to count an allele
@@ -134,6 +134,8 @@ class AlignmentGrid:
     reference_start: int
     consensus: str
     rows: tuple[AlignmentGridRow, ...]
+    # An assembly's consensus quality per column (abi_sauce.consensus_calling).
+    consensus_qualities: tuple[int | None, ...] | None = None
 
     @property
     def length(self) -> int:
@@ -301,6 +303,9 @@ def grid_from_pairwise(result: AssemblyResult) -> AlignmentGrid:
             [column.consensus_base for column in result.columns], rows
         ),
         rows=rows,
+        consensus_qualities=tuple(
+            column.consensus_quality for column in result.columns
+        ),
     )
 
 
@@ -328,6 +333,55 @@ def grid_from_multi_assembly(result: MultiAssemblyResult) -> AlignmentGrid:
             [column.consensus_base for column in result.columns], rows
         ),
         rows=rows,
+        consensus_qualities=tuple(
+            column.consensus_quality for column in result.columns
+        ),
+    )
+
+
+_GRID_COMPLEMENT: Final[dict[int, int]] = str.maketrans("ACGTNacgtn", "TGCANtgcan")
+
+
+def reverse_complement_grid(
+    grid: AlignmentGrid, *, kept_lengths: Mapping[str, int]
+) -> AlignmentGrid:
+    """A grid with no reference, reverse-complemented: columns run the other
+    way, bases are complemented and each read is on its other strand.
+
+    ``kept_lengths`` gives each read's kept length: a row's query index counts
+    bases of the kept read on its strand, so on the other strand it is counted
+    from the other end.
+    """
+    if grid.reference is not None:
+        raise ValueError("only a grid without a reference can be flipped")
+
+    def flipped_row(row: AlignmentGridRow) -> AlignmentGridRow:
+        length = kept_lengths.get(row.source_filename, 0)
+        return AlignmentGridRow(
+            name=row.name,
+            source_filename=row.source_filename,
+            strand=(
+                "forward"
+                if row.strand == "reverse_complement"
+                else "reverse_complement"
+            ),
+            bases=row.bases.translate(_GRID_COMPLEMENT)[::-1],
+            qualities=tuple(reversed(row.qualities)),
+            query_indices=tuple(
+                None if index is None else length - 1 - index
+                for index in reversed(row.query_indices)
+            ),
+        )
+
+    return replace(
+        grid,
+        consensus=grid.consensus.translate(_GRID_COMPLEMENT)[::-1],
+        rows=tuple(flipped_row(row) for row in grid.rows),
+        consensus_qualities=(
+            None
+            if grid.consensus_qualities is None
+            else tuple(reversed(grid.consensus_qualities))
+        ),
     )
 
 
@@ -1702,6 +1756,16 @@ def build_alignment_viewer_payload(
             }
         ),
         "consensus": grid.consensus,
+        "consensus_quals": (
+            None
+            if grid.consensus_qualities is None
+            else base64.b64encode(
+                bytes(
+                    255 if quality is None else max(0, min(int(quality), 254))
+                    for quality in grid.consensus_qualities
+                )
+            ).decode("ascii")
+        ),
         "identity": _identity_codes(grid),
         "covered": [covered[0], covered[-1]] if covered else None,
         "rows": [
@@ -1775,6 +1839,7 @@ __all__ = [
     "grid_for_computed_alignment",
     "grid_for_computed_assembly",
     "grid_from_multi_assembly",
+    "reverse_complement_grid",
     "grid_from_pairwise",
     "grid_from_reference_multi",
     "grid_from_reference_single",

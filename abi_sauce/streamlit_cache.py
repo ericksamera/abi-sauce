@@ -13,6 +13,7 @@ from abi_sauce.alignment_viewer import (
     build_alignment_viewer_payload,
     grid_for_computed_alignment,
     grid_for_computed_assembly,
+    reverse_complement_grid,
     read_on_strand,
     reference_record_for,
 )
@@ -354,6 +355,17 @@ def build_assembly_viewer_payload_for(
     grid = grid_for_computed_assembly(computed_assembly)
     if grid is None:
         return None
+    if computed_assembly.flipped:
+        grid = reverse_complement_grid(
+            grid,
+            kept_lengths={
+                row.source_filename: prepared_batch.trim_results[
+                    row.source_filename
+                ].trimmed_length
+                for row in grid.rows
+                if row.source_filename in prepared_batch.trim_results
+            },
+        )
     definition = computed_assembly.definition
     return build_cached_figure(
         figure_key=(

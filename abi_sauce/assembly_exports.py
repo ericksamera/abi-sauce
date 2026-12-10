@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from dataclasses import replace
+
 from abi_sauce.assembly_types import (
     AssemblyComputationResult,
     AssemblyResult,
@@ -62,6 +64,48 @@ def format_assembly_alignment_fasta(
     return "\n".join(lines) + "\n"
 
 
+_COMPLEMENT = str.maketrans("ACGTNacgtn-", "TGCANtgcan-")
+
+
+def reverse_complement_text(sequence: str) -> str:
+    """The reverse complement of a (possibly gapped) sequence."""
+    return sequence.translate(_COMPLEMENT)[::-1]
+
+
+def reverse_complement_consensus(record: SequenceRecord) -> SequenceRecord:
+    """A consensus record reverse-complemented, its qualities reversed."""
+    return replace(
+        record,
+        sequence=reverse_complement_text(record.sequence),
+        qualities=(
+            None if record.qualities is None else list(reversed(record.qualities))
+        ),
+        annotations={**record.annotations, "assembly_reverse_complemented": True},
+    )
+
+
+def reverse_complement_alignment_fasta(text: str) -> str:
+    """Every sequence of a gapped alignment FASTA reverse-complemented."""
+    lines = text.splitlines()
+    return (
+        "\n".join(
+            line if line.startswith(">") else reverse_complement_text(line)
+            for line in lines
+        )
+        + "\n"
+    )
+
+
+def _consensus_qualities(
+    result: AssemblyResult | MultiAssemblyResult,
+) -> list[int] | None:
+    """The consensus's per-base qualities, when there is one per base."""
+    qualities = list(result.consensus_qualities)
+    if qualities and len(qualities) == len(result.consensus_sequence):
+        return qualities
+    return None
+
+
 def consensus_record_from_result(
     result: AssemblyResult,
     *,
@@ -83,7 +127,7 @@ def consensus_record_from_result(
         sequence=result.consensus_sequence,
         source_format="assembly",
         orientation="forward",
-        qualities=None,
+        qualities=_consensus_qualities(result),
         trace_data=None,
         annotations={
             "assembly_left_source_filename": result.left_source_filename,
@@ -130,7 +174,7 @@ def consensus_record_from_multi_result(
         sequence=result.consensus_sequence,
         source_format="assembly",
         orientation="forward",
-        qualities=None,
+        qualities=_consensus_qualities(result),
         trace_data=None,
         annotations={
             "assembly_engine_kind": "multi",

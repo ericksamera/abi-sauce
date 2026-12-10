@@ -277,7 +277,9 @@ def test_assemble_trimmed_multi_builds_seeded_consensus_and_alignment_grid() -> 
     assert result.included_member_indices == (0, 1, 2)
     assert result.included_member_count == 3
     assert result.excluded_member_count == 0
-    assert result.gapped_consensus == "AACCGGATTA"
+    # Only "shifted" has the A in column 7; the other two reads run through it
+    # with gaps (seed Q40, reverse Q30) and outvote it (Q35).
+    assert result.gapped_consensus == "AACCGG-TTA"
     assert result.aligned_member_sequences == (
         "AACCGG-TTA",
         "-ACCGGATTA",
@@ -286,12 +288,15 @@ def test_assemble_trimmed_multi_builds_seeded_consensus_and_alignment_grid() -> 
     assert result.members[0].is_seed is True
     assert result.members[2].chosen_orientation == "reverse_complement"
     assert len(result.columns) == 10
-    assert result.columns[6].consensus_base == "A"
-    assert result.columns[6].resolution == "single_read"
+    assert result.columns[6].consensus_base == "-"
+    assert result.columns[6].resolution == "majority_resolved"
+    assert result.columns[6].consensus_quality == 40 + 30 - 35
+    assert result.consensus_sequence == "AACCGGTTA"
+    assert len(result.consensus_qualities) == 9
 
     consensus_record = consensus_record_from_multi_result(result, name="Amplicon M")
     assert consensus_record.name == "Amplicon M"
-    assert consensus_record.sequence == "AACCGGATTA"
+    assert consensus_record.sequence == "AACCGGTTA"
     assert consensus_record.annotations["assembly_engine_kind"] == "multi"
     assert consensus_record.annotations["assembly_included_member_count"] == 3
 
