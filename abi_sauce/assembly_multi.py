@@ -222,6 +222,10 @@ def assemble_trimmed_multi(
             for position in range(len(included_member_indices))
         ],
         min_quality=resolved_config.min_consensus_quality,
+        strands=[
+            placement.member.chosen_orientation for placement in included_placements
+        ],
+        mixed=resolved_config.mixed_base_rule(),
     )
     columns = [
         replace(

@@ -53,7 +53,7 @@ from abi_sauce.assembly_types import (
 from abi_sauce.batch_retrim import trial_trim_results
 from abi_sauce.chromatogram import ChromatogramView, build_chromatogram_view
 from abi_sauce.chromatogram_figure import build_chromatogram_figure
-from abi_sauce.consensus_calling import DEFAULT_MIN_CONSENSUS_QUALITY
+from abi_sauce.consensus_calling import DEFAULT_MIN_CONSENSUS_QUALITY, MIXED_CODES
 from abi_sauce.exceptions import ExportError
 from abi_sauce.export import to_fasta, to_fastq
 from abi_sauce.models import SequenceRecord, is_sequence_only
@@ -127,6 +127,26 @@ _CONSENSUS_CAPTION = (
     "The consensus weighs each read by its quality: low-quality bases count for "
     "little, and a single read's extra base is outvoted by the reads around it. "
     "A read's N or mixed-base call (W, K, R…) doesn't vote."
+)
+_DISAGREEMENT_HELP = (
+    "The viewer steps through a column where the reads disagree when the reads "
+    "against the consensus add up to this quality (Q20: one Q20 read, or two "
+    "Q10 reads), and always where the consensus is N or a mixed base. The rest "
+    "are outvoted by better reads, or only N and mixed-base calls, which don't "
+    "vote: they are counted, and Everything lists them."
+)
+_MIXED_HELP = (
+    "Where two bases both have real support, as when 16S gene copies differ, "
+    "a culture is mixed, or a sample is heterozygous, call the IUPAC code of "
+    "the two instead of picking one or saying N. With this on, a read's own "
+    "mixed-base call votes half for each of its two bases."
+)
+_MIXED_CAPTION = (
+    "Agreement is the top base's share of the quality-weighted vote. A mixed "
+    "base is called below {agreement}% agreement when the other base is held "
+    "by enough reads on both strands and adds up to Q{q} or more (the N "
+    "threshold). A mixed base every read calls the same way (the taller peak "
+    "each time) isn't seen."
 )
 _JOIN_CAPTION = (
     "A read joins when it overlaps by at least the minimum, at the minimum "
@@ -354,11 +374,22 @@ def _render_status(computed_assembly: ComputedAssembly) -> None:
     result = computed_assembly.result
     consensus = computed_assembly.consensus_record
     length = len(consensus.sequence) if consensus is not None else 0
-    unresolved = consensus.sequence.upper().count("N") if consensus is not None else 0
-    tail = _consensus_summary(computed_assembly, length) + (
-        f", {unresolved} N where reads disagree without a clear winner"
-        if unresolved
-        else ""
+    text = consensus.sequence.upper() if consensus is not None else ""
+    unresolved = text.count("N")
+    mixed = sum(text.count(code) for code in MIXED_CODES)
+    tail = (
+        _consensus_summary(computed_assembly, length)
+        + (
+            f", {unresolved} N where reads disagree without a clear winner"
+            if unresolved
+            else ""
+        )
+        + (
+            f", {mixed} mixed base{'' if mixed == 1 else 's'} "
+            f"({', '.join(sorted({code for code in text if code in MIXED_CODES}))})"
+            if mixed
+            else ""
+        )
     )
     if computed_assembly.status == "ok" and isinstance(result, MultiAssemblyResult):
         total = len(result.members)
@@ -930,7 +961,7 @@ def _advanced_settings(
     st.caption(_JOIN_CAPTION.format(q=identity_min_quality))
 
     st.markdown("**Consensus**")
-    quality_col = st.columns(3)[0] if wide else st.container()
+    quality_col, listing_col = columns(2)
     with quality_col:
         min_consensus_quality = int(
             st.number_input(
@@ -943,7 +974,53 @@ def _advanced_settings(
                 help=_CONSENSUS_QUALITY_HELP,
             )
         )
+    with listing_col:
+        disagreement_min_quality = int(
+            st.number_input(
+                "Worth a look when the reads against add up to Q",
+                min_value=0,
+                max_value=200,
+                step=5,
+                value=config.disagreement_min_quality,
+                key=key("disagreement_min_quality"),
+                help=_DISAGREEMENT_HELP,
+            )
+        )
     st.caption(_CONSENSUS_CAPTION)
+    call_mixed = st.checkbox(
+        "Call mixed bases (R, Y, S, W, K, M)",
+        value=config.call_mixed_bases,
+        key=key("call_mixed_bases"),
+        help=_MIXED_HELP,
+    )
+    agreement_col, mixed_reads_col = columns(2)
+    with agreement_col:
+        mixed_agreement = float(
+            st.number_input(
+                "where the reads agree less than (%) on one base",
+                min_value=50.0,
+                max_value=99.0,
+                step=5.0,
+                value=float(config.mixed_agreement),
+                key=key("mixed_agreement"),
+                disabled=not call_mixed,
+            )
+        )
+    with mixed_reads_col:
+        mixed_min_reads = int(
+            st.number_input(
+                "and the other base is in at least (reads, both strands)",
+                min_value=2,
+                max_value=20,
+                step=1,
+                value=config.mixed_min_reads,
+                key=key("mixed_min_reads"),
+                disabled=not call_mixed,
+            )
+        )
+    st.caption(
+        _MIXED_CAPTION.format(q=min_consensus_quality, agreement=f"{mixed_agreement:g}")
+    )
 
     st.markdown("**Consensus ends**")
     trim_col, run_col, trim_q_col = columns(3)
@@ -998,6 +1075,10 @@ def _advanced_settings(
         consensus_trim_run=trim_run if trim_ends else 0,
         consensus_trim_quality=trim_quality,
         consensus_trim_single_read=trim_single_read,
+        disagreement_min_quality=disagreement_min_quality,
+        call_mixed_bases=call_mixed,
+        mixed_agreement=mixed_agreement,
+        mixed_min_reads=mixed_min_reads,
     )
 
 

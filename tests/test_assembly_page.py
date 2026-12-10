@@ -142,12 +142,14 @@ def test_the_viewer_shows_an_assemblys_reads_as_one_sample() -> None:
     payload = _component_payload(app, "abi_sauce_alignment_viewer")
     assert payload["kind"] == "pairwise"
     assert payload["samples"] == [{"name": "EM7", "rows": [0, 1]}]
+    # Two good reads disagree and neither leads by Q20: the consensus is N.
     [conflict] = payload["disagreements"]
     assert (conflict["kind"], conflict["start"], conflict["end"]) == (
-        "conflict",
+        "unresolved",
         120,
         121,
     )
+    assert conflict["why"].startswith("No base leads by only Q")
     assert "2 N where reads disagree" in str(app.success[0].value)
 
 
@@ -381,3 +383,29 @@ def test_the_trimmed_consensus_ends_can_be_hidden_or_downloaded() -> None:
     assert cropped["consensus"].replace("-", "") == (
         shown["consensus"].replace("-", "").replace(" ", "")[60:400]
     )
+
+
+def test_new_assemblies_can_call_mixed_bases() -> None:
+    app = _assembly_app()
+    app.run()  # the dialog opens by itself
+    assert not app.exception
+    assert (
+        app.number_input(key="assembly.dialog.new.disagreement_min_quality").value == 20
+    )
+    assert not app.checkbox(key="assembly.dialog.new.call_mixed_bases").value
+    agreement = app.number_input(key="assembly.dialog.new.mixed_agreement")
+    assert (agreement.value, agreement.disabled) == (80.0, True)
+    assert app.number_input(key="assembly.dialog.new.mixed_min_reads").value == 2
+
+    app.checkbox(key="assembly.dialog.new.call_mixed_bases").check().run()
+    assert not app.number_input(key="assembly.dialog.new.mixed_agreement").disabled
+    app.number_input(key="assembly.dialog.new.mixed_agreement").set_value(70.0).run()
+    [create] = [button for button in app.button if button.label.startswith("Create")]
+    create.click().run()
+    assert not app.exception
+    definitions = read_assembly_session_state(app.session_state).assemblies_by_id
+    assert definitions
+    for definition in definitions.values():
+        assert definition.config.call_mixed_bases
+        assert definition.config.mixed_agreement == 70.0
+        assert definition.config.disagreement_min_quality == 20

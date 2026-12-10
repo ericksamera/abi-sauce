@@ -289,6 +289,10 @@ def _manifest_entry(computed_assembly: ComputedAssembly) -> dict[str, object]:
             "consensus_trim_single_read": (
                 definition.config.consensus_trim_single_read
             ),
+            "disagreement_min_quality": definition.config.disagreement_min_quality,
+            "call_mixed_bases": definition.config.call_mixed_bases,
+            "mixed_agreement": definition.config.mixed_agreement,
+            "mixed_min_reads": definition.config.mixed_min_reads,
         },
         "reverse_complement": definition.reverse_complement,
         "consensus_trimmed_bases": list(computed_assembly.trimmed_bases),

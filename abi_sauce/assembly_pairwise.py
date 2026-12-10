@@ -15,7 +15,7 @@ from abi_sauce.assembly_types import (
     AssemblyResult,
     AssemblyStrand,
 )
-from abi_sauce.consensus_calling import call_consensus
+from abi_sauce.consensus_calling import MixedBaseRule, call_consensus
 from abi_sauce.models import SequenceRecord
 from abi_sauce.oriented_reads import prepare_trimmed_read
 from abi_sauce.trace_coordinates import trace_position_for_oriented_query_index
@@ -130,6 +130,7 @@ def assemble_trimmed_pair(
         right_oriented_qualities=best_right_alignment.qualities,
         chosen_right_orientation=best_right_alignment.strand,
         min_consensus_quality=resolved_config.min_consensus_quality,
+        mixed_bases=resolved_config.mixed_base_rule(),
         score=best_right_alignment.score,
         identity_min_quality=resolved_config.identity_min_quality,
     )
@@ -182,6 +183,7 @@ def _extract_assembly_result(
     min_consensus_quality: int,
     score: float,
     identity_min_quality: int = 0,
+    mixed_bases: MixedBaseRule | None = None,
 ) -> AssemblyResult:
     target_indices = [int(index) for index in alignment.indices[0]]
     query_indices = [int(index) for index in alignment.indices[1]]
@@ -203,7 +205,12 @@ def _extract_assembly_result(
     ]
     # Both reads vote in every column they span, gaps included, weighted by
     # quality (abi_sauce.consensus_calling).
-    calls = call_consensus([left_cells, right_cells], min_quality=min_consensus_quality)
+    calls = call_consensus(
+        [left_cells, right_cells],
+        min_quality=min_consensus_quality,
+        strands=("forward", chosen_right_orientation),
+        mixed=mixed_bases,
+    )
 
     aligned_left_chars: list[str] = []
     aligned_right_chars: list[str] = []

@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal, TypeAlias
+from typing import TYPE_CHECKING, Literal, TypeAlias
 
 from abi_sauce.alignment_policy import AlignmentStrand
+
+if TYPE_CHECKING:
+    from abi_sauce.consensus_calling import MixedBaseRule
 
 AssemblyStrand: TypeAlias = AlignmentStrand
 ConflictResolution: TypeAlias = Literal[
@@ -12,6 +15,7 @@ ConflictResolution: TypeAlias = Literal[
     "quality_resolved",
     "majority_resolved",
     "ambiguous",
+    "mixed",
 ]
 
 
@@ -42,6 +46,29 @@ class AssemblyConfig:
     consensus_trim_run: int = 20
     consensus_trim_quality: int = 20
     consensus_trim_single_read: bool = False
+    # Assemblies: the viewer steps through a disagreement when the voting reads
+    # against the consensus add up to this quality (a Phred sum), or the
+    # consensus is N or a mixed base there; it counts the rest.
+    disagreement_min_quality: int = 20
+    # Assemblies: call a mixed base (R, Y, S, W, K, M) where the reads agree
+    # less than mixed_agreement percent on one base and the next base is held
+    # by mixed_min_reads reads or more on both strands, worth
+    # min_consensus_quality or more (abi_sauce.consensus_calling).
+    call_mixed_bases: bool = False
+    mixed_agreement: float = 80.0
+    mixed_min_reads: int = 2
+
+    def mixed_base_rule(self) -> MixedBaseRule | None:
+        """The rule for mixed bases, when they are called."""
+        from abi_sauce.consensus_calling import MixedBaseRule
+
+        if not self.call_mixed_bases:
+            return None
+        return MixedBaseRule(
+            agreement=self.mixed_agreement,
+            min_reads=self.mixed_min_reads,
+            min_quality=self.min_consensus_quality,
+        )
 
 
 @dataclass(frozen=True, slots=True)

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from collections.abc import Callable, Iterable
 import hashlib
 from typing import Any, TypeAlias, TypeVar, cast
@@ -366,7 +367,13 @@ def build_assembly_viewer_payload_for(
     grid = grid_for_computed_assembly(computed_assembly)
     if grid is None:
         return None
-    grid = with_kept_consensus(grid, computed_assembly.kept)
+    grid = replace(
+        with_kept_consensus(grid, computed_assembly.kept),
+        disagreement_min_quality=(
+            computed_assembly.definition.config.disagreement_min_quality
+        ),
+        mixed_min_reads=computed_assembly.definition.config.mixed_min_reads,
+    )
     if computed_assembly.flipped:
         grid = reverse_complement_grid(
             grid,

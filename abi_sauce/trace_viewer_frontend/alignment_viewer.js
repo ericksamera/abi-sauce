@@ -67,7 +67,64 @@ const KIND = Object.freeze({
   split: { label: "Split", tone: "split", colour: "#a855f7" },
   difference: { label: "Difference", tone: "error", colour: "#ef4444" },
   conflict: { label: "Conflict", tone: "warning", colour: "#f59e0b" },
+  // An assembly's disagreements, judged from the consensus votes.
+  unresolved: { label: "N", plural: "N", tone: "split", colour: "#a78bfa" },
+  mixed: {
+    label: "Mixed base",
+    plural: "mixed bases",
+    tone: "info",
+    colour: "#2dd4bf",
+  },
+  possible_mixed: {
+    label: "Possible mixed base",
+    plural: "possible mixed bases",
+    tone: "info",
+    colour: "#2dd4bf",
+  },
+  against: {
+    label: "Against",
+    plural: "against",
+    tone: "warning",
+    colour: "#f59e0b",
+  },
+  outvoted: {
+    label: "Outvoted",
+    plural: "outvoted",
+    tone: "neutral",
+    colour: "#9ca3af",
+  },
+  no_vote: {
+    label: "No vote",
+    plural: "no vote",
+    tone: "neutral",
+    colour: "#9ca3af",
+  },
 });
+// Assembly disagreements counted but not stepped through ("Worth a look").
+const SKIPPED = new Set(["outvoted", "no_vote"]);
+const STEPPED_KINDS = new Set([
+  "unresolved",
+  "mixed",
+  "possible_mixed",
+  "against",
+  ...SKIPPED,
+]);
+const MIXED = Object.freeze({
+  R: "AG",
+  Y: "CT",
+  S: "CG",
+  W: "AT",
+  K: "GT",
+  M: "AC",
+});
+
+function kindCount(kind, count) {
+  const entry = KIND[kind];
+  const label = entry.label === "N" ? "N" : entry.label.toLowerCase();
+  if (count === 1) return `1 ${label}`;
+  return `${count} ${entry.plural ?? `${label}s`}`;
+}
+
 const INSERT_COLOUR = "#a78bfa";
 const FLAG_COLOUR = "#f59e0b";
 const STOP_COLOUR = "#dc2626";
@@ -95,6 +152,7 @@ function loadPrefs() {
     sampleProtein: true,
     col: 12,
     zoom: "bases",
+    stepAll: false,
   };
   try {
     const stored = JSON.parse(localStorage.getItem(PREFS_KEY) || "{}");
@@ -106,6 +164,7 @@ function loadPrefs() {
       sampleProtein: stored.sampleProtein !== false,
       col: clamp(Number(stored.col) || defaults.col, MIN_COL, MAX_COL),
       zoom: stored.zoom === "whole" ? "whole" : "bases",
+      stepAll: stored.stepAll === true,
     };
   } catch {
     return defaults;
@@ -223,6 +282,10 @@ const TEMPLATE = `
     <label class="abi-tv-ctl abi-av-if-coding" title="A row of amino acids above each read: its sample's protein, read in the sample's own frame"><input type="checkbox" class="abi-av-show-sample-protein">Each sample's protein</label>
     <label class="abi-tv-ctl"><input type="checkbox" class="abi-av-show-dots">Dots for agreeing bases</label>
     <span class="abi-tv-spacer"></span>
+    <div class="abi-av-seg abi-av-step" role="group" aria-label="Disagreements to step through" hidden>
+      <button type="button" class="abi-av-stepbtn" data-step="look" title="N, mixed bases, and calls the reads against the consensus back with enough quality"></button>
+      <button type="button" class="abi-av-stepbtn" data-step="all" title="Every column where the reads show more than one letter"></button>
+    </div>
     <button type="button" class="abi-tv-btn abi-av-prev" aria-label="Previous disagreement" title="Previous disagreement (P)">‹</button>
     <span class="abi-av-counter" role="status"></span>
     <button type="button" class="abi-tv-btn abi-av-next" aria-label="Next disagreement" title="Next disagreement (N)">›</button>
@@ -282,6 +345,8 @@ class AlignmentViewer {
     );
     this.ctx = this.canvas.getContext("2d");
     this.counterEl = $(".abi-av-counter");
+    this.stepGroup = $(".abi-av-step");
+    this.stepBtns = [...this.root.querySelectorAll(".abi-av-stepbtn")];
     this.prevBtn = $(".abi-av-prev");
     this.nextBtn = $(".abi-av-next");
     this.narrowerBtn = $(".abi-av-narrower");
@@ -318,6 +383,11 @@ class AlignmentViewer {
     this.offset = 0;
     this.selected = null;
     this.current = -1;
+    this.allDisagreements = [];
+    this.disagreements = [];
+    this.skipped = [];
+    this.skippedColumns = new Set();
+    this.canStep = false;
     this.frame = 0;
     this.listeners = [];
     this.drag = null;
@@ -452,7 +522,12 @@ class AlignmentViewer {
           .map((feature) => feature.lane),
       ),
     ].sort((a, b) => a - b);
-    this.disagreements = data.disagreements || [];
+    // Every disagreement; those stepped through are this.disagreements.
+    this.allDisagreements = data.disagreements || [];
+    this.canStep = this.allDisagreements.some((item) =>
+      STEPPED_KINDS.has(item.kind),
+    );
+    this.filterDisagreements();
     // An assembly's kept consensus, [first, last] columns, once its ends are
     // trimmed; disagreements in the trimmed ends are only counted.
     this.kept = Array.isArray(data.kept) ? data.kept : null;
@@ -1318,7 +1393,13 @@ class AlignmentViewer {
       : this.data.consensus[column];
     const quality = row.qual[column];
     const low = quality !== 255 && quality < this.lowQuality;
-    if (base === expected) return { base, kind: "agree", quality, low };
+    if (
+      base === expected ||
+      (MIXED[expected] && MIXED[expected].includes(base))
+    )
+      return { base, kind: "agree", quality, low };
+    if (this.skippedColumns.has(column))
+      return { base, kind: "skipped", quality, low };
     if (base === "-") return { base, kind: "gap", quality, low };
     if (expected === "-") return { base, kind: "insert", quality, low };
     return { base, kind: "mismatch", quality, low };
@@ -1348,6 +1429,18 @@ class AlignmentViewer {
         ctx.fillStyle = state.low ? p.soft : p.muted;
         if (state.base === "-") ctx.fillText("–", mid, yMid);
         else ctx.fillText(prefs.dots ? "·" : state.base, mid, yMid);
+        continue;
+      }
+      if (state.kind === "skipped") {
+        // Outvoted, or a non-voting call: shown, not flagged.
+        if (state.base === "-") {
+          ctx.fillStyle = "rgba(239, 68, 68, 0.1)";
+          ctx.fillRect(cx + 0.5, top + 1, cw - 1, ROW.bases - 2);
+        }
+        if (!letters) continue;
+        ctx.font = `${codeSize}px ${p.codeFont}`;
+        ctx.fillStyle = p.soft;
+        ctx.fillText(state.base === "-" ? "–" : state.base, mid, yMid);
         continue;
       }
       ctx.font = `600 ${codeSize}px ${p.codeFont}`;
@@ -1701,6 +1794,14 @@ class AlignmentViewer {
         Math.max(1.5, rowStep - 1.5),
       );
     });
+    ctx.fillStyle = p.soft;
+    for (const item of this.skipped)
+      ctx.fillRect(
+        ox(item.start),
+        height - 9,
+        Math.max(1, (item.end - item.start + 1) * scale),
+        7,
+      );
     for (const item of this.disagreements) {
       ctx.fillStyle = KIND[item.kind].colour;
       ctx.fillRect(
@@ -1736,13 +1837,87 @@ class AlignmentViewer {
 
   // ---- status, counter and table -------------------------------------------
 
+  // "Worth a look" leaves out an assembly's outvoted and non-voting columns;
+  // they stay dimmed in the reads and as short ticks in the overview.
+  filterDisagreements() {
+    const all = this.allDisagreements;
+    const skipping = this.canStep && !prefs.stepAll;
+    this.disagreements = skipping
+      ? all.filter((item) => !SKIPPED.has(item.kind))
+      : all;
+    this.skipped = skipping ? all.filter((item) => SKIPPED.has(item.kind)) : [];
+    this.skippedColumns = new Set();
+    for (const item of this.skipped)
+      for (let column = item.start; column <= item.end; column += 1)
+        this.skippedColumns.add(column);
+    this.stepGroup.hidden = !this.canStep;
+    if (this.canStep) {
+      const listed = all.filter((item) => !SKIPPED.has(item.kind)).length;
+      const [look, every] = this.stepBtns;
+      look.textContent = `Worth a look · ${fmt(listed)}`;
+      every.textContent = `Everything · ${fmt(all.length)}`;
+      for (const button of this.stepBtns)
+        button.setAttribute(
+          "aria-pressed",
+          String((button.dataset.step === "all") === prefs.stepAll),
+        );
+    }
+  }
+
+  setStepAll(stepAll) {
+    if (prefs.stepAll === stepAll) return;
+    const item = this.disagreements[this.current] || null;
+    prefs.stepAll = stepAll;
+    savePrefs();
+    this.filterDisagreements();
+    const column = item ? item.start : this.selected;
+    this.current =
+      column === null
+        ? -1
+        : this.disagreements.findIndex(
+            (entry) => entry.start <= column && entry.end >= column,
+          );
+    this.renderTable();
+    this.updateStatus();
+    this.requestDraw();
+  }
+
+  listNote() {
+    const parts = [];
+    if (this.skipped.length) {
+      const counts = { outvoted: 0, no_vote: 0 };
+      for (const item of this.skipped) counts[item.kind] += 1;
+      const left = [];
+      if (counts.outvoted)
+        left.push(`${fmt(counts.outvoted)} outvoted by better reads`);
+      if (counts.no_vote)
+        left.push(
+          `${fmt(counts.no_vote)} with only N or mixed-base calls, which don't vote`,
+        );
+      parts.push(`Not listed: ${left.join(", ")}.`);
+    }
+    const trimmed = this.trimmedDisagreements;
+    if (trimmed)
+      parts.push(
+        `${fmt(trimmed)} more disagreement${trimmed === 1 ? "" : "s"} in the trimmed ends of the consensus, not listed.`,
+      );
+    return parts.join(" ");
+  }
+
   updateCounter() {
     const count = this.disagreements.length;
+    const looking = this.canStep && !prefs.stepAll;
     this.counterEl.textContent = count
       ? this.current >= 0
-        ? `Disagreement ${this.current + 1} of ${count}`
-        : `${count} disagreement${count === 1 ? "" : "s"}`
-      : "No disagreements";
+        ? looking
+          ? `Worth a look ${this.current + 1} of ${count}`
+          : `Disagreement ${this.current + 1} of ${count}`
+        : looking
+          ? `${count} worth a look`
+          : `${count} disagreement${count === 1 ? "" : "s"}`
+      : looking
+        ? "Nothing worth a look"
+        : "No disagreements";
     this.prevBtn.disabled = !count;
     this.nextBtn.disabled = !count;
   }
@@ -1800,7 +1975,7 @@ class AlignmentViewer {
       start = this.selected;
       end = this.selected;
       item =
-        this.disagreements.find(
+        this.allDisagreements.find(
           (entry) => entry.start <= start && entry.end >= start,
         ) || null;
     } else if (this.current >= 0) {
@@ -1812,9 +1987,8 @@ class AlignmentViewer {
       const counts = {};
       for (const entry of this.disagreements)
         counts[entry.kind] = (counts[entry.kind] || 0) + 1;
-      const parts = Object.entries(counts).map(
-        ([kind, count]) =>
-          `${count} ${KIND[kind].label.toLowerCase()}${count === 1 ? "" : "s"}`,
+      const parts = Object.entries(counts).map(([kind, count]) =>
+        kindCount(kind, count),
       );
       this.whereEl.textContent = `${this.rows.length} read${this.rows.length === 1 ? "" : "s"}`;
       this.detailEl.textContent = parts.length
@@ -1863,6 +2037,7 @@ class AlignmentViewer {
         );
     if (!covering.length) parts.push("no reads here");
     if (item?.feature) parts.push(`${item.feature}: ${this.effectText(item)}`);
+    if (item?.why) parts.push(item.why);
     this.detailEl.textContent = parts.join(" · ");
     const target = item?.rows?.length ? item.rows[0] : covering[0];
     if (target !== undefined && this.setTrigger) {
@@ -1979,21 +2154,21 @@ class AlignmentViewer {
         "abi-av-empty",
         this.reference
           ? "The reads agree with the reference everywhere they cover it."
-          : this.kept || this.trimmedDisagreements
-            ? "The reads agree everywhere in the kept consensus."
-            : this.rows.length === 2
-              ? "The two reads agree everywhere they overlap."
-              : "The reads agree everywhere they overlap.",
+          : this.skipped.length
+            ? "Nothing worth a look: every disagreement here is outvoted or only N and mixed-base calls."
+            : this.kept || this.trimmedDisagreements
+              ? "The reads agree everywhere in the kept consensus."
+              : this.rows.length === 2
+                ? "The two reads agree everywhere they overlap."
+                : "The reads agree everywhere they overlap.",
       );
       td.colSpan = 7;
       tr.appendChild(td);
       rows.push(tr);
     }
-    const trimmed = this.trimmedDisagreements;
-    this.trimmedNote.hidden = !trimmed;
-    this.trimmedNote.textContent = trimmed
-      ? `${fmt(trimmed)} more disagreement${trimmed === 1 ? "" : "s"} in the trimmed ends of the consensus, not listed.`
-      : "";
+    const note = this.listNote();
+    this.trimmedNote.hidden = !note;
+    this.trimmedNote.textContent = note;
     this.tableBody.replaceChildren(...rows);
     this.markTable();
   }
@@ -3059,6 +3234,10 @@ class AlignmentViewer {
       savePrefs();
       this.renderMatrix();
     });
+    for (const button of this.stepBtns)
+      this.listen(button, "click", () =>
+        this.setStepAll(button.dataset.step === "all"),
+      );
     this.listen(this.prevBtn, "click", () => this.step(-1));
     this.listen(this.nextBtn, "click", () => this.step(1));
     this.listen(this.openBtn, "click", () => {

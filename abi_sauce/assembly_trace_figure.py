@@ -59,6 +59,7 @@ _LIGHT_THEME: Final[AssemblyTraceFigureTheme] = AssemblyTraceFigureTheme(
         "quality_resolved": "rgba(245, 158, 11, 0.14)",
         "majority_resolved": "rgba(168, 85, 247, 0.14)",
         "ambiguous": "rgba(239, 68, 68, 0.14)",
+        "mixed": "rgba(20, 184, 166, 0.16)",
     },
 )
 
@@ -88,6 +89,7 @@ _DARK_THEME: Final[AssemblyTraceFigureTheme] = AssemblyTraceFigureTheme(
         "quality_resolved": "rgba(245, 158, 11, 0.18)",
         "majority_resolved": "rgba(168, 85, 247, 0.18)",
         "ambiguous": "rgba(239, 68, 68, 0.18)",
+        "mixed": "rgba(45, 212, 191, 0.18)",
     },
 )
 

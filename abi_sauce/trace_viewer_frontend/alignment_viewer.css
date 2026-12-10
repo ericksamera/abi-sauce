@@ -9,7 +9,8 @@
   border-radius: var(--st-base-radius, 0.5rem);
 }
 
-.abi-av-segbtn {
+.abi-av-segbtn,
+.abi-av-stepbtn {
   font: inherit;
   font-size: 13px;
   color: inherit;
@@ -22,12 +23,14 @@
   white-space: nowrap;
 }
 
-.abi-av-segbtn[aria-pressed="true"] {
+.abi-av-segbtn[aria-pressed="true"],
+.abi-av-stepbtn[aria-pressed="true"] {
   background: color-mix(in srgb, var(--st-text-color) 14%, transparent);
   font-weight: 600;
 }
 
 .abi-av-segbtn:focus-visible,
+.abi-av-stepbtn:focus-visible,
 .abi-av-table tbody tr:focus-visible {
   outline: 2px solid var(--st-primary-color);
   outline-offset: -2px;
@@ -433,4 +436,8 @@
 
 .abi-av-trimmed-note {
   margin: 8px 0 6px;
+}
+
+.abi-av-step[hidden] {
+  display: none;
 }

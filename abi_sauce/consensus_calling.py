@@ -19,6 +19,15 @@ Where the consensus quality is below a threshold (Q20 by default), the
 consensus says N rather than guess; where a gap wins, the column has no base.
 An N read base, or a mixed-base call (W, K, R, Y, M, S...), carries no choice
 of base and does not vote.
+
+Mixed bases, on request (``MixedBaseRule``): where the reads agree less than a
+threshold on one base, and the next base is held by enough reads on both
+strands with enough quality behind it, the column is called as the IUPAC code
+of the two (R for A and G, and so on). For this, a read's own mixed-base call
+votes half its quality for each of its two bases, since the read saw both
+peaks. Two templates in one sample (16S gene copies that differ, a mixed
+culture, a heterozygote) look like this; a read error rarely does, as it
+seldom repeats in two reads on both strands.
 """
 
 from __future__ import annotations
@@ -38,6 +47,18 @@ UNKNOWN_QUALITY: Final[int] = 20
 # What a read can vote for. N and mixed-base calls (IUPAC W, K, R, Y, M, S...)
 # say the read can't tell, so they don't vote.
 _VOTING: Final[frozenset[str]] = frozenset("ACGT-")
+# Two-base IUPAC codes, and the code for each pair of bases.
+MIXED_CODES: Final[dict[str, str]] = {
+    "R": "AG",
+    "Y": "CT",
+    "S": "CG",
+    "W": "AT",
+    "K": "GT",
+    "M": "AC",
+}
+_CODE_FOR_PAIR: Final[dict[frozenset[str], str]] = {
+    frozenset(pair): code for code, pair in MIXED_CODES.items()
+}
 
 ReadCell = tuple[str, int | None]  # (base or "-", quality)
 
@@ -46,6 +67,21 @@ ReadCell = tuple[str, int | None]  # (base or "-", quality)
 class Vote:
     base: str  # A, C, G, T, N or "-"
     quality: int
+    # Which read cast it, and that read's strand (for mixed bases).
+    read: int = field(default=-1, compare=False)
+    strand: str = field(default="", compare=False)
+
+
+@dataclass(frozen=True, slots=True)
+class MixedBaseRule:
+    """When a column is called as a mixed base (see the module docstring)."""
+
+    # The top base's share of the vote, in percent, below which a mixed base
+    # may be called.
+    agreement: float = 80.0
+    # Reads holding the other base, and the quality they must add up to.
+    min_reads: int = 2
+    min_quality: int = DEFAULT_MIN_CONSENSUS_QUALITY
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,15 +97,20 @@ def _quality(value: int | None) -> int:
     return UNKNOWN_QUALITY if value is None else max(0, int(value))
 
 
-def column_votes(rows: Sequence[Sequence[ReadCell]]) -> list[list[Vote]]:
+def column_votes(
+    rows: Sequence[Sequence[ReadCell]],
+    strands: Sequence[str] | None = None,
+) -> list[list[Vote]]:
     """Each column's votes, from each read's cells across the columns.
 
     A row is one read: ``("-", None)`` where it has no base. Gaps before the
     read's first base or after its last are outside it and do not vote.
+    ``strands`` gives each row's strand, for mixed bases.
     """
     length = max((len(row) for row in rows), default=0)
     votes: list[list[Vote]] = [[] for _ in range(length)]
-    for row in rows:
+    for read, row in enumerate(rows):
+        strand = strands[read] if strands is not None else ""
         covered = [index for index, (base, _q) in enumerate(row) if base != GAP]
         if not covered:
             continue
@@ -87,23 +128,67 @@ def column_votes(rows: Sequence[Sequence[ReadCell]]) -> list[list[Vote]]:
             base, quality = row[index]
             if base != GAP:
                 previous_quality = _quality(quality)
-                votes[index].append(Vote(base.upper(), previous_quality))
+                votes[index].append(Vote(base.upper(), previous_quality, read, strand))
                 continue
             flanks = [
                 value
                 for value in (previous_quality, next_quality[index])
                 if value is not None
             ]
-            votes[index].append(Vote(GAP, min(flanks) if flanks else 0))
+            votes[index].append(Vote(GAP, min(flanks) if flanks else 0, read, strand))
     return votes
+
+
+def _mixed_call(
+    votes: Sequence[Vote], rule: MixedBaseRule, depth: int
+) -> ConsensusCall | None:
+    """A mixed-base call for the column, if it meets ``rule``."""
+    weights: dict[str, float] = {}
+    holders: dict[str, set[tuple[int, str]]] = {}
+    for vote in votes:
+        if vote.base in _VOTING:
+            shares: tuple[tuple[str, float], ...] = ((vote.base, vote.quality),)
+        elif vote.base in MIXED_CODES:
+            shares = tuple((base, vote.quality / 2) for base in MIXED_CODES[vote.base])
+        else:
+            continue
+        for base, weight in shares:
+            weights[base] = weights.get(base, 0.0) + weight
+            holders.setdefault(base, set()).add((vote.read, vote.strand))
+    total = sum(weights.values())
+    if total <= 0 or len(weights) < 2:
+        return None
+    ranked = sorted(weights, key=lambda base: (-weights[base], base))
+    top, second = ranked[0], ranked[1]
+    if GAP in (top, second):
+        return None
+    if weights[top] / total * 100 >= rule.agreement:
+        return None
+    if weights[second] < rule.min_quality:
+        return None
+    reads = holders[second]
+    if len({read for read, _ in reads}) < rule.min_reads:
+        return None
+    if len({strand for _, strand in reads if strand}) < 2:
+        return None
+    third = weights[ranked[2]] if len(ranked) > 2 else 0
+    quality = min(MAX_CONSENSUS_QUALITY, round(weights[top] + weights[second] - third))
+    return ConsensusCall(
+        _CODE_FOR_PAIR[frozenset((top, second))], quality, "mixed", depth
+    )
 
 
 def call_column(
     votes: Sequence[Vote],
     *,
     min_quality: int = DEFAULT_MIN_CONSENSUS_QUALITY,
+    mixed: MixedBaseRule | None = None,
 ) -> ConsensusCall:
     """The consensus of one column's votes (see the module docstring)."""
+    if mixed is not None:
+        call = _mixed_call(votes, mixed, len(votes))
+        if call is not None:
+            return call
     scores: Counter[str] = Counter()
     counts: Counter[str] = Counter()
     for vote in votes:
@@ -135,9 +220,14 @@ def call_consensus(
     rows: Sequence[Sequence[ReadCell]],
     *,
     min_quality: int = DEFAULT_MIN_CONSENSUS_QUALITY,
+    strands: Sequence[str] | None = None,
+    mixed: MixedBaseRule | None = None,
 ) -> list[ConsensusCall]:
     """One call per column, from the reads' cells (see ``column_votes``)."""
-    return [call_column(votes, min_quality=min_quality) for votes in column_votes(rows)]
+    return [
+        call_column(votes, min_quality=min_quality, mixed=mixed)
+        for votes in column_votes(rows, strands)
+    ]
 
 
 def kept_range(
@@ -189,8 +279,10 @@ __all__ = [
     "DEFAULT_MIN_CONSENSUS_QUALITY",
     "GAP",
     "MAX_CONSENSUS_QUALITY",
+    "MIXED_CODES",
     "UNKNOWN_QUALITY",
     "ConsensusCall",
+    "MixedBaseRule",
     "ReadCell",
     "Vote",
     "call_column",

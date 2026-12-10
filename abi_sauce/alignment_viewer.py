@@ -51,6 +51,7 @@ from abi_sauce.alignment_frames import (
 )
 from abi_sauce.assembly_trace import AssemblyTraceRowSource
 from abi_sauce.assembly_types import AssemblyResult, MultiAssemblyResult
+from abi_sauce.consensus_calling import MIXED_CODES, UNKNOWN_QUALITY
 from abi_sauce.models import SequenceRecord, is_sequence_only
 from abi_sauce.read_navigation import ReadStrand, strand_window
 from abi_sauce.reference_alignment_types import (
@@ -64,7 +65,7 @@ from abi_sauce.trace_coordinates import oriented_trim_interval
 from abi_sauce.trace_viewer import display_trim_windows
 from abi_sauce.trimming import TrimResult
 
-ALIGNMENT_VIEWER_PAYLOAD_VERSION: Final[int] = 7
+ALIGNMENT_VIEWER_PAYLOAD_VERSION: Final[int] = 8
 TRACE_SAMPLES_PER_COLUMN: Final[int] = 10
 LOW_QUALITY: Final[int] = 20
 # One read at this quality (or two at LOW_QUALITY) is enough to count an allele
@@ -83,10 +84,23 @@ DisagreementKind = Literal[
     "split",
     "difference",
     "conflict",
+    # Assemblies, judged from the consensus votes (AlignmentGrid.
+    # disagreement_min_quality): stepped through...
+    "unresolved",  # the consensus is N
+    "mixed",  # the consensus is a mixed base (R, Y...)
+    "possible_mixed",  # against, and the other base is on both strands
+    "against",  # the voting reads against add up to the threshold or more
+    # ...and only counted:
+    "outvoted",  # the voting reads against add up to less
+    "no_vote",  # only N or mixed-base calls differ
 ]
+# Assembly disagreements the viewer counts but doesn't step through.
+SKIPPED_DISAGREEMENT_KINDS: Final[frozenset[str]] = frozenset({"outvoted", "no_vote"})
 FrameMode = Literal["none", "consensus", "reads"]
 
 _NO_CELL: Final[str] = " "
+# Calls that vote in an assembly's consensus (abi_sauce.consensus_calling).
+_VOTING_CALLS: Final[frozenset[str]] = frozenset("ACGT-")
 _READ_STRANDS: Final[tuple[str, ...]] = ("forward", "reverse_complement")
 _STATE_CODES: Final[dict[str, str]] = {
     "in": "i",
@@ -139,6 +153,12 @@ class AlignmentGrid:
     # An assembly's kept consensus once its ends are trimmed: first and last
     # columns. Disagreements outside it are only counted.
     kept_columns: tuple[int, int] | None = None
+    # An assembly's rule for which disagreements are worth a look: the voting
+    # reads against the consensus must add up to this quality. None: every
+    # column where reads differ is a "conflict".
+    disagreement_min_quality: int | None = None
+    # Reads, on both strands, that make a disagreement a possible mixed base.
+    mixed_min_reads: int = 2
 
     @property
     def length(self) -> int:
@@ -524,7 +544,12 @@ def _column_disagreement(
         differing = tuple(
             index for index in covering if grid.rows[index].bases[column] != consensus
         )
-        return "conflict", differing or tuple(covering)
+        if grid.disagreement_min_quality is None:
+            return "conflict", differing or tuple(covering)
+        return (
+            _assembly_disagreement(grid, column, covering).kind,
+            differing or tuple(covering),
+        )
 
     if bounds is None or not bounds[0] <= column <= bounds[1]:
         # Read ends hanging past either end of the reference.
@@ -547,6 +572,96 @@ def _column_disagreement(
         )
         return ("variant" if supporting >= 2 else "unconfirmed"), differing
     return "read_error", differing
+
+
+@dataclass(frozen=True, slots=True)
+class _AssemblyCall:
+    kind: DisagreementKind
+    weight: int  # the voting reads against the consensus, summed
+    other: str  # the leading base against it ("" if none)
+    other_reads: int
+
+
+def _assembly_disagreement(
+    grid: AlignmentGrid, column: int, covering: Sequence[int]
+) -> _AssemblyCall:
+    """How much an assembly column's disagreement matters, from its votes."""
+    consensus = grid.consensus[column]
+    against: dict[str, list[tuple[int, int]]] = {}
+    for index in covering:
+        row = grid.rows[index]
+        base = row.bases[column]
+        if base == consensus or base not in _VOTING_CALLS:
+            continue
+        quality = _call_quality(row, column)
+        against.setdefault(base, []).append(
+            (index, UNKNOWN_QUALITY if quality is None else quality)
+        )
+    weight = sum(quality for votes in against.values() for _, quality in votes)
+    other = max(against, key=lambda base: sum(q for _, q in against[base]), default="")
+    other_rows = [index for index, _ in against.get(other, [])]
+    threshold = grid.disagreement_min_quality or 0
+
+    def call(kind: DisagreementKind) -> _AssemblyCall:
+        return _AssemblyCall(kind, weight, other, len(other_rows))
+
+    if consensus in MIXED_CODES:
+        return call("mixed")
+    if consensus == "N":
+        return call("unresolved")
+    if weight >= threshold and against:
+        strands = {grid.rows[index].strand for index in other_rows}
+        if (
+            other != "-"
+            and len(other_rows) >= grid.mixed_min_reads
+            and len(strands) >= 2
+        ):
+            return call("possible_mixed")
+        return call("against")
+    return call("outvoted" if against else "no_vote")
+
+
+def _assembly_why(grid: AlignmentGrid, item: Disagreement) -> str | None:
+    """One line on why an assembly disagreement is (or isn't) worth a look."""
+    if grid.disagreement_min_quality is None or grid.reference is not None:
+        return None
+    column = item.start
+    covering = [
+        index for index, row in enumerate(grid.rows) if row.bases[column] != _NO_CELL
+    ]
+    found = _assembly_disagreement(grid, column, covering)
+    threshold = grid.disagreement_min_quality
+    other = "a gap" if found.other == "-" else found.other
+    consensus_quality = (
+        None if grid.consensus_qualities is None else grid.consensus_qualities[column]
+    )
+    if item.kind == "mixed":
+        code = grid.consensus[column]
+        return (
+            f"The reads hold both {' and '.join(MIXED_CODES[code])}: "
+            f"the consensus calls {code}"
+        )
+    if item.kind == "unresolved":
+        lead = "" if consensus_quality is None else f" by only Q{consensus_quality}"
+        return f"No base leads{lead}: the consensus says N"
+    if item.kind == "possible_mixed":
+        return (
+            f"The reads against add up to Q{found.weight}, and {other} is in "
+            f"{found.other_reads} reads on both strands: possibly a mixed base"
+        )
+    if item.kind == "against":
+        return (
+            f"The reads against the consensus add up to Q{found.weight} "
+            f"(Q{threshold} or more is worth a look)"
+        )
+    if item.kind == "outvoted":
+        return (
+            f"Outvoted: the reads against add up to only Q{found.weight}, "
+            f"below Q{threshold}"
+        )
+    if item.kind == "no_vote":
+        return "Only N or mixed-base calls differ, and they don't vote"
+    return None
 
 
 def _call_quality(row: AlignmentGridRow, column: int) -> int | None:
@@ -1814,6 +1929,7 @@ def build_alignment_viewer_payload(
                 "start": disagreement.start,
                 "end": disagreement.end,
                 "kind": disagreement.kind,
+                "why": _assembly_why(grid, disagreement),
                 "rows": list(disagreement.rows),
                 **effects,
                 "run": _disagreement_run(
@@ -1915,6 +2031,7 @@ def build_alignment_viewer_payload(
 
 __all__ = [
     "ALIGNMENT_VIEWER_PAYLOAD_VERSION",
+    "SKIPPED_DISAGREEMENT_KINDS",
     "AlignmentGrid",
     "AlignmentGridRow",
     "AlignmentKind",
