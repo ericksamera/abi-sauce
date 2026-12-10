@@ -92,6 +92,7 @@ function loadPrefs() {
     translation: true,
     dots: false,
     varying: true,
+    sampleProtein: true,
     col: 12,
     zoom: "bases",
   };
@@ -102,6 +103,7 @@ function loadPrefs() {
       translation: stored.translation !== false,
       dots: stored.dots === true,
       varying: stored.varying !== false,
+      sampleProtein: stored.sampleProtein !== false,
       col: clamp(Number(stored.col) || defaults.col, MIN_COL, MAX_COL),
       zoom: stored.zoom === "whole" ? "whole" : "bases",
     };
@@ -200,6 +202,15 @@ function niceStep(pixelsPerUnit, minPixels) {
 }
 
 const TEMPLATE = `
+  <div class="abi-av-proteins" hidden>
+    <div class="abi-av-proteins-title">Protein by sample <span class="abi-av-sub abi-av-proteins-note"></span></div>
+    <div class="abi-av-tablewrap">
+      <table class="abi-av-table">
+        <thead><tr><th scope="col">Samples</th><th scope="col">Feature</th><th scope="col">Protein change</th><th scope="col">Protein</th><th scope="col">Caused by</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </div>
   <div class="abi-tv-toolbar abi-av-toolbar">
     <div class="abi-av-seg" role="group" aria-label="Zoom">
       <button type="button" class="abi-av-segbtn" data-zoom="bases">Bases</button>
@@ -209,6 +220,7 @@ const TEMPLATE = `
     <button type="button" class="abi-tv-btn abi-av-wider" aria-label="Wider columns" title="Wider columns (+)">+</button>
     <label class="abi-tv-ctl"><input type="checkbox" class="abi-av-show-traces">Traces</label>
     <label class="abi-tv-ctl abi-av-if-coding"><input type="checkbox" class="abi-av-show-translation">Translation</label>
+    <label class="abi-tv-ctl abi-av-if-coding" title="A row of amino acids above each read: its sample's protein, read in the sample's own frame"><input type="checkbox" class="abi-av-show-sample-protein">Each sample's protein</label>
     <label class="abi-tv-ctl"><input type="checkbox" class="abi-av-show-dots">Dots for agreeing bases</label>
     <span class="abi-tv-spacer"></span>
     <button type="button" class="abi-tv-btn abi-av-prev" aria-label="Previous disagreement" title="Previous disagreement (P)">‹</button>
@@ -249,15 +261,6 @@ const TEMPLATE = `
       </table>
     </div>
   </div>
-  <div class="abi-av-proteins" hidden>
-    <div class="abi-av-proteins-title">Protein by read</div>
-    <div class="abi-av-tablewrap">
-      <table class="abi-av-table">
-        <thead><tr><th scope="col">Reads</th><th scope="col">Feature</th><th scope="col">Protein change</th><th scope="col">Protein</th><th scope="col">Indels</th></tr></thead>
-        <tbody></tbody>
-      </table>
-    </div>
-  </div>
   <div class="abi-tv-menu abi-av-menu" role="menu" hidden></div>
   <span class="abi-tv-probe"></span>
 `;
@@ -286,6 +289,7 @@ class AlignmentViewer {
     this.showTraces = $(".abi-av-show-traces");
     this.showTranslation = $(".abi-av-show-translation");
     this.showDots = $(".abi-av-show-dots");
+    this.showSampleProtein = $(".abi-av-show-sample-protein");
     this.badgeEl = $(".abi-av-badge");
     this.whereEl = $(".abi-av-where");
     this.detailEl = $(".abi-av-detail");
@@ -303,6 +307,7 @@ class AlignmentViewer {
     this.matrixBody = $(".abi-av-matrix tbody");
     this.proteinsEl = $(".abi-av-proteins");
     this.proteinBody = $(".abi-av-proteins tbody");
+    this.proteinNote = $(".abi-av-proteins-note");
     this.probe = $(".abi-tv-probe");
 
     this.data = null;
@@ -318,6 +323,7 @@ class AlignmentViewer {
     this.showTraces.checked = prefs.traces;
     this.showTranslation.checked = prefs.translation;
     this.showDots.checked = prefs.dots;
+    this.showSampleProtein.checked = prefs.sampleProtein;
     this.onlyVarying.checked = prefs.varying;
     this.bindEvents();
   }
@@ -455,6 +461,14 @@ class AlignmentViewer {
     // Reads that share a sample name are one sample (see group_rows_by_sample).
     this.samples = data.samples || [];
     this.sites = data.sites || [];
+    this.sampleOfRow = this.rows.map(() => 0);
+    this.samples.forEach((sample, index) => {
+      for (const row of sample.rows) this.sampleOfRow[row] = index;
+    });
+    this.sampleProteins = data.sample_proteins || [];
+    this.sampleFrames = (data.sample_frames || [])
+      .map((entry) => ({ ...entry, feature: featureById.get(entry.feature) }))
+      .filter((entry) => entry.feature);
     this.coverage = this.computeCoverage();
     this.root.classList.toggle("abi-av-no-coding", !this.codingLanes.length);
 
@@ -599,6 +613,8 @@ class AlignmentViewer {
       bandEdge: alpha(0.3),
       trace: dark ? DARK_TRACE : LIGHT_TRACE,
       good: dark ? "#22c55e" : "#16a34a",
+      goodSoft: dark ? "rgba(34, 197, 94, 0.24)" : "rgba(22, 163, 74, 0.18)",
+      goodSofter: dark ? "rgba(34, 197, 94, 0.14)" : "rgba(22, 163, 74, 0.1)",
       part: "#eab308",
       low: "#ef4444",
       cover2: dark ? "rgba(34, 197, 94, 0.45)" : "rgba(22, 163, 74, 0.4)",
@@ -686,8 +702,12 @@ class AlignmentViewer {
 
   // Reads get frame strips when they make different proteins (and the
   // translation is shown).
+  // A row of amino acids above each read: its sample's protein when "Each
+  // sample's protein" is on, else (as before) only where reads differ in frame.
   rowStrips() {
-    return prefs.translation && this.readFrames.length > 0;
+    if (!prefs.translation) return false;
+    if (prefs.sampleProtein && this.sampleFrames.length) return true;
+    return this.readFrames.length > 0;
   }
 
   // The disagreement the status bar describes: the selected column's, or the
@@ -886,15 +906,27 @@ class AlignmentViewer {
     this.rows.forEach((row, index) => {
       let top = tops.rows[index] + ROW.gap;
       if (tops.strip) {
-        for (const entry of this.readFrames)
-          this.drawFrameCodons(
-            ctx,
-            entry.rows[index],
-            top,
-            ROW.lane,
-            first,
-            last,
-          );
+        if (prefs.sampleProtein && this.sampleFrames.length)
+          for (const entry of this.sampleFrames)
+            this.drawFrameCodons(
+              ctx,
+              entry.samples[this.sampleOfRow[index]],
+              top,
+              ROW.lane,
+              first,
+              last,
+              true,
+            );
+        else
+          for (const entry of this.readFrames)
+            this.drawFrameCodons(
+              ctx,
+              entry.rows[index],
+              top,
+              ROW.lane,
+              first,
+              last,
+            );
         top += tops.strip;
       }
       if (traceOn) this.drawTrace(ctx, row, top, first, last);
@@ -1081,7 +1113,9 @@ class AlignmentViewer {
   // Codons of one sequence in its own frame: a green line while it is in the
   // reference's frame, red where it is shifted or changed, the new stop, then
   // hatching to the end of the feature.
-  drawFrameCodons(ctx, frame, top, height, first, last) {
+  // letters: in-frame codons get a faint box and their amino acid too (each
+  // sample's protein), not just a line.
+  drawFrameCodons(ctx, frame, top, height, first, last, letters = false) {
     if (!frame) return;
     const p = this.palette;
     const cw = this.colWidth();
@@ -1094,6 +1128,15 @@ class AlignmentViewer {
       const x0 = this.x(a);
       const w = this.x(b + 1) - x0;
       const mid = x0 + w / 2;
+      if (state === "i" && letters) {
+        ctx.fillStyle = index % 2 ? p.goodSoft : p.goodSofter;
+        ctx.fillRect(x0 + 0.5, top + 1, w - 1, height - 2);
+        if (w >= 10) {
+          ctx.fillStyle = p.text;
+          ctx.fillText(aa, mid, y);
+        }
+        return;
+      }
       if (state === "i") {
         ctx.fillStyle = p.good;
         ctx.fillRect(x0, top + height / 2 - 1, w, 2);
@@ -1856,18 +1899,25 @@ class AlignmentViewer {
     this.markTable();
   }
 
-  // One row per protein a group of reads makes from a coding feature.
+  // One row per protein a group of samples makes from a coding feature, each
+  // sample's reads read together (see _sample_rows).
+  sampleNames(indices) {
+    return indices
+      .map((index) => {
+        const sample = this.samples[index];
+        if (!sample) return "";
+        const strands = sample.rows.map((row) => this.rows[row].strand);
+        return `${sample.name} ${this.strandArrows(strands)}`.trim();
+      })
+      .join(", ");
+  }
+
   renderProteins() {
     const rows = [];
-    for (const protein of this.proteins) {
+    for (const protein of this.sampleProteins) {
+      if (!protein.changed) continue;
       for (const group of protein.groups) {
         const tr = el("tr");
-        const names = group.rows
-          .map(
-            (index) =>
-              `${this.rows[index].strand === "forward" ? "→" : "←"} ${this.rows[index].label}`,
-          )
-          .join(", ");
         const covers = group.complete
           ? ""
           : `covers codons ${fmt(group.codons[0])}–${fmt(group.codons[1])}`;
@@ -1884,7 +1934,7 @@ class AlignmentViewer {
         if (!group.complete && group.length !== null)
           pill.title = "Assumes the part no read covers matches the reference";
         tr.append(
-          el("td", "", names),
+          el("td", "", this.sampleNames(group.samples)),
           el("td", "", protein.name),
           change,
           pill,
@@ -1895,6 +1945,10 @@ class AlignmentViewer {
     }
     this.proteinBody.replaceChildren(...rows);
     this.proteinsEl.hidden = !rows.length;
+    this.proteinNote.textContent =
+      this.samples.length > 1
+        ? `· ${this.samples.length} samples, each read in its own frame`
+        : "";
   }
 
   proteinLabel(group) {
@@ -2174,8 +2228,23 @@ class AlignmentViewer {
         ? ` · reads with the same sample name are read together (${multi.length} sample${multi.length === 1 ? "" : "s"} with more than one read)`
         : "") +
       " · click a column to show it";
+    const proteinColumns = this.sampleProteins.filter((protein) =>
+      protein.groups.some((group) => group.samples.length),
+    );
+    const proteinOf = proteinColumns.map((protein) => {
+      const bySample = new Map();
+      for (const group of protein.groups)
+        for (const index of group.samples) bySample.set(index, group);
+      return bySample;
+    });
     const head = el("tr");
     head.appendChild(el("th", "abi-av-matrix-name", "Sample"));
+    for (const protein of proteinColumns) {
+      const th = el("th", "abi-av-matrix-protein");
+      th.appendChild(el("div", "", "Protein"));
+      th.appendChild(el("div", "abi-av-sub", protein.name));
+      head.appendChild(th);
+    }
     if (!shown.length) {
       const th = el(
         "th",
@@ -2219,6 +2288,24 @@ class AlignmentViewer {
         .map((index) => this.rows[index].source)
         .join("\n");
       tr.appendChild(name);
+      proteinColumns.forEach((protein, column) => {
+        const group = proteinOf[column].get(sampleIndex);
+        const td = el("td", "abi-av-matrix-protein");
+        if (!group) {
+          td.appendChild(el("span", "abi-av-sub", "not covered"));
+        } else {
+          td.appendChild(
+            el(
+              "span",
+              `abi-tv-badge abi-tv-badge-${PROTEIN_PILL[group.status] || "neutral"}`,
+              this.proteinLabel(group),
+            ),
+          );
+          if (group.status !== "same")
+            td.appendChild(el("div", "abi-av-code abi-av-sub", group.name));
+        }
+        tr.appendChild(td);
+      });
       shown.forEach((index) => {
         const site = this.sites[index];
         const allele = site.alleles[sampleIndex];
@@ -2859,6 +2946,7 @@ class AlignmentViewer {
       [this.showTraces, "traces"],
       [this.showTranslation, "translation"],
       [this.showDots, "dots"],
+      [this.showSampleProtein, "sampleProtein"],
     ];
     for (const [input, name] of toggles)
       this.listen(input, "change", () => {

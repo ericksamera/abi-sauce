@@ -6,13 +6,19 @@ from functools import partial
 from pathlib import Path
 from typing import Literal, Protocol, cast
 
+import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
-from abi_sauce.alignment_viewer_component import (
-    read_open_read_request,
-    read_trim_read_request,
-    render_alignment_viewer,
+from abi_sauce.alignment_planning import (
+    PLACEMENT_IDENTITY,
+    PLACEMENT_OVERLAP,
+    AlignmentPlan,
+    PlanReference,
+    engine_for,
+    plan_with_references,
+    plan_without_reference,
+    suggest_base_name,
 )
 from abi_sauce.alignment_state import (
     AlignmentDefinition,
@@ -20,9 +26,13 @@ from abi_sauce.alignment_state import (
     create_alignment_definition,
     delete_alignment_definition,
     set_selected_alignment_id,
-    suggest_alignment_name,
     sync_alignment_session_state,
     update_alignment_definition,
+)
+from abi_sauce.alignment_viewer_component import (
+    read_open_read_request,
+    read_trim_read_request,
+    render_alignment_viewer,
 )
 from abi_sauce.assembly_exports import format_assembly_alignment_fasta
 from abi_sauce.assembly_presenters import (
@@ -63,6 +73,7 @@ from abi_sauce.reference_library_state import (
     list_stored_references,
     store_reference,
 )
+from abi_sauce.reference_screen import fitting, screen_reads
 from abi_sauce.services.alignment_compute import ComputedAlignment
 from abi_sauce.services.batch_trim import PreparedBatch
 from abi_sauce.streamlit_cache import (
@@ -99,23 +110,15 @@ _TRIM_NOTICE_KEY = "alignments.trim_notice"
 _VIEWER_KEY_PREFIX = "alignments.viewer"
 _SELECTED_EVENT_WIDGET_KEY = "alignments.selected_event_widget"
 
-_NEW_NAME_WIDGET_KEY = "alignments.dialog.new.name"
-_NEW_READS_WIDGET_KEY = "alignments.dialog.new.reads"
-_NEW_ENGINE_WIDGET_KEY = "alignments.dialog.new.engine_kind"
-_NEW_REFERENCE_SOURCE_WIDGET_KEY = "alignments.dialog.new.reference_source"
-_NEW_EXISTING_REFERENCE_ID_WIDGET_KEY = "alignments.dialog.new.reference_existing_id"
-_NEW_REFERENCE_INPUT_MODE_WIDGET_KEY = "alignments.dialog.new.reference_input_mode"
-_NEW_REFERENCE_NAME_WIDGET_KEY = "alignments.dialog.new.reference_name"
-_NEW_REFERENCE_TEXT_WIDGET_KEY = "alignments.dialog.new.reference_text"
-_NEW_REFERENCE_UPLOAD_WIDGET_KEY = "alignments.dialog.new.reference_upload"
-_NEW_STRAND_POLICY_WIDGET_KEY = "alignments.dialog.new.strand_policy"
-_NEW_MIN_OVERLAP_WIDGET_KEY = "alignments.dialog.new.min_overlap"
-_NEW_MIN_IDENTITY_WIDGET_KEY = "alignments.dialog.new.min_identity"
-_NEW_QUALITY_MARGIN_WIDGET_KEY = "alignments.dialog.new.quality_margin"
+# Every widget of the New alignment dialog lives under this prefix, so the dialog
+# opens fresh after a create or a cancel.
+_NEW_PREFIX = "alignments.dialog.new."
+_NEW_SUGGESTION_KEY = "alignments.new_alignment.name_suggestion"
+_NEW_PENDING_PICK_KEY = "alignments.new_alignment.pending_reference"
 
 _EDIT_NAME_WIDGET_KEY_PREFIX = "alignments.dialog.edit.name"
 _EDIT_READS_WIDGET_KEY_PREFIX = "alignments.dialog.edit.reads"
-_EDIT_ENGINE_WIDGET_KEY_PREFIX = "alignments.dialog.edit.engine_kind"
+_EDIT_MODE_WIDGET_KEY_PREFIX = "alignments.dialog.edit.mode"
 _EDIT_REFERENCE_SOURCE_WIDGET_KEY_PREFIX = "alignments.dialog.edit.reference_source"
 _EDIT_EXISTING_REFERENCE_ID_WIDGET_KEY_PREFIX = (
     "alignments.dialog.edit.reference_existing_id"
@@ -129,7 +132,6 @@ _EDIT_REFERENCE_UPLOAD_WIDGET_KEY_PREFIX = "alignments.dialog.edit.reference_upl
 _EDIT_STRAND_POLICY_WIDGET_KEY_PREFIX = "alignments.dialog.edit.strand_policy"
 _EDIT_MIN_OVERLAP_WIDGET_KEY_PREFIX = "alignments.dialog.edit.min_overlap"
 _EDIT_MIN_IDENTITY_WIDGET_KEY_PREFIX = "alignments.dialog.edit.min_identity"
-_EDIT_QUALITY_MARGIN_WIDGET_KEY_PREFIX = "alignments.dialog.edit.quality_margin"
 
 ReferenceSourceMode = Literal["existing", "new"]
 NewReferenceInputMode = Literal["upload", "paste"]
@@ -161,22 +163,10 @@ st.caption(
 
 def _engine_label(engine_kind: AlignmentEngineKind) -> str:
     if engine_kind == "pairwise":
-        return "Pairwise assembly"
+        return "Two reads joined, no reference"
     if engine_kind == "reference_single":
         return "One read vs reference"
     return "Many reads vs reference"
-
-
-def _alignment_member_count_valid(
-    engine_kind: AlignmentEngineKind,
-    *,
-    selected_read_count: int,
-) -> bool:
-    if engine_kind == "pairwise":
-        return selected_read_count == 2
-    if engine_kind == "reference_single":
-        return selected_read_count == 1
-    return selected_read_count >= 2
 
 
 def _reference_required(engine_kind: AlignmentEngineKind) -> bool:
@@ -251,24 +241,6 @@ def _safe_filename_stem(value: str) -> str:
         if character.isalnum() or character in {"-", "_", "."}
     ).strip("._-")
     return cleaned or "alignment"
-
-
-def _default_dialog_name(
-    *,
-    source_filenames: tuple[str, ...],
-    engine_kind: AlignmentEngineKind,
-    reference_name: str | None,
-    existing_names: tuple[str, ...],
-    current_name: str | None = None,
-) -> str:
-    if current_name is not None and current_name.strip():
-        return current_name
-    return suggest_alignment_name(
-        source_filenames,
-        engine_kind=engine_kind,
-        reference_name=reference_name,
-        existing_names=existing_names,
-    )
 
 
 def _normalized_optional_text(value: str | None) -> str | None:
@@ -1109,180 +1081,401 @@ def _render_reference_multi_result(
             )
 
 
+def _plan_references() -> list[PlanReference]:
+    """Stored references (loaded GenBank/ApE/FASTA files included) as plan choices."""
+    references: list[PlanReference] = []
+    for stored_reference in list_stored_references(st.session_state):
+        try:
+            _name, sequence = normalize_reference(stored_reference.reference_text)
+        except ValueError:
+            continue
+        references.append(
+            PlanReference(
+                key=stored_reference.reference_id,
+                name=stored_reference.name,
+                reference_text=stored_reference.reference_text,
+                sequence=sequence,
+            )
+        )
+    return references
+
+
+def _kept_sequences(
+    prepared_batch: PreparedBatch, record_names: tuple[str, ...]
+) -> dict[str, str]:
+    return {
+        name: (
+            prepared_batch.trim_results[name].record.sequence
+            if name in prepared_batch.trim_results
+            else ""
+        )
+        for name in record_names
+    }
+
+
+def _mean_quality_text(prepared_batch: PreparedBatch, name: str) -> str:
+    result = prepared_batch.trim_results.get(name)
+    qualities = result.record.qualities if result is not None else None
+    if not qualities or not any(qualities):
+        return "—"
+    return f"Q{sum(qualities) / len(qualities):.0f}"
+
+
+def _fits_text(
+    percents: dict[str, float],
+    references: dict[str, PlanReference],
+    *,
+    kept: str,
+) -> str:
+    if not kept:
+        return "nothing kept"
+    if not percents:
+        return "no references loaded"
+    fits = fitting(percents)
+    if not fits:
+        best = max(percents, key=lambda key: percents[key])
+        return f"none (best {percents[best]:.0f}%: {references[best].name})"
+    return " · ".join(f"{references[key].name} {percents[key]:.0f}%" for key in fits)
+
+
+def _plan_lines(plan: AlignmentPlan, sample_of: dict[str, str]) -> None:
+    for planned in plan.alignments:
+        samples: list[str] = []
+        for filename in planned.source_filenames:
+            sample = sample_of.get(filename, filename)
+            if sample not in samples:
+                samples.append(sample)
+        reads = len(planned.source_filenames)
+        st.markdown(
+            f"- **{planned.name}**: {_engine_label(planned.engine_kind).lower()}, "
+            f"{reads} read{'' if reads == 1 else 's'} from "
+            f"{len(samples)} sample{'' if len(samples) == 1 else 's'} "
+            f"({', '.join(samples)})"
+        )
+    if plan.unplaced:
+        count = len(plan.unplaced)
+        with st.expander(
+            f"Not placed: {count} read{'' if count == 1 else 's'}",
+            expanded=count <= 4,
+        ):
+            for item in plan.unplaced:
+                st.markdown(f"- `{item.source_filename}`: {item.reason}")
+
+
+def _clear_new_dialog_state() -> None:
+    for key in [key for key in st.session_state if str(key).startswith(_NEW_PREFIX)]:
+        del st.session_state[key]
+
+
+def _add_reference_form() -> None:
+    """Add a reference from a FASTA/text file or pasted sequence, then pick it."""
+    name = st.text_input("Name (optional)", key=f"{_NEW_PREFIX}add.name")
+    uploaded = st.file_uploader(
+        "FASTA or plain sequence file",
+        type=["fa", "fasta", "txt"],
+        accept_multiple_files=False,
+        key=f"{_NEW_PREFIX}add.upload",
+    )
+    pasted = st.text_area(
+        "Or paste a FASTA record or plain sequence",
+        key=f"{_NEW_PREFIX}add.text",
+        height=120,
+    )
+    st.caption(
+        "GenBank and ApE files keep their features (and the protein effects that "
+        "come with them) when loaded through Upload Files in the sidebar instead."
+    )
+    if not st.button("Add reference", key=f"{_NEW_PREFIX}add.button"):
+        return
+    raw = _uploaded_reference_text(uploaded) if uploaded is not None else pasted
+    if not raw.strip():
+        st.warning("Choose a file or paste a sequence first.")
+        return
+    try:
+        resolved_name, canonical_text = _canonical_reference_input(
+            reference_name=name,
+            reference_text=raw,
+            fallback_name=_uploaded_reference_name(uploaded) if uploaded else None,
+        )
+    except ValueError as exc:
+        st.warning(str(exc))
+        return
+    stored = store_reference(
+        st.session_state, name=resolved_name, reference_text=canonical_text
+    )
+    st.session_state[_NEW_PENDING_PICK_KEY] = stored.reference_id
+    st.rerun(scope="fragment")
+
+
 @st.dialog(
-    "Create alignment",
+    "New alignment",
     width="large",
     on_dismiss="rerun",
 )
 def _create_alignment_dialog(
     *,
     record_names: tuple[str, ...],
-    record_annotations_by_name: dict[str, str],
-    existing_names: tuple[str, ...],
+    prepared_batch: PreparedBatch,
 ) -> None:
-    stored_references = list_stored_references(st.session_state)
-    default_reads = tuple(record_names[:2])
-    default_engine_kind: AlignmentEngineKind = "pairwise"
-    alignment_name = st.text_input(
-        "Alignment name",
-        value=_default_dialog_name(
-            source_filenames=default_reads,
-            engine_kind=default_engine_kind,
-            reference_name=None,
-            existing_names=existing_names,
-        ),
-        key=_NEW_NAME_WIDGET_KEY,
+    references = _plan_references()
+    by_key = {reference.key: reference for reference in references}
+    kept = _kept_sequences(prepared_batch, record_names)
+    percents = screen_reads(
+        {name: sequence for name, sequence in kept.items() if sequence},
+        {reference.key: reference.sequence for reference in references},
     )
-    engine_kind = cast(
-        AlignmentEngineKind,
-        st.selectbox(
-            "Engine",
-            options=["pairwise", "reference_single", "reference_multi"],
-            format_func=_engine_label,
-            key=_NEW_ENGINE_WIDGET_KEY,
-        ),
-    )
-    selected_reads = cast(
-        list[str],
-        st.multiselect(
-            "Reads",
-            options=record_names,
-            default=list(default_reads),
-            format_func=lambda filename: record_annotations_by_name[filename],
-            key=_NEW_READS_WIDGET_KEY,
-        ),
-    )
-    reference_selection = _render_reference_selection(
-        engine_kind=engine_kind,
-        stored_references=stored_references,
-        reference_source_key=_NEW_REFERENCE_SOURCE_WIDGET_KEY,
-        existing_reference_id_key=_NEW_EXISTING_REFERENCE_ID_WIDGET_KEY,
-        reference_input_mode_key=_NEW_REFERENCE_INPUT_MODE_WIDGET_KEY,
-        reference_name_key=_NEW_REFERENCE_NAME_WIDGET_KEY,
-        reference_text_key=_NEW_REFERENCE_TEXT_WIDGET_KEY,
-        reference_upload_key=_NEW_REFERENCE_UPLOAD_WIDGET_KEY,
-    )
-    strand_policy = cast(
-        StrandPolicy,
-        st.selectbox(
-            "Strand policy",
-            options=["auto", "forward", "reverse_complement"],
-            format_func=lambda value: value.replace("_", "-"),
-            key=_NEW_STRAND_POLICY_WIDGET_KEY,
-            disabled=not _reference_required(engine_kind),
-        ),
-    )
+    sample_of = {
+        name: prepared_batch.parsed_records[name].name or Path(name).stem
+        for name in record_names
+    }
 
-    min_overlap_length = int(
-        st.number_input(
-            "Minimum overlap length",
-            min_value=1,
-            step=1,
-            value=25,
-            key=_NEW_MIN_OVERLAP_WIDGET_KEY,
-            disabled=engine_kind == "reference_single",
-        )
+    st.markdown("**1 · Reads**")
+    rows = pd.DataFrame(
+        {
+            "use": [bool(kept[name]) for name in record_names],
+            "sample": [sample_of[name] for name in record_names],
+            "file": list(record_names),
+            "kept": [len(kept[name]) for name in record_names],
+            "quality": [
+                _mean_quality_text(prepared_batch, name) for name in record_names
+            ],
+            "fits": [
+                _fits_text(percents.get(name, {}), by_key, kept=kept[name])
+                for name in record_names
+            ],
+        }
     )
-    min_percent_identity = float(
-        st.number_input(
-            "Minimum percent identity",
-            min_value=0.0,
-            max_value=100.0,
-            step=1.0,
-            value=70.0,
-            key=_NEW_MIN_IDENTITY_WIDGET_KEY,
-            disabled=engine_kind == "reference_single",
-        )
+    edited = st.data_editor(
+        rows,
+        key=f"{_NEW_PREFIX}reads",
+        hide_index=True,
+        width="stretch",
+        disabled=["sample", "file", "kept", "quality", "fits"],
+        column_config={
+            "use": st.column_config.CheckboxColumn("Use", width="small"),
+            "sample": st.column_config.TextColumn("Sample"),
+            "file": st.column_config.TextColumn("File"),
+            "kept": st.column_config.NumberColumn("Kept", format="%d bp"),
+            "quality": st.column_config.TextColumn("Mean Q"),
+            "fits": st.column_config.TextColumn(
+                "Fits",
+                help=(
+                    "References that share at least 10% of the read's 15-base "
+                    "words, either strand. A read can fit more than one."
+                ),
+            ),
+        },
     )
-    quality_margin = int(
-        st.number_input(
-            "Quality margin for mismatch resolution",
-            min_value=1,
-            step=1,
-            value=3,
-            key=_NEW_QUALITY_MARGIN_WIDGET_KEY,
-            disabled=engine_kind == "reference_single",
+    selected_reads = [
+        str(name)
+        for name, use in zip(edited["file"], edited["use"], strict=True)
+        if bool(use)
+    ]
+
+    st.markdown("**2 · Compare with**")
+    with_reference = bool(
+        st.radio(
+            "Compare with",
+            options=[True, False],
+            format_func=lambda value: (
+                "References: each read goes on every reference it fits"
+                if value
+                else "No reference: join two reads"
+            ),
+            key=f"{_NEW_PREFIX}mode",
+            label_visibility="collapsed",
         )
     )
 
-    selection_valid = _alignment_member_count_valid(
-        engine_kind,
-        selected_read_count=len(selected_reads),
+    picked: list[PlanReference] = []
+    if with_reference:
+        pending = st.session_state.pop(_NEW_PENDING_PICK_KEY, None)
+        picks_key = f"{_NEW_PREFIX}references"
+        if picks_key not in st.session_state:
+            fitted = {
+                key
+                for name in selected_reads
+                for key in fitting(percents.get(name, {}))
+            }
+            st.session_state[picks_key] = [
+                reference.key for reference in references if reference.key in fitted
+            ]
+        if pending in by_key and pending not in st.session_state[picks_key]:
+            st.session_state[picks_key] = [*st.session_state[picks_key], pending]
+        picked_keys = cast(
+            list[str],
+            st.multiselect(
+                "References",
+                options=[reference.key for reference in references],
+                format_func=lambda key: f"{by_key[key].name} "
+                f"({len(by_key[key].sequence):,} bp)",
+                key=picks_key,
+                placeholder="Pick one or more references",
+            ),
+        )
+        picked = [by_key[key] for key in picked_keys if key in by_key]
+        with st.expander("Add a reference"):
+            _add_reference_form()
+
+    st.markdown("**3 · Name**")
+    suggestion = suggest_base_name(selected_reads)
+    name_key = f"{_NEW_PREFIX}name"
+    previous = st.session_state.get(_NEW_SUGGESTION_KEY)
+    current = st.session_state.get(name_key)
+    if not isinstance(current, str) or not current.strip() or current == previous:
+        # The name follows the choices until the user types their own.
+        st.session_state[name_key] = suggestion
+    st.session_state[_NEW_SUGGESTION_KEY] = suggestion
+    base_name = st.text_input(
+        "Name",
+        key=name_key,
+        label_visibility="collapsed",
+        help="With several references, each alignment is named "
+        '"<this> · <reference>".',
     )
-    reference_valid = (not _reference_required(engine_kind)) or (
-        reference_selection.is_valid
-        and reference_selection.reference_name is not None
-        and reference_selection.reference_text is not None
-    )
-    if not selection_valid:
-        if engine_kind == "pairwise":
-            st.warning(
-                "Pairwise alignment currently requires exactly 2 selected reads."
+
+    with st.expander("Advanced"):
+        if with_reference:
+            identity_col, overlap_col = st.columns(2)
+            with identity_col:
+                min_percent_identity = float(
+                    st.number_input(
+                        "Place a read when at least this % identical",
+                        min_value=0.0,
+                        max_value=100.0,
+                        step=1.0,
+                        value=PLACEMENT_IDENTITY,
+                        key=f"{_NEW_PREFIX}identity",
+                    )
+                )
+            with overlap_col:
+                min_overlap_length = int(
+                    st.number_input(
+                        "over at least this many aligned bases",
+                        min_value=1,
+                        step=5,
+                        value=PLACEMENT_OVERLAP,
+                        key=f"{_NEW_PREFIX}overlap",
+                    )
+                )
+            st.caption(
+                "Bases hanging off either end of the reference don't count against "
+                "a read. The old 70% over 25 bp placed reads of related genes, "
+                "reads only half from this gene, and unrelated reads that share "
+                "a primer. With a single read, the read is always shown."
             )
-        elif engine_kind == "reference_single":
-            st.warning(
-                "Single-reference alignment currently requires exactly 1 selected read."
+            strand_policy = cast(
+                StrandPolicy,
+                st.radio(
+                    "Strand",
+                    options=["auto", "forward", "reverse_complement"],
+                    format_func=lambda value: {
+                        "auto": "Auto (try both)",
+                        "forward": "Forward only",
+                        "reverse_complement": "Reverse only",
+                    }[value],
+                    horizontal=True,
+                    key=f"{_NEW_PREFIX}strand",
+                ),
             )
         else:
-            st.warning(
-                "Reference-guided multi-read alignment currently requires at least 2 reads."
-            )
-    elif _reference_required(engine_kind) and not reference_valid:
-        st.warning("Reference-guided modes require one valid reference.")
-    elif engine_kind == "reference_multi":
+            overlap_col, identity_col = st.columns(2)
+            with overlap_col:
+                min_overlap_length = int(
+                    st.number_input(
+                        "Minimum overlap (bases)",
+                        min_value=1,
+                        step=1,
+                        value=25,
+                        key=f"{_NEW_PREFIX}pair_overlap",
+                    )
+                )
+            with identity_col:
+                min_percent_identity = float(
+                    st.number_input(
+                        "Minimum identity of the overlap (%)",
+                        min_value=0.0,
+                        max_value=100.0,
+                        step=1.0,
+                        value=70.0,
+                        key=f"{_NEW_PREFIX}pair_identity",
+                    )
+                )
+            strand_policy = "auto"
         st.caption(
-            "Shared-reference mode independently places each selected read onto "
-            "the reference coordinate system, then derives support and consensus "
-            "across the shared grid."
+            "Scoring: match +1, mismatch −1, gap −3 to open and −1 per base, ends "
+            "free. When reads disagree, the better-quality base breaks a tie."
         )
 
+    plan = (
+        plan_with_references(
+            reads=selected_reads,
+            kept=kept,
+            picked=picked,
+            available=references,
+            base_name=base_name.strip() or suggestion,
+        )
+        if with_reference
+        else plan_without_reference(
+            reads=selected_reads, kept=kept, base_name=base_name.strip() or suggestion
+        )
+    )
+
+    st.markdown("**What you'll get**")
+    _plan_lines(plan, sample_of)
+    if plan.problem:
+        st.warning(plan.problem)
+    elif with_reference:
+        st.caption(
+            "Which reads fit which reference is a quick screen of shared 15-base "
+            "words. The alignment then places each read only if it passes the rule "
+            "under Advanced; reads that don't are listed with the alignment."
+        )
+
+    count = len(plan.alignments)
     save_col, cancel_col = st.columns(2)
     with save_col:
         save_clicked = st.button(
-            "Create alignment",
+            "Create alignment" if count <= 1 else f"Create {count} alignments",
             type="primary",
-            use_container_width=True,
-            disabled=not (selection_valid and reference_valid),
+            width="stretch",
+            disabled=plan.problem is not None or not count,
+            key=f"{_NEW_PREFIX}create",
         )
     with cancel_col:
         cancel_clicked = st.button(
-            "Cancel",
-            use_container_width=True,
+            "Cancel", width="stretch", key=f"{_NEW_PREFIX}cancel"
         )
 
     if cancel_clicked:
+        _clear_new_dialog_state()
         st.rerun()
 
-    if save_clicked:
-        reference_name = reference_selection.reference_name
-        reference_text = reference_selection.reference_text
-        if _reference_required(engine_kind):
-            if reference_name is None or reference_text is None:
-                st.warning("Reference-guided modes require one valid reference.")
-                return
-            if reference_selection.source_mode == "new":
-                stored_reference = store_reference(
-                    st.session_state,
-                    name=reference_name,
-                    reference_text=reference_text,
-                )
-                reference_name = stored_reference.name
-                reference_text = stored_reference.reference_text
-
-        create_alignment_definition(
-            st.session_state,
-            name=alignment_name,
-            source_filenames=selected_reads,
-            engine_kind=engine_kind,
-            assembly_config=AssemblyConfig(
-                min_overlap_length=min_overlap_length,
-                min_percent_identity=min_percent_identity,
-                quality_margin=quality_margin,
-            ),
-            reference_name=reference_name,
-            reference_text=reference_text,
-            strand_policy=strand_policy,
-        )
+    if save_clicked and count:
+        created = [
+            create_alignment_definition(
+                st.session_state,
+                name=planned.name,
+                source_filenames=planned.source_filenames,
+                engine_kind=planned.engine_kind,
+                assembly_config=AssemblyConfig(
+                    min_overlap_length=min_overlap_length,
+                    min_percent_identity=min_percent_identity,
+                ),
+                reference_name=(
+                    planned.reference.name if planned.reference is not None else None
+                ),
+                reference_text=(
+                    planned.reference.reference_text
+                    if planned.reference is not None
+                    else None
+                ),
+                strand_policy=strand_policy,
+            )
+            for planned in plan.alignments
+        ]
+        set_selected_alignment_id(st.session_state, created[0].alignment_id)
+        _clear_new_dialog_state()
         st.rerun()
 
 
@@ -1299,163 +1492,156 @@ def _edit_alignment_dialog(
     existing_names: tuple[str, ...],
 ) -> None:
     stored_references = list_stored_references(st.session_state)
+    key_suffix = definition.alignment_id
     alignment_name = st.text_input(
-        "Alignment name",
+        "Name",
         value=definition.name,
-        key=f"{_EDIT_NAME_WIDGET_KEY_PREFIX}.{definition.alignment_id}",
-    )
-    engine_kind = cast(
-        AlignmentEngineKind,
-        st.selectbox(
-            "Engine",
-            options=["pairwise", "reference_single", "reference_multi"],
-            index=(
-                0
-                if definition.engine_kind == "pairwise"
-                else (1 if definition.engine_kind == "reference_single" else 2)
-            ),
-            format_func=_engine_label,
-            key=f"{_EDIT_ENGINE_WIDGET_KEY_PREFIX}.{definition.alignment_id}",
-        ),
+        key=f"{_EDIT_NAME_WIDGET_KEY_PREFIX}.{key_suffix}",
     )
     selected_reads = cast(
         list[str],
         st.multiselect(
             "Reads",
             options=record_names,
-            default=list(definition.source_filenames),
+            default=[
+                name for name in definition.source_filenames if name in record_names
+            ],
             format_func=lambda filename: record_annotations_by_name[filename],
-            key=f"{_EDIT_READS_WIDGET_KEY_PREFIX}.{definition.alignment_id}",
+            key=f"{_EDIT_READS_WIDGET_KEY_PREFIX}.{key_suffix}",
         ),
     )
+    with_reference = bool(
+        st.radio(
+            "Compare with",
+            options=[True, False],
+            index=0 if _reference_required(definition.engine_kind) else 1,
+            format_func=lambda value: (
+                "A reference" if value else "No reference: join two reads"
+            ),
+            horizontal=True,
+            key=f"{_EDIT_MODE_WIDGET_KEY_PREFIX}.{key_suffix}",
+        )
+    )
     reference_selection = _render_reference_selection(
-        engine_kind=engine_kind,
+        engine_kind="reference_multi" if with_reference else "pairwise",
         stored_references=stored_references,
-        reference_source_key=(
-            f"{_EDIT_REFERENCE_SOURCE_WIDGET_KEY_PREFIX}.{definition.alignment_id}"
-        ),
+        reference_source_key=f"{_EDIT_REFERENCE_SOURCE_WIDGET_KEY_PREFIX}.{key_suffix}",
         existing_reference_id_key=(
-            f"{_EDIT_EXISTING_REFERENCE_ID_WIDGET_KEY_PREFIX}.{definition.alignment_id}"
+            f"{_EDIT_EXISTING_REFERENCE_ID_WIDGET_KEY_PREFIX}.{key_suffix}"
         ),
         reference_input_mode_key=(
-            f"{_EDIT_REFERENCE_INPUT_MODE_WIDGET_KEY_PREFIX}.{definition.alignment_id}"
+            f"{_EDIT_REFERENCE_INPUT_MODE_WIDGET_KEY_PREFIX}.{key_suffix}"
         ),
-        reference_name_key=(
-            f"{_EDIT_REFERENCE_NAME_WIDGET_KEY_PREFIX}.{definition.alignment_id}"
-        ),
-        reference_text_key=(
-            f"{_EDIT_REFERENCE_TEXT_WIDGET_KEY_PREFIX}.{definition.alignment_id}"
-        ),
-        reference_upload_key=(
-            f"{_EDIT_REFERENCE_UPLOAD_WIDGET_KEY_PREFIX}.{definition.alignment_id}"
-        ),
+        reference_name_key=f"{_EDIT_REFERENCE_NAME_WIDGET_KEY_PREFIX}.{key_suffix}",
+        reference_text_key=f"{_EDIT_REFERENCE_TEXT_WIDGET_KEY_PREFIX}.{key_suffix}",
+        reference_upload_key=f"{_EDIT_REFERENCE_UPLOAD_WIDGET_KEY_PREFIX}.{key_suffix}",
         default_reference_name=definition.reference_name,
         default_reference_text=definition.reference_text,
     )
-    strand_policy = cast(
-        StrandPolicy,
-        st.selectbox(
-            "Strand policy",
-            options=["auto", "forward", "reverse_complement"],
-            index=(
-                0
-                if definition.strand_policy == "auto"
-                else (1 if definition.strand_policy == "forward" else 2)
+    engine_kind = engine_for(len(selected_reads), with_reference=with_reference)
+
+    config = definition.assembly_config
+    with st.expander("Advanced"):
+        identity_col, overlap_col = st.columns(2)
+        with identity_col:
+            min_percent_identity = float(
+                st.number_input(
+                    (
+                        "Place a read when at least this % identical"
+                        if with_reference
+                        else "Minimum identity of the overlap (%)"
+                    ),
+                    min_value=0.0,
+                    max_value=100.0,
+                    step=1.0,
+                    value=config.min_percent_identity,
+                    key=f"{_EDIT_MIN_IDENTITY_WIDGET_KEY_PREFIX}.{key_suffix}",
+                )
+            )
+        with overlap_col:
+            min_overlap_length = int(
+                st.number_input(
+                    (
+                        "over at least this many aligned bases"
+                        if with_reference
+                        else "Minimum overlap (bases)"
+                    ),
+                    min_value=1,
+                    step=1,
+                    value=config.min_overlap_length,
+                    key=f"{_EDIT_MIN_OVERLAP_WIDGET_KEY_PREFIX}.{key_suffix}",
+                )
+            )
+        if with_reference and (
+            config.min_percent_identity < PLACEMENT_IDENTITY
+            or config.min_overlap_length < PLACEMENT_OVERLAP
+        ):
+            st.caption(
+                f"New alignments use {PLACEMENT_IDENTITY:.0f}% over "
+                f"{PLACEMENT_OVERLAP} bases; this one was made with "
+                f"{config.min_percent_identity:.0f}% over "
+                f"{config.min_overlap_length}."
+            )
+        strand_policy = cast(
+            StrandPolicy,
+            st.radio(
+                "Strand",
+                options=["auto", "forward", "reverse_complement"],
+                index=["auto", "forward", "reverse_complement"].index(
+                    definition.strand_policy
+                ),
+                format_func=lambda value: {
+                    "auto": "Auto (try both)",
+                    "forward": "Forward only",
+                    "reverse_complement": "Reverse only",
+                }[value],
+                horizontal=True,
+                key=f"{_EDIT_STRAND_POLICY_WIDGET_KEY_PREFIX}.{key_suffix}",
+                disabled=not with_reference,
             ),
-            format_func=lambda value: value.replace("_", "-"),
-            key=f"{_EDIT_STRAND_POLICY_WIDGET_KEY_PREFIX}.{definition.alignment_id}",
-            disabled=not _reference_required(engine_kind),
-        ),
-    )
+        )
 
-    min_overlap_length = int(
-        st.number_input(
-            "Minimum overlap length",
-            min_value=1,
-            step=1,
-            value=definition.assembly_config.min_overlap_length,
-            key=f"{_EDIT_MIN_OVERLAP_WIDGET_KEY_PREFIX}.{definition.alignment_id}",
-            disabled=engine_kind == "reference_single",
-        )
-    )
-    min_percent_identity = float(
-        st.number_input(
-            "Minimum percent identity",
-            min_value=0.0,
-            max_value=100.0,
-            step=1.0,
-            value=definition.assembly_config.min_percent_identity,
-            key=f"{_EDIT_MIN_IDENTITY_WIDGET_KEY_PREFIX}.{definition.alignment_id}",
-            disabled=engine_kind == "reference_single",
-        )
-    )
-    quality_margin = int(
-        st.number_input(
-            "Quality margin for mismatch resolution",
-            min_value=1,
-            step=1,
-            value=definition.assembly_config.quality_margin,
-            key=f"{_EDIT_QUALITY_MARGIN_WIDGET_KEY_PREFIX}.{definition.alignment_id}",
-            disabled=engine_kind == "reference_single",
-        )
-    )
-
-    selection_valid = _alignment_member_count_valid(
-        engine_kind,
-        selected_read_count=len(selected_reads),
-    )
-    reference_valid = (not _reference_required(engine_kind)) or (
+    reference_valid = (not with_reference) or (
         reference_selection.is_valid
         and reference_selection.reference_name is not None
         and reference_selection.reference_text is not None
     )
-    if not selection_valid:
-        if engine_kind == "pairwise":
-            st.warning(
-                "Pairwise alignment currently requires exactly 2 selected reads."
-            )
-        elif engine_kind == "reference_single":
-            st.warning(
-                "Single-reference alignment currently requires exactly 1 selected read."
-            )
-        else:
-            st.warning(
-                "Reference-guided multi-read alignment currently requires at least 2 reads."
-            )
-    elif _reference_required(engine_kind) and not reference_valid:
-        st.warning("Reference-guided modes require one valid reference.")
-    elif engine_kind == "reference_multi":
-        st.caption(
-            "Shared-reference mode independently places each selected read onto "
-            "the reference coordinate system, then derives support and consensus "
-            "across the shared grid."
+    if engine_kind is None:
+        st.warning(
+            "Pick at least one read."
+            if with_reference
+            else "Without a reference, pick exactly two reads to join."
         )
+    elif not reference_valid:
+        st.warning("Pick or add a reference.")
+    else:
+        st.caption(f"{_engine_label(engine_kind)}.")
 
     save_col, cancel_col = st.columns(2)
     with save_col:
         save_clicked = st.button(
             "Save changes",
             type="primary",
-            use_container_width=True,
-            disabled=not (selection_valid and reference_valid),
-            key=f"alignments.dialog.edit.save.{definition.alignment_id}",
+            width="stretch",
+            disabled=engine_kind is None or not reference_valid,
+            key=f"alignments.dialog.edit.save.{key_suffix}",
         )
     with cancel_col:
         cancel_clicked = st.button(
             "Cancel",
-            use_container_width=True,
-            key=f"alignments.dialog.edit.cancel.{definition.alignment_id}",
+            width="stretch",
+            key=f"alignments.dialog.edit.cancel.{key_suffix}",
         )
 
     if cancel_clicked:
         st.rerun()
 
-    if save_clicked:
+    if save_clicked and engine_kind is not None:
         reference_name = reference_selection.reference_name
         reference_text = reference_selection.reference_text
-        if _reference_required(engine_kind):
+        if with_reference:
             if reference_name is None or reference_text is None:
-                st.warning("Reference-guided modes require one valid reference.")
+                st.warning("Pick or add a reference.")
                 return
             if reference_selection.source_mode == "new":
                 stored_reference = store_reference(
@@ -1465,6 +1651,9 @@ def _edit_alignment_dialog(
                 )
                 reference_name = stored_reference.name
                 reference_text = stored_reference.reference_text
+        else:
+            reference_name = None
+            reference_text = None
 
         update_alignment_definition(
             st.session_state,
@@ -1475,11 +1664,11 @@ def _edit_alignment_dialog(
             assembly_config=AssemblyConfig(
                 min_overlap_length=min_overlap_length,
                 min_percent_identity=min_percent_identity,
-                quality_margin=quality_margin,
-                match_score=definition.assembly_config.match_score,
-                mismatch_score=definition.assembly_config.mismatch_score,
-                open_internal_gap_score=definition.assembly_config.open_internal_gap_score,
-                extend_internal_gap_score=definition.assembly_config.extend_internal_gap_score,
+                quality_margin=config.quality_margin,
+                match_score=config.match_score,
+                mismatch_score=config.mismatch_score,
+                open_internal_gap_score=config.open_internal_gap_score,
+                extend_internal_gap_score=config.extend_internal_gap_score,
             ),
             reference_name=reference_name,
             reference_text=reference_text,
@@ -1566,23 +1755,21 @@ alignment_state = sync_alignment_session_state(
 )
 alignment_definitions_by_id = alignment_state.alignments_by_id
 
-if not alignment_definitions_by_id:
-    st.info(
-        "No saved alignments are defined for the current batch yet. "
-        "Create one to keep a reusable read/reference specification."
-    )
-    if st.button("Create alignment", type="primary"):
-        _create_alignment_dialog(
-            record_names=record_names,
-            record_annotations_by_name=record_annotations.display_labels_by_record,
-            existing_names=(),
-        )
-    st.stop()
-
 prepared_batch = prepare_batch_for_trim_state(
     parsed_batch,
     get_batch_trim_state(st.session_state),
 )
+
+if not alignment_definitions_by_id:
+    st.info(
+        "No alignments yet. Pick reads and the references to place them on, or "
+        "two reads to join without a reference."
+    )
+    if st.button("New alignment", type="primary"):
+        _create_alignment_dialog(
+            record_names=record_names, prepared_batch=prepared_batch
+        )
+    st.stop()
 
 selected_alignment_id = alignment_state.selected_alignment_id
 _focus = read_alignment_focus(st.session_state)
@@ -1631,11 +1818,7 @@ selected_definition = alignment_definitions_by_id[selected_alignment_id]
 with new_col:
     if st.button("New", use_container_width=True):
         _create_alignment_dialog(
-            record_names=record_names,
-            record_annotations_by_name=record_annotations.display_labels_by_record,
-            existing_names=tuple(
-                definition.name for definition in alignment_definitions_by_id.values()
-            ),
+            record_names=record_names, prepared_batch=prepared_batch
         )
 
 with edit_col:

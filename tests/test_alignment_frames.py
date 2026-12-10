@@ -88,6 +88,19 @@ def test_hisd3052_reads_out_of_frame_to_a_new_stop() -> None:
     assert frame.after == (42, 103)
 
 
+def test_a_miscall_away_from_the_indels_is_named_on_its_own() -> None:
+    # Glu2Lys (GAA -> AAA) and Ala25Thr (GCG -> ACG) on either side of the
+    # revertant's indels, and Glu2Lys before hisD3052's frameshift.
+    revertant = _frame(
+        _sequence(deleted={13, 14, 28}, substituted={6: "A", 75: "A"})
+    ).outcome
+    assert revertant.name == "Glu2Lys, Ala6_Ala9delinsGlyHisArg, Ala25Thr"
+    assert revertant.detail == "the indels cancel out: back in frame from Arg10"
+    shifted = _frame(_sequence(deleted={28}, substituted={6: "A"})).outcome
+    assert shifted.name == "Glu2Lys, Arg10Glyfs*4"
+    assert shifted.detail == "out of frame after Ala9, stop at codon 13"
+
+
 def test_a_cg_deletion_upstream_puts_the_frame_back() -> None:
     frame = _frame(_sequence(deleted={13, 14, 28}))
     outcome = frame.outcome

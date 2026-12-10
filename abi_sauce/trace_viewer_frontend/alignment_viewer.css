@@ -161,8 +161,9 @@
   font-weight: 600;
 }
 
+/* Protein by sample sits above the viewer: what each sample makes. */
 .abi-av-proteins {
-  margin-top: 16px;
+  margin: 0 0 14px;
 }
 
 .abi-av-proteins[hidden] {
@@ -412,4 +413,13 @@
 
 .abi-av-samples-head .abi-av-proteins-title {
   margin: 0;
+}
+
+.abi-av-matrix .abi-av-matrix-protein {
+  white-space: nowrap;
+  border-right: 1px solid var(--st-border-color);
+}
+
+.abi-av-matrix td.abi-av-matrix-protein {
+  cursor: default;
 }

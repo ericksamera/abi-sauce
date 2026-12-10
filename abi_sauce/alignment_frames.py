@@ -233,6 +233,7 @@ def translate_in_frame(
 
     codons: list[FrameCodon] = []
     observed: list[str] = []
+    grid: list[int | None] = []
     after: tuple[int, int] | None = None
     stopped_at: int | None = None  # index into bases of the stop codon's last base
     for j in range(len(bases) // 3):
@@ -258,6 +259,9 @@ def translate_in_frame(
             state = "changed"
         codons.append(FrameCodon(min(columns), max(columns), aa, state, aligned))
         observed.append(aa)
+        grid.append(
+            trio[0].cds_index // 3 + 1 if aligned else None  # type: ignore[operator]
+        )
         if aa == "*":
             stopped_at = 3 * j + 2
             break
@@ -295,6 +299,7 @@ def translate_in_frame(
         complete=first_codon == 1
         and (codons[-1].aa == "*" or last_index == len(entries) - 1),
         indels=_runs(translated_indels, order),
+        grid=grid,
     )
     return FeatureFrame(
         codons=tuple(codons),
@@ -349,7 +354,13 @@ def _protein_outcome(
     differs: bool,
     complete: bool,
     indels: tuple[tuple[int, int], ...],
+    grid: Sequence[int | None],
 ) -> ProteinOutcome:
+    """Name what ``observed`` does to ``protein``.
+
+    ``grid`` gives, for each observed codon, the reference codon number whose
+    three bases it is exactly, or None when it is off the reference's grid.
+    """
     reference = protein[first_codon - 1 :]
     reference_length = len(protein.rstrip("*"))
     n = len(observed)
@@ -385,15 +396,58 @@ def _protein_outcome(
 
     stop = next((k for k, aa in enumerate(observed) if aa == "*"), None)
 
+    # The longest runs of on-grid codons, one reference codon after another, at
+    # each end: what lies between them is what the indels changed, and a change
+    # outside it is a substitution of its own (a miscall far from the site must
+    # not stretch the name across the whole read).
+    left = -1
+    while left + 1 < n:
+        here = grid[left + 1]
+        if here is None or (left >= 0 and here != (grid[left] or 0) + 1):
+            break
+        left += 1
+    right = n
+    while right - 1 > left:
+        here = grid[right - 1]
+        if here is None or (right < n and here != (grid[right] or 0) - 1):
+            break
+        right -= 1
+
+    def substitutions(indices: Sequence[int]) -> list[str]:
+        changes = []
+        for k in indices:
+            codon = grid[k]
+            if codon is None or codon > len(protein):
+                continue
+            if not _same(observed[k], protein[codon - 1]):
+                changes.append(
+                    f"{amino_acid_name(protein[codon - 1])}{codon}"
+                    f"{amino_acid_name(observed[k])}"
+                )
+        return changes
+
+    def joined(before: list[str], change: str, after: list[str]) -> str:
+        others = len(before) + len(after)
+        if others > 3:
+            return f"{change}, +{others} other changes"
+        return ", ".join([*before, change, *after])
+
     if net_bases % 3:
-        i = first_change if first_change is not None else n - 1
+        i = next(
+            (
+                k
+                for k in range(left + 1, n)
+                if k >= len(reference) or not _same(observed[k], reference[k])
+            ),
+            n - 1,
+        )
         position = first_codon + i
         before = f"{amino_acid_name(reference[i - 1])}{position - 1}" if i > 0 else None
         if observed[i] == "*":
-            name = f"{amino_acid_name(reference[i])}{position}*"
+            shift = f"{amino_acid_name(reference[i])}{position}*"
         else:
             stop_text = f"*{stop - i + 1}" if stop is not None else "*?"
-            name = (
+            shift = (
                 f"{amino_acid_name(reference[i])}{position}"
                 f"{amino_acid_name(observed[i])}fs{stop_text}"
             )
@@ -407,6 +461,7 @@ def _protein_outcome(
         else:
             detail = "out of frame to the end of the read"
             length = None
+        name = joined(substitutions(range(i)), shift, [])
         return outcome(name, "frameshift", length, detail)
 
     codon_change = net_bases // 3
@@ -440,45 +495,78 @@ def _protein_outcome(
             ),
         )
 
-    # In frame overall, with insertions or deletions: one changed block between
-    # the matching start and the matching end.
-    reference_end = n - codon_change
-    tail = 0
-    while (
-        tail < n - i
-        and reference_end - 1 - tail >= i
-        and reference_end - 1 - tail < len(reference)
-        and _same(observed[n - 1 - tail], reference[reference_end - 1 - tail])
-    ):
-        tail += 1
-    lost = reference[i : reference_end - tail]
-    gained = list(observed[i : n - tail])
-    position = first_codon + i
+    # In frame overall, with insertions or deletions: one changed block, with
+    # the reference's codons matching on both sides of it.
+    resume_codon = grid[right] if right < n else None
+    if resume_codon is not None:
+        lost_from = (grid[left] or 0) if left >= 0 else first_codon - 1
+        lost = protein[lost_from : resume_codon - 1]
+        gained = list(observed[left + 1 : right])
+        while lost and gained and _same(gained[0], lost[0]):
+            lost, gained = lost[1:], gained[1:]
+            lost_from += 1
+        while lost and gained and _same(gained[-1], lost[-1]):
+            lost, gained = lost[:-1], gained[:-1]
+        position = lost_from + 1
+        before_block = substitutions(range(left + 1))
+        after_block = substitutions(range(right, n))
+        resume_text = (
+            f"{amino_acid_name(protein[resume_codon - 1])}{resume_codon}"
+            if resume_codon <= len(protein)
+            else None
+        )
+    else:
+        # The changed stretch runs to the end of what was translated.
+        i = next(
+            (
+                k
+                for k in range(left + 1, n)
+                if k >= len(reference) or not _same(observed[k], reference[k])
+            ),
+            n,
+        )
+        reference_end = n - codon_change
+        tail = 0
+        while (
+            tail < n - i
+            and reference_end - 1 - tail >= i
+            and reference_end - 1 - tail < len(reference)
+            and _same(observed[n - 1 - tail], reference[reference_end - 1 - tail])
+        ):
+            tail += 1
+        lost = reference[i : reference_end - tail]
+        gained = list(observed[i : n - tail])
+        position = first_codon + i
+        before_block = substitutions(range(i))
+        after_block = []
+        resume = reference_end - tail
+        resume_text = (
+            f"{amino_acid_name(reference[resume])}{first_codon + resume}"
+            if resume < len(reference)
+            else None
+        )
     if not gained and not lost:
-        name = "Synonymous"
+        block = "Synonymous"
     elif not gained:
-        name = f"{_span_name(lost, position)}del"
+        block = f"{_span_name(lost, position)}del"
     elif not lost:
-        name = (
-            f"{amino_acid_name(reference[i - 1])}{position - 1}_"
-            f"{amino_acid_name(reference[i])}{position}ins{_three(gained)}"
-            if i > 0 and i < len(reference)
+        block = (
+            f"{amino_acid_name(protein[position - 2])}{position - 1}_"
+            f"{amino_acid_name(protein[position - 1])}{position}ins{_three(gained)}"
+            if 1 < position <= len(protein)
             else f"ins{_three(gained)}"
         )
     else:
-        name = f"{_span_name(lost, position)}delins{_three(gained)}"
+        block = f"{_span_name(lost, position)}delins{_three(gained)}"
+    name = joined(before_block, block, after_block)
     shifted_between = any((run[1] - run[0] + 1) % 3 for run in indels)
-    resume = reference_end - tail
     if new_stop and stop is not None:
         length = first_codon + stop - 1
         detail = f"stop at codon {first_codon + stop}"
     else:
         length = reference_length + codon_change
-        if shifted_between and resume < len(reference):
-            detail = (
-                "the indels cancel out: back in frame from "
-                f"{amino_acid_name(reference[resume])}{first_codon + resume}"
-            )
+        if shifted_between and resume_text is not None:
+            detail = f"the indels cancel out: back in frame from {resume_text}"
         else:
             detail = "in frame"
     return outcome(name, "in_frame", length, detail)

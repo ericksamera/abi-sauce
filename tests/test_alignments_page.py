@@ -46,3 +46,76 @@ def test_a_new_alignment_is_shown_once_created() -> None:
     # Picking from the selectbox still works.
     app.selectbox(key="alignments.selected_alignment_widget").select_index(0).run()
     assert shown_title() == "first"
+
+
+def test_new_alignment_places_reads_on_every_reference_they_fit() -> None:
+    import random
+
+    from abi_sauce.alignment_state import read_alignment_session_state
+    from abi_sauce.models import SequenceRecord, SequenceUpload
+    from abi_sauce.services.batch_parse import parse_uploads
+    from tests.test_alignment_viewer import _read
+
+    rng = random.Random(5)
+    operon = "".join(rng.choice("ACGT") for _ in range(1400))
+    gene_a, gene_b = operon[:800], operon[600:]  # 200 bases shared
+
+    def fasta(name: str, sequence: str) -> SequenceRecord:
+        return SequenceRecord(
+            record_id=name,
+            name=name,
+            description="",
+            sequence=sequence,
+            source_format="fasta",
+            qualities=None,
+            trace_data=None,
+        )
+
+    records = {
+        "F4_EM8_20211013_192006.ab1": _read("EM8", gene_a[50:450]),
+        "H4_EM10_20211013_192008.ab1": _read("EM10", operon[400:750]),
+        "geneA.fasta": fasta("geneA", gene_a),
+        "geneB.fasta": fasta("geneB", gene_b),
+    }
+    batch = parse_uploads(
+        [SequenceUpload(name, b"x") for name in records],
+        parse_upload=lambda upload: records[upload.filename],
+    )
+    state: dict[str, object] = {}
+    set_active_parsed_batch(state, batch)
+    app = AppTest.from_file(_ALIGNMENTS_PAGE, default_timeout=30)
+    for key, value in state.items():
+        app.session_state[key] = value
+    app.run()
+    [new] = [button for button in app.button if button.label == "New alignment"]
+    new.click().run()
+    assert not app.exception
+    # No engine to pick; both references are picked because the reads fit them.
+    assert not [box for box in app.selectbox if box.label == "Engine"]
+    assert app.text_input(key="alignments.dialog.new.name").value == "Run 2021-10-13"
+    [create] = [button for button in app.button if button.label.startswith("Create")]
+    assert create.label == "Create 2 alignments"
+    create.click().run()
+    assert not app.exception
+
+    definitions = read_alignment_session_state(app.session_state).alignments_by_id
+    by_name = {definition.name: definition for definition in definitions.values()}
+    assert set(by_name) == {"Run 2021-10-13 · geneA", "Run 2021-10-13 · geneB"}
+    gene_a_alignment = by_name["Run 2021-10-13 · geneA"]
+    # EM10's read runs from gene A into the stretch both genes share: it is on both.
+    assert gene_a_alignment.source_filenames == (
+        "F4_EM8_20211013_192006.ab1",
+        "H4_EM10_20211013_192008.ab1",
+    )
+    assert gene_a_alignment.engine_kind == "reference_multi"
+    assert gene_a_alignment.assembly_config.min_percent_identity == 90.0
+    assert gene_a_alignment.assembly_config.min_overlap_length == 50
+    gene_b_alignment = by_name["Run 2021-10-13 · geneB"]
+    assert gene_b_alignment.source_filenames == ("H4_EM10_20211013_192008.ab1",)
+    assert gene_b_alignment.engine_kind == "reference_single"
+    # The first is shown, and the dialog opens fresh next time.
+    assert (
+        read_alignment_session_state(app.session_state).selected_alignment_id
+        == gene_a_alignment.alignment_id
+    )
+    assert "alignments.dialog.new.name" not in app.session_state

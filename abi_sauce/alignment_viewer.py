@@ -63,7 +63,7 @@ from abi_sauce.trace_coordinates import oriented_trim_interval
 from abi_sauce.trace_viewer import display_trim_windows
 from abi_sauce.trimming import TrimResult
 
-ALIGNMENT_VIEWER_PAYLOAD_VERSION: Final[int] = 4
+ALIGNMENT_VIEWER_PAYLOAD_VERSION: Final[int] = 5
 TRACE_SAMPLES_PER_COLUMN: Final[int] = 10
 LOW_QUALITY: Final[int] = 20
 # One read at this quality (or two at LOW_QUALITY) is enough to count an allele
@@ -1241,7 +1241,12 @@ def _coding_allele(text: str, reference: str, site: AlleleSite) -> dict[str, Any
         sign = "+" if shift > 0 else "−"
         # Keep the gaps, so the lost or extra bases show where they are.
         gapped = str(Seq(text).reverse_complement()) if strand == -1 else text
-        return {"codon": gapped, "aa": None, "change": f"{kind} ({sign}{abs(shift)})"}
+        return {
+            "codon": gapped,
+            "aa": None,
+            "change": f"{kind} ({sign}{abs(shift)})",
+            "shift": shift,
+        }
     letters = [
         translate_codon(reading[index : index + 3], strand=strand, table=table)
         for index in range(0, len(reading), 3)
@@ -1389,6 +1394,157 @@ def _with_outcomes(
     return sites
 
 
+def _sample_rows(
+    grid: AlignmentGrid,
+    corrected: Sequence[str],
+    samples: Sequence[SampleGroup],
+) -> list[str]:
+    """Each sample's reads as one row: where they disagree, the better call wins.
+
+    ``corrected`` are the reads with their read errors put right (see
+    ``_corrected_rows``). A tie in quality leaves N.
+    """
+    merged: list[str] = []
+    for sample in samples:
+        if len(sample.rows) == 1:
+            merged.append(corrected[sample.rows[0]])
+            continue
+        cells: list[str] = []
+        for column in range(grid.length):
+            calls = [
+                (corrected[index][column], _call_quality(grid.rows[index], column))
+                for index in sample.rows
+                if corrected[index][column] != _NO_CELL
+            ]
+            if not calls:
+                cells.append(_NO_CELL)
+            elif len({base for base, _quality in calls}) == 1:
+                cells.append(calls[0][0])
+            else:
+                ranked = sorted(calls, key=lambda call: -(call[1] or -1))
+                best, runner_up = ranked[0], ranked[1]
+                cells.append(best[0] if (best[1] or -1) > (runner_up[1] or -1) else "N")
+        merged.append("".join(cells))
+    return merged
+
+
+def _encode_all_codons(frame: FeatureFrame) -> dict[str, Any]:
+    """Every codon as [first, last, state, aa], in-frame ones too (no merging)."""
+    return {
+        "codons": [
+            [codon.first, codon.last, _STATE_CODES[codon.state], codon.aa]
+            for codon in frame.codons
+        ],
+        "after": list(frame.after) if frame.after is not None else None,
+    }
+
+
+_SampleFrames = list[tuple[CodingFeature, list[FeatureFrame | None]]]
+
+
+def _sample_proteins_payload(
+    sample_frames: _SampleFrames,
+    *,
+    positions: Sequence[int | None],
+) -> list[dict[str, Any]]:
+    """Per coding feature: the samples grouped by the protein each makes."""
+    proteins = []
+    for item, frames in sample_frames:
+        groups: dict[str, dict[str, Any]] = {}
+        for sample_index, frame in enumerate(frames):
+            if frame is None:
+                continue
+            outcome = frame.outcome
+            group = groups.get(outcome.name)
+            if group is None:
+                group = groups[outcome.name] = _outcome_group(outcome, [])
+                del group["rows"]
+                group["samples"] = []
+                group["indels"] = [
+                    _columns_label(first, last, positions)
+                    for first, last in outcome.indels
+                ]
+            group["samples"].append(sample_index)
+        if groups:
+            proteins.append(
+                {
+                    "feature": item.index,
+                    "name": item.feature.name,
+                    "reference_length": item.reference_length,
+                    "groups": list(groups.values()),
+                    "changed": any(
+                        group["status"] not in ("same", "synonymous")
+                        for group in groups.values()
+                    ),
+                }
+            )
+    return proteins
+
+
+def _indel_label(
+    site: Mapping[str, Any],
+    sample_rows: Sequence[int],
+    disagreements: Sequence[Mapping[str, Any]],
+    positions: Sequence[int | None],
+) -> str:
+    """Where a sample's indel in a site is: its disagreement's columns."""
+    for index in site["disagreements"]:
+        item = disagreements[index]
+        if set(item["rows"]) & set(sample_rows):
+            return _columns_label(item["start"], item["end"], positions)
+    return _columns_label(site["start"], site["end"], positions)
+
+
+def _with_sample_proteins(
+    sites: list[dict[str, Any]],
+    sample_frames: _SampleFrames,
+    *,
+    samples: Sequence[SampleGroup],
+    disagreements: Sequence[Mapping[str, Any]],
+    positions: Sequence[int | None],
+) -> list[dict[str, Any]]:
+    """Read each sample's changes in a feature together, not site by site.
+
+    A differing sample's outcome is the protein it makes. Indels that only
+    together keep the frame (−CG and −C eight bases apart) are named so:
+    "−2 · in frame with 1,107" instead of two frameshifts.
+    """
+    outcomes = {
+        item.feature.name: [frame.outcome if frame else None for frame in frames]
+        for item, frames in sample_frames
+    }
+    for site in sites:
+        made = outcomes.get(site["feature"]) if site["feature"] else None
+        if made is None:
+            continue
+        for sample_index, allele in enumerate(site["alleles"]):
+            outcome = made[sample_index]
+            if outcome is not None and allele["state"] in ("differs", "conflict"):
+                allele["outcome"] = outcome.name
+    for feature in outcomes:
+        indel_sites = [site for site in sites if site["feature"] == feature]
+        for sample_index, sample in enumerate(samples):
+            shifted = [
+                (site, site["alleles"][sample_index])
+                for site in indel_sites
+                if site["alleles"][sample_index].get("shift")
+                and site["alleles"][sample_index]["state"] == "differs"
+            ]
+            if len(shifted) < 2 or sum(a["shift"] for _s, a in shifted) % 3:
+                continue
+            for site, allele in shifted:
+                others = ", ".join(
+                    _indel_label(other, sample.rows, disagreements, positions)
+                    for other, _allele in shifted
+                    if other is not site
+                )
+                sign = "+" if allele["shift"] > 0 else "−"
+                allele["change"] = (
+                    f"{sign}{abs(allele['shift'])} · in frame with {others}"
+                )
+    return sites
+
+
 def build_alignment_viewer_payload(
     grid: AlignmentGrid,
     *,
@@ -1423,8 +1579,22 @@ def build_alignment_viewer_payload(
     samples = group_rows_by_sample(grid.rows)
     sites = allele_sites(grid, found, coding=coding, column_of=column_of)
     frames: list[_FeatureFrames] = []
+    sample_frames: _SampleFrames = []
     if grid.reference is not None and coding:
         corrected = _corrected_rows(grid, found)
+        sample_bases = _sample_rows(grid, corrected, samples)
+        for item in coding:
+            sample_frames.append(
+                (
+                    item,
+                    [
+                        translate_in_frame(
+                            bases, item, reference=grid.reference, column_of=column_of
+                        )
+                        for bases in sample_bases
+                    ],
+                )
+            )
         for item in coding:
             frames.append(
                 _FeatureFrames(
@@ -1516,9 +1686,27 @@ def build_alignment_viewer_payload(
         "samples": [
             {"name": sample.name, "rows": list(sample.rows)} for sample in samples
         ],
-        "sites": _with_outcomes(
-            sample_allele_payload(grid, sites, samples), disagreements, samples
+        "sites": _with_sample_proteins(
+            _with_outcomes(
+                sample_allele_payload(grid, sites, samples), disagreements, samples
+            ),
+            sample_frames,
+            samples=samples,
+            disagreements=disagreements,
+            positions=positions,
         ),
+        "sample_proteins": _sample_proteins_payload(sample_frames, positions=positions),
+        "sample_frames": [
+            {
+                "feature": item.index,
+                "samples": [
+                    _encode_all_codons(frame) if frame is not None else None
+                    for frame in frames
+                ],
+            }
+            for item, frames in sample_frames
+            if any(frame is not None for frame in frames)
+        ],
         "features": features,
         "frames": _frames_payload(frames),
         "proteins": _proteins_payload(frames, positions=positions),

@@ -290,3 +290,95 @@ def test_samples_from_a_real_alignment_read_forward_and_reverse_together() -> No
         "same",
         reference[80],
     )
+
+
+# ---- protein by sample --------------------------------------------------------------
+
+
+def _gene_samples_payload(*rows: AlignmentGridRow) -> dict[str, Any]:
+    from tests.test_alignment_viewer import GENE, _gene_record, _grid
+
+    consensus = rows[0].bases  # the pooled consensus doesn't matter here
+    return build_alignment_viewer_payload(
+        _grid(GENE, consensus, *rows),
+        alignment_id="g",
+        title="gene",
+        reference_record=_gene_record(),
+    )
+
+
+def test_samples_are_grouped_by_the_protein_each_makes() -> None:
+    from tests.test_alignment_viewer import GENE, _with
+
+    # hisD3052 (−C at 28), its revertants (−CG at 13–14 as well: in frame),
+    # and the wild type. TA1538 has a forward and a reverse read.
+    parent, revertant = _with({28}), _with({13, 14, 28})
+    payload = _gene_samples_payload(
+        _row("TA1538", parent, source="TA1538_F.ab1"),
+        _row("TA1538", parent, source="TA1538_R.ab1", strand="reverse_complement"),
+        _row("EM8", revertant),
+        _row("EM10", revertant),
+        _row("WT", GENE),
+    )
+    assert [sample["name"] for sample in payload["samples"]] == [
+        "TA1538",
+        "EM8",
+        "EM10",
+        "WT",
+    ]
+    (protein,) = payload["sample_proteins"]
+    assert protein["changed"] is True and protein["name"] == "demo"
+    assert [
+        (group["samples"], group["name"], group["status"], group["length"])
+        for group in protein["groups"]
+    ] == [
+        ([0], "Arg10Glyfs*4", "frameshift", 12),
+        ([1, 2], "Ala6_Ala9delinsGlyHisArg", "in_frame", 32),
+        ([3], "No change", "same", 33),
+    ]
+    assert "rows" not in protein["groups"][0]
+
+    # Each indel is named with the other one that keeps the frame.
+    cg_site = _site_at(payload, 12)
+    c_site = _site_at(payload, 27)
+    cg = _by_sample(payload, cg_site)
+    c = _by_sample(payload, c_site)
+    assert cg["EM8"]["change"] == "−2 · in frame with 28"
+    assert c["EM8"]["change"] == "−1 · in frame with 13–14"
+    assert c["TA1538"]["change"] == "frameshift (−1)"
+    assert cg["TA1538"]["state"] == "same"
+    # A differing sample's outcome is the protein that sample makes.
+    assert c["EM8"]["outcome"] == "Ala6_Ala9delinsGlyHisArg"
+    assert c["TA1538"]["outcome"] == "Arg10Glyfs*4"
+    assert "outcome" not in c["WT"]
+
+    # Every codon of every sample, in-frame ones too, for the protein rows.
+    (frames,) = payload["sample_frames"]
+    em8 = frames["samples"][1]["codons"]
+    assert [codon[3] for codon in em8[:10]] == list("MELPRGHRRQ")
+    assert [codon[2] for codon in em8[3:9]] == ["s", "s", "c", "c", "c", "i"]
+    assert frames["samples"][0]["after"] is not None  # after TA1538's stop
+    assert frames["samples"][3]["codons"][0] == [2, 4, "i", "M"]
+
+
+def test_a_samples_reads_are_read_together_the_better_call_winning() -> None:
+    from tests.test_alignment_viewer import GENE
+
+    # Forward read: a Q12 miscall in codon 2 (GAA -> GTA, Glu -> Val); the
+    # reverse read has the reference base at Q40.
+    miscalled = GENE[:6] + "T" + GENE[7:]
+    low = [None if base in " -" else 40 for base in miscalled]
+    low[6] = 12
+    payload = _gene_samples_payload(
+        _row("S1", miscalled, source="S1_F.ab1", qualities=low),
+        _row("S1", GENE, source="S1_R.ab1", strand="reverse_complement"),
+        _row("S2", GENE),
+    )
+    (protein,) = payload["sample_proteins"]
+    assert protein["changed"] is False
+    assert [(group["samples"], group["status"]) for group in protein["groups"]] == [
+        ([0, 1], "same")
+    ]
+    # The allele table still shows that S1's reads disagree there.
+    alleles = _by_sample(payload, _site_at(payload, 6))
+    assert alleles["S1"]["state"] == "conflict"
