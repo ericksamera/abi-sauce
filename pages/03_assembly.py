@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from functools import partial
 from pathlib import Path
 from typing import cast
@@ -42,6 +42,7 @@ from abi_sauce.assembly_types import (
     AssemblyResult,
     MultiAssemblyResult,
 )
+from abi_sauce.batch_retrim import trial_trim_results
 from abi_sauce.chromatogram import ChromatogramView, build_chromatogram_view
 from abi_sauce.chromatogram_figure import build_chromatogram_figure
 from abi_sauce.exceptions import ExportError
@@ -59,7 +60,13 @@ from abi_sauce.streamlit_cache import (
     compute_saved_assemblies_for_definitions,
     prepare_batch_for_trim_state,
 )
+from abi_sauce.trim_choice_ui import (
+    apply_trim_choice,
+    current_trim_choice,
+    render_trim_choice,
+)
 from abi_sauce.trim_state import build_record_annotations
+from abi_sauce.trimming import TrimResult
 from abi_sauce.upload_state import get_active_parsed_batch
 from abi_sauce.viewer_state import (
     get_batch_trim_state,
@@ -206,20 +213,16 @@ def _remember_picked_assembly() -> None:
 
 
 def _kept_sequences(
-    prepared_batch: PreparedBatch, record_names: tuple[str, ...]
+    trim_results: Mapping[str, TrimResult], record_names: tuple[str, ...]
 ) -> dict[str, str]:
     return {
-        name: (
-            prepared_batch.trim_results[name].record.sequence
-            if name in prepared_batch.trim_results
-            else ""
-        )
+        name: (trim_results[name].record.sequence if name in trim_results else "")
         for name in record_names
     }
 
 
-def _mean_quality(prepared_batch: PreparedBatch, name: str) -> float | None:
-    result = prepared_batch.trim_results.get(name)
+def _mean_quality(trim_results: Mapping[str, TrimResult], name: str) -> float | None:
+    result = trim_results.get(name)
     qualities = result.record.qualities if result is not None else None
     if not qualities or not any(qualities):
         return None
@@ -698,8 +701,16 @@ def _create_assembly_dialog(
     record_names: tuple[str, ...],
     prepared_batch: PreparedBatch,
 ) -> None:
-    kept = _kept_sequences(prepared_batch, record_names)
-    qualities = {name: _mean_quality(prepared_batch, name) for name in record_names}
+    # Kept lengths and the plan follow the trimming choice below.
+    trim_choice = current_trim_choice(_NEW_PREFIX)
+    trial = trial_trim_results(
+        prepared_batch.parsed_records,
+        prepared_batch.trim_results,
+        record_names,
+        trim_choice,
+    )
+    kept = _kept_sequences(trial, record_names)
+    qualities = {name: _mean_quality(trial, name) for name in record_names}
     guessed = guess_samples(
         {name: prepared_batch.parsed_records[name].name for name in record_names}
     )
@@ -750,6 +761,7 @@ def _create_assembly_dialog(
         str(name): (str(sample).strip() if isinstance(sample, str) else "") or name
         for name, sample in zip(edited["file"], edited["sample"], strict=True)
     }
+    trim_choice = render_trim_choice(_NEW_PREFIX, ticked=selected_reads)
 
     st.markdown("**2 · Put together**")
     per_sample = bool(
@@ -872,6 +884,9 @@ def _create_assembly_dialog(
         st.rerun()
 
     if save_clicked and count:
+        notice = apply_trim_choice(trim_choice, selected_reads)
+        if notice is not None:
+            st.session_state[_TRIM_NOTICE_KEY] = notice
         created = [
             create_assembly_definition(
                 st.session_state,

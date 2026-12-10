@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -38,6 +38,7 @@ from abi_sauce.assembly_presenters import (
 )
 from abi_sauce.assembly_trace_figure import build_assembly_trace_figure
 from abi_sauce.assembly_types import AssemblyConfig, AssemblyResult
+from abi_sauce.batch_retrim import trial_trim_results
 from abi_sauce.export import to_fasta
 from abi_sauce.models import is_sequence_only
 from abi_sauce.read_navigation import (
@@ -78,9 +79,15 @@ from abi_sauce.streamlit_cache import (
     compute_saved_alignment_for_definition,
     prepare_batch_for_trim_state,
 )
+from abi_sauce.trim_choice_ui import (
+    apply_trim_choice,
+    current_trim_choice,
+    render_trim_choice,
+)
 from abi_sauce.trim_state import (
     build_record_annotations,
 )
+from abi_sauce.trimming import TrimResult
 from abi_sauce.upload_state import get_active_parsed_batch
 from abi_sauce.viewer_state import (
     get_batch_trim_state,
@@ -1025,20 +1032,16 @@ def _plan_references() -> list[PlanReference]:
 
 
 def _kept_sequences(
-    prepared_batch: PreparedBatch, record_names: tuple[str, ...]
+    trim_results: Mapping[str, TrimResult], record_names: tuple[str, ...]
 ) -> dict[str, str]:
     return {
-        name: (
-            prepared_batch.trim_results[name].record.sequence
-            if name in prepared_batch.trim_results
-            else ""
-        )
+        name: (trim_results[name].record.sequence if name in trim_results else "")
         for name in record_names
     }
 
 
-def _mean_quality_text(prepared_batch: PreparedBatch, name: str) -> str:
-    result = prepared_batch.trim_results.get(name)
+def _mean_quality_text(trim_results: Mapping[str, TrimResult], name: str) -> str:
+    result = trim_results.get(name)
     qualities = result.record.qualities if result is not None else None
     if not qualities or not any(qualities):
         return "—"
@@ -1143,7 +1146,15 @@ def _create_alignment_dialog(
 ) -> None:
     references = _plan_references()
     by_key = {reference.key: reference for reference in references}
-    kept = _kept_sequences(prepared_batch, record_names)
+    # Kept lengths, fits and the plan follow the trimming choice below.
+    trim_choice = current_trim_choice(_NEW_PREFIX)
+    trial = trial_trim_results(
+        prepared_batch.parsed_records,
+        prepared_batch.trim_results,
+        record_names,
+        trim_choice,
+    )
+    kept = _kept_sequences(trial, record_names)
     percents = screen_reads(
         {name: sequence for name, sequence in kept.items() if sequence},
         {reference.key: reference.sequence for reference in references},
@@ -1160,9 +1171,7 @@ def _create_alignment_dialog(
             "sample": [sample_of[name] for name in record_names],
             "file": list(record_names),
             "kept": [len(kept[name]) for name in record_names],
-            "quality": [
-                _mean_quality_text(prepared_batch, name) for name in record_names
-            ],
+            "quality": [_mean_quality_text(trial, name) for name in record_names],
             "fits": [
                 _fits_text(percents.get(name, {}), by_key, kept=kept[name])
                 for name in record_names
@@ -1195,6 +1204,7 @@ def _create_alignment_dialog(
         for name, use in zip(edited["file"], edited["use"], strict=True)
         if bool(use)
     ]
+    trim_choice = render_trim_choice(_NEW_PREFIX, ticked=selected_reads)
 
     st.markdown("**2 · Compare with**")
     with_reference = bool(
@@ -1376,6 +1386,9 @@ def _create_alignment_dialog(
         st.rerun()
 
     if save_clicked and count:
+        notice = apply_trim_choice(trim_choice, selected_reads)
+        if notice is not None:
+            st.session_state[_TRIM_NOTICE_KEY] = notice
         created = [
             create_alignment_definition(
                 st.session_state,

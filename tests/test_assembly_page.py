@@ -192,3 +192,27 @@ def test_a_read_opened_from_an_assembly_comes_back_to_it() -> None:
     assert payload["title"] == "EM7"
     assert payload["focus"]["column"] == 120
     assert read_alignment_focus(app.session_state) is None
+
+
+def test_the_dialog_can_take_the_ticked_reads_trims_off() -> None:
+    from abi_sauce.batch_retrim import NO_TRIM_CONFIG
+    from abi_sauce.trim_history import can_undo
+    from abi_sauce.viewer_state import get_batch_trim_state
+
+    app = _assembly_app()
+    app.run()  # the dialog opens by itself
+    app.radio(key="assembly.dialog.new.trim_mode").set_value("none").run()
+    assert not app.exception
+    caption = " ".join(str(item.value) for item in app.caption)
+    assert "Applied to the 8 ticked reads when you create" in caption
+    [create] = [button for button in app.button if button.label.startswith("Create")]
+    create.click().run()
+    assert not app.exception
+
+    trims = get_batch_trim_state(app.session_state)
+    assert trims.trim_scope == "selected"
+    assert len(trims.trim_configs_by_record) == 8
+    assert set(trims.trim_configs_by_record.values()) == {NO_TRIM_CONFIG}
+    assert can_undo(app.session_state, trims)
+    # Said once, after the dialog closes.
+    assert "Trims taken off 8 reads (whole reads)" in str(app.toast[0].value)

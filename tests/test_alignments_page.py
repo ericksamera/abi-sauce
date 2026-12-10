@@ -119,3 +119,31 @@ def test_new_alignment_places_reads_on_every_reference_they_fit() -> None:
         == gene_a_alignment.alignment_id
     )
     assert "alignments.dialog.new.name" not in app.session_state
+
+
+def test_the_dialog_can_retrim_the_ticked_reads() -> None:
+    from abi_sauce.trimming import TrimConfig
+    from abi_sauce.viewer_state import get_batch_trim_state
+
+    batch, _reference = _alignment_batch()
+    state: dict[str, object] = {}
+    set_active_parsed_batch(state, batch)
+    app = AppTest.from_file(_ALIGNMENTS_PAGE, default_timeout=30)
+    for key, value in state.items():
+        app.session_state[key] = value
+    app.run()
+    [new] = [button for button in app.button if button.label == "New alignment"]
+    new.click().run()
+    app.radio(key="alignments.dialog.new.trim_mode").set_value("retrim").run()
+    app.number_input(key="alignments.dialog.new.trim_cutoff").set_value(0.0005).run()
+    assert not app.exception
+    app.radio(key="alignments.dialog.new.mode").set_value(False).run()
+    [create] = [button for button in app.button if button.label.startswith("Create")]
+    create.click().run()
+    assert not app.exception
+
+    strict = TrimConfig(
+        quality_trim_enabled=True, error_probability_cutoff=0.0005, min_length=25
+    )
+    trims = get_batch_trim_state(app.session_state).trim_configs_by_record
+    assert trims == {"a.ab1": strict, "b.ab1": strict}
