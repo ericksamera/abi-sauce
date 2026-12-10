@@ -41,6 +41,13 @@
 .abi-av-no-coding .abi-av-if-coding {
   display: none;
 }
+/* Columns with nothing to show: no reference, or no coding feature. */
+.abi-av-no-reference .abi-av-disagreements :is(th, td):nth-child(2),
+.abi-av-no-coding
+  .abi-av-disagreements
+  :is(th, td):is(:nth-child(5), :nth-child(6)) {
+  display: none;
+}
 
 .abi-av-overview {
   display: block;

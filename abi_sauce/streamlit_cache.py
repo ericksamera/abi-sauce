@@ -9,8 +9,10 @@ import streamlit as st
 from abi_sauce.alignment_state import AlignmentDefinition
 from abi_sauce.alignment_viewer import (
     ALIGNMENT_VIEWER_PAYLOAD_VERSION,
+    AlignmentGrid,
     build_alignment_viewer_payload,
     grid_for_computed_alignment,
+    grid_for_computed_assembly,
     read_on_strand,
     reference_record_for,
 )
@@ -252,6 +254,48 @@ def build_cached_figure(
     )
 
 
+def _viewer_payload(
+    grid: AlignmentGrid,
+    prepared_batch: PreparedBatch,
+    *,
+    item_id: str,
+    title: str,
+    reference_record: SequenceRecord | None = None,
+    sample_name: str | None = None,
+) -> dict[str, Any]:
+    """The viewer payload of ``grid``, with each read's trace and trims."""
+    row_sources = {
+        row.source_filename: build_assembly_trace_row_source_for_member(
+            prepared_batch.parsed_records[row.source_filename],
+            prepared_batch.trim_results[row.source_filename],
+            strand=cast(AssemblyStrand, row.strand),
+        )
+        for row in grid.rows
+        if row.source_filename in prepared_batch.parsed_records
+        and row.source_filename in prepared_batch.trim_results
+        and prepared_batch.parsed_records[row.source_filename].trace_data is not None
+    }
+    row_reads = {
+        row.source_filename: read_on_strand(
+            prepared_batch.parsed_records[row.source_filename],
+            prepared_batch.trim_results[row.source_filename],
+            strand=row.strand,
+        )
+        for row in grid.rows
+        if row.source_filename in prepared_batch.parsed_records
+        and row.source_filename in prepared_batch.trim_results
+    }
+    return build_alignment_viewer_payload(
+        grid,
+        alignment_id=item_id,
+        title=title,
+        row_sources=row_sources,
+        reference_record=reference_record,
+        row_reads=row_reads,
+        sample_name=sample_name,
+    )
+
+
 def build_alignment_viewer_payload_for(
     computed_alignment: ComputedAlignment,
     prepared_batch: PreparedBatch,
@@ -276,38 +320,6 @@ def build_alignment_viewer_payload_for(
                 reference_sequence, prepared_batch.parsed_records
             )
 
-    def build() -> dict[str, Any]:
-        row_sources = {
-            row.source_filename: build_assembly_trace_row_source_for_member(
-                prepared_batch.parsed_records[row.source_filename],
-                prepared_batch.trim_results[row.source_filename],
-                strand=cast(AssemblyStrand, row.strand),
-            )
-            for row in grid.rows
-            if row.source_filename in prepared_batch.parsed_records
-            and row.source_filename in prepared_batch.trim_results
-            and prepared_batch.parsed_records[row.source_filename].trace_data
-            is not None
-        }
-        row_reads = {
-            row.source_filename: read_on_strand(
-                prepared_batch.parsed_records[row.source_filename],
-                prepared_batch.trim_results[row.source_filename],
-                strand=row.strand,
-            )
-            for row in grid.rows
-            if row.source_filename in prepared_batch.parsed_records
-            and row.source_filename in prepared_batch.trim_results
-        }
-        return build_alignment_viewer_payload(
-            grid,
-            alignment_id=definition.alignment_id,
-            title=definition.name,
-            row_sources=row_sources,
-            reference_record=reference_record,
-            row_reads=row_reads,
-        )
-
     return build_cached_figure(
         figure_key=(
             "alignment_viewer",
@@ -320,7 +332,43 @@ def build_alignment_viewer_payload_for(
                 else _sequence_record_cache_digest(reference_record)
             ),
         ),
-        build=build,
+        build=lambda: _viewer_payload(
+            grid,
+            prepared_batch,
+            item_id=definition.alignment_id,
+            title=definition.name,
+            reference_record=reference_record,
+        ),
+    )
+
+
+def build_assembly_viewer_payload_for(
+    computed_assembly: ComputedAssembly,
+    prepared_batch: PreparedBatch,
+) -> dict[str, Any] | None:
+    """The alignment viewer's payload for one computed assembly, cached.
+
+    An assembly's reads are one template, so they are one sample, named after
+    the assembly; reads disagreeing are conflicts within it.
+    """
+    grid = grid_for_computed_assembly(computed_assembly)
+    if grid is None:
+        return None
+    definition = computed_assembly.definition
+    return build_cached_figure(
+        figure_key=(
+            "assembly_viewer",
+            ALIGNMENT_VIEWER_PAYLOAD_VERSION,
+            build_prepared_batch_cache_key(prepared_batch),
+            definition,
+        ),
+        build=lambda: _viewer_payload(
+            grid,
+            prepared_batch,
+            item_id=definition.assembly_id,
+            title=definition.name,
+            sample_name=definition.name,
+        ),
     )
 
 

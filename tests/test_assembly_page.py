@@ -1,0 +1,194 @@
+"""The Assembly page: the New assembly dialog and which assembly it shows."""
+
+from __future__ import annotations
+
+import random
+from pathlib import Path
+
+from streamlit.testing.v1 import AppTest
+
+from abi_sauce.assembly_state import (
+    create_assembly_definition,
+    read_assembly_session_state,
+)
+from abi_sauce.assembly_types import AssemblyConfig
+from abi_sauce.models import SequenceUpload
+from abi_sauce.read_navigation import (
+    OpenReadRequest,
+    read_alignment_focus,
+    store_alignment_focus,
+    store_read_arrival,
+)
+from abi_sauce.services.batch_parse import parse_uploads
+from abi_sauce.upload_state import set_active_parsed_batch
+from tests.test_alignment_viewer import _read
+from tests.test_read_navigation import _SEQUENCE_VIEWER_PAGE, _component_payload
+
+_ASSEMBLY_PAGE = str(Path(__file__).resolve().parents[1] / "pages" / "03_assembly.py")
+_COMPLEMENT = str.maketrans("ACGT", "TGCA")
+
+
+def _reverse(sequence: str) -> str:
+    return sequence.translate(_COMPLEMENT)[::-1]
+
+
+def _assembly_app() -> AppTest:
+    rng = random.Random(7)
+    template = "".join(rng.choice("ACGT") for _ in range(900))
+    records = {
+        "A1_EM3_F_20211013_183743.ab1": _read("EM3_F", template[0:400]),
+        "B1_EM3_R_20211013_183744.ab1": _read("EM3_R", _reverse(template[250:650])),
+        # A walk: C overlaps B but not A, the longest read.
+        "C1_EM6_F_20211013_183745.ab1": _read("EM6_F", template[0:450]),
+        "D1_EM6_mid_20211013_183746.ab1": _read("EM6_midF", template[350:750]),
+        "E1_EM6_R_20211013_183747.ab1": _read("EM6_R", _reverse(template[650:900])),
+        "F1_EM5_F_20211013_183748.ab1": _read("EM5_F", template[0:400]),
+        # EM7's reads disagree at two neighbouring bases (template 120-121).
+        "G1_EM7_F_20211013_183749.ab1": _read(
+            "EM7_F", template[0:120] + "AA" + template[122:400]
+        ),
+        "H1_EM7_R_20211013_183750.ab1": _read("EM7_R", _reverse(template[60:500])),
+    }
+    batch = parse_uploads(
+        [SequenceUpload(name, b"x") for name in records],
+        parse_upload=lambda upload: records[upload.filename],
+    )
+    state: dict[str, object] = {}
+    set_active_parsed_batch(state, batch)
+    app = AppTest.from_file(_ASSEMBLY_PAGE, default_timeout=30)
+    for key, value in state.items():
+        app.session_state[key] = value
+    return app
+
+
+def test_new_assembly_makes_one_assembly_per_sample() -> None:
+    app = _assembly_app()
+    app.run()  # no assemblies yet: the dialog opens by itself
+    assert not app.exception
+    assert not [box for box in app.selectbox if box.label == "Engine"]
+    text = " ".join(str(markdown.value) for markdown in app.markdown)
+    assert "**EM3**: 2 reads joined (EM3_F, EM3_R)" in text
+    assert (
+        "3 reads (EM6_F, EM6_midF, EM6_R), each aligned to the longest, EM6_F" in text
+    )
+    assert "EM6_R doesn't seem to overlap EM6_F, so it will likely be left out" in text
+    [create] = [button for button in app.button if button.label.startswith("Create")]
+    assert create.label == "Create 3 assemblies"
+    create.click().run()
+    assert not app.exception
+
+    state = read_assembly_session_state(app.session_state)
+    by_name = {
+        definition.name: definition for definition in state.assemblies_by_id.values()
+    }
+    assert set(by_name) == {"EM3", "EM6", "EM7"}
+    assert by_name["EM3"].engine_kind == "pairwise"
+    assert by_name["EM3"].source_filenames == (
+        "A1_EM3_F_20211013_183743.ab1",
+        "B1_EM3_R_20211013_183744.ab1",
+    )
+    assert by_name["EM6"].engine_kind == "multi"
+    assert len(by_name["EM6"].source_filenames) == 3
+    # The first is shown, and the dialog opens fresh next time.
+    assert state.selected_assembly_id == by_name["EM3"].assembly_id
+    assert app.selectbox(key="assembly.selected_assembly_widget").value == (
+        by_name["EM3"].assembly_id
+    )
+    assert "assembly.dialog.new.per_sample" not in app.session_state
+
+
+def _created(app: AppTest, name: str, reads: tuple[str, ...]) -> str:
+    definition = create_assembly_definition(
+        app.session_state,
+        name=name,
+        source_filenames=reads,
+        config=AssemblyConfig(),
+        engine_kind="pairwise" if len(reads) == 2 else "multi",
+    )
+    return definition.assembly_id
+
+
+def test_the_viewer_shows_an_assemblys_reads_as_one_sample() -> None:
+    app = _assembly_app()
+    app.session_state["abi_sauce.assembly.auto_prompted_signature"] = "skip"
+    app.run()
+    _created(
+        app,
+        "EM6",
+        (
+            "C1_EM6_F_20211013_183745.ab1",
+            "D1_EM6_mid_20211013_183746.ab1",
+            "E1_EM6_R_20211013_183747.ab1",
+        ),
+    )
+    app.run()
+    assert not app.exception
+    payload = _component_payload(app, "abi_sauce_alignment_viewer")
+    # The walk's last read doesn't overlap the longest: it is left out, and said so.
+    assert payload["kind"] == "assembly"
+    assert payload["reference"] is None
+    assert [row["name"] for row in payload["rows"]] == ["EM6_F", "EM6_midF"]
+    assert payload["samples"] == [{"name": "EM6", "rows": [0, 1]}]
+    assert payload["disagreements"] == []
+    alerts = " ".join(str(alert.value) for alert in app.warning)
+    assert "Left out: EM6_R" in alerts
+    assert "2 of 3 reads joined" in str(app.success[0].value)
+
+    _created(
+        app, "EM7", ("G1_EM7_F_20211013_183749.ab1", "H1_EM7_R_20211013_183750.ab1")
+    )
+    app.run()
+    assert not app.exception
+    payload = _component_payload(app, "abi_sauce_alignment_viewer")
+    assert payload["kind"] == "pairwise"
+    assert payload["samples"] == [{"name": "EM7", "rows": [0, 1]}]
+    [conflict] = payload["disagreements"]
+    assert (conflict["kind"], conflict["start"], conflict["end"]) == (
+        "conflict",
+        120,
+        121,
+    )
+    assert "2 N where reads disagree" in str(app.success[0].value)
+
+
+def test_a_read_opened_from_an_assembly_comes_back_to_it() -> None:
+    app = _assembly_app()
+    app.session_state["abi_sauce.assembly.auto_prompted_signature"] = "skip"
+    app.run()
+    em7 = _created(
+        app, "EM7", ("G1_EM7_F_20211013_183749.ab1", "H1_EM7_R_20211013_183750.ab1")
+    )
+    _created(
+        app, "EM3", ("A1_EM3_F_20211013_183743.ab1", "B1_EM3_R_20211013_183744.ab1")
+    )
+    app.run()
+    assert _component_payload(app, "abi_sauce_alignment_viewer")["title"] == "EM3"
+
+    arrival = store_read_arrival(
+        app.session_state,
+        OpenReadRequest(source="G1_EM7_F_20211013_183749.ab1", index=120, column=120),
+        record_orientation="forward",
+        alignment_id=em7,
+        alignment_name="EM7",
+        page="assembly",
+    )
+    # The Sequence Viewer offers the way back to the assembly.
+    viewer = AppTest.from_file(_SEQUENCE_VIEWER_PAGE, default_timeout=30)
+    for key in (
+        "abi_sauce.active_parsed_batch",
+        "abi_sauce.read_navigation.arrival",
+    ):
+        viewer.session_state[key] = app.session_state[key]
+    viewer.session_state["abi_sauce.viewer.selected_record_name"] = arrival.record
+    viewer.run()
+    assert not viewer.exception
+    assert viewer.button(key="sample_viewer.arrival_back").label == "Back to assembly"
+
+    # Going back selects that assembly and centres the column.
+    store_alignment_focus(app.session_state, arrival)
+    app.run()
+    assert not app.exception
+    payload = _component_payload(app, "abi_sauce_alignment_viewer")
+    assert payload["title"] == "EM7"
+    assert payload["focus"]["column"] == 120
+    assert read_alignment_focus(app.session_state) is None

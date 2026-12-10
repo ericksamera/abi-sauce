@@ -50,7 +50,7 @@ from abi_sauce.alignment_frames import (
     translate_in_frame,
 )
 from abi_sauce.assembly_trace import AssemblyTraceRowSource
-from abi_sauce.assembly_types import AssemblyResult
+from abi_sauce.assembly_types import AssemblyResult, MultiAssemblyResult
 from abi_sauce.models import SequenceRecord, is_sequence_only
 from abi_sauce.read_navigation import ReadStrand, strand_window
 from abi_sauce.reference_alignment_types import (
@@ -59,6 +59,7 @@ from abi_sauce.reference_alignment_types import (
 )
 from abi_sauce.sequence_viewer import feature_colour
 from abi_sauce.services.alignment_compute import ComputedAlignment
+from abi_sauce.services.assembly_compute import ComputedAssembly
 from abi_sauce.trace_coordinates import oriented_trim_interval
 from abi_sauce.trace_viewer import display_trim_windows
 from abi_sauce.trimming import TrimResult
@@ -73,7 +74,7 @@ HIGH_QUALITY: Final[int] = 30
 # row's typical (95th percentile) called peak, so tall peaks are not clipped.
 TRACE_HEADROOM: Final[float] = 1.25
 
-AlignmentKind = Literal["pairwise", "reference_single", "reference_multi"]
+AlignmentKind = Literal["pairwise", "assembly", "reference_single", "reference_multi"]
 DisagreementKind = Literal[
     "variant",
     "unconfirmed",
@@ -301,6 +302,43 @@ def grid_from_pairwise(result: AssemblyResult) -> AlignmentGrid:
         ),
         rows=rows,
     )
+
+
+def grid_from_multi_assembly(result: MultiAssemblyResult) -> AlignmentGrid:
+    """A multi-read assembly: its included reads on the assembly's columns."""
+    members = {member.member_index: member for member in result.members}
+    rows = tuple(
+        _row_from_cells(
+            name=members[member_index].display_name,
+            source_filename=members[member_index].source_filename,
+            strand=members[member_index].chosen_orientation,
+            cells=[
+                ("-" if cell.is_gap else cell.base, cell.quality, cell.query_index)
+                for cell in (column.member_cells[position] for column in result.columns)
+            ],
+        )
+        for position, member_index in enumerate(result.included_member_indices)
+    )
+    return AlignmentGrid(
+        kind="assembly",
+        reference_name=None,
+        reference=None,
+        reference_start=1,
+        consensus=_consensus_from_rows(
+            [column.consensus_base for column in result.columns], rows
+        ),
+        rows=rows,
+    )
+
+
+def grid_for_computed_assembly(computed: ComputedAssembly) -> AlignmentGrid | None:
+    """The grid of a saved assembly's result, rejected ones included, if any."""
+    result = computed.result
+    if isinstance(result, MultiAssemblyResult) and result.columns:
+        return grid_from_multi_assembly(result)
+    if isinstance(result, AssemblyResult) and result.columns:
+        return grid_from_pairwise(result)
+    return None
 
 
 def grid_for_computed_alignment(computed: ComputedAlignment) -> AlignmentGrid | None:
@@ -1553,12 +1591,15 @@ def build_alignment_viewer_payload(
     row_sources: Mapping[str, AssemblyTraceRowSource | None] | None = None,
     reference_record: SequenceRecord | None = None,
     row_reads: Mapping[str, Mapping[str, Any]] | None = None,
+    sample_name: str | None = None,
 ) -> dict[str, Any]:
     """Return the JSON-ready payload for the alignment viewer.
 
     ``row_reads`` gives, per source filename, where each read's bases sit in
     the whole read on the alignment's strand (see ``read_on_strand``), so that
-    the browser can name base numbers and trims.
+    the browser can name base numbers and trims. ``sample_name`` makes every
+    read one sample (an assembly's reads are one template, whatever their ABI
+    sample names); otherwise reads are grouped by sample name.
     """
     row_sources = row_sources or {}
     row_reads = row_reads or {}
@@ -1576,7 +1617,11 @@ def build_alignment_viewer_payload(
         features, coding = _feature_payload(grid, reference_record, column_of=column_of)
 
     found = find_disagreements(grid)
-    samples = group_rows_by_sample(grid.rows)
+    samples = (
+        [SampleGroup(sample_name, tuple(range(len(grid.rows))))]
+        if sample_name is not None
+        else group_rows_by_sample(grid.rows)
+    )
     sites = allele_sites(grid, found, coding=coding, column_of=column_of)
     frames: list[_FeatureFrames] = []
     sample_frames: _SampleFrames = []
@@ -1728,6 +1773,8 @@ __all__ = [
     "find_disagreements",
     "indel_run",
     "grid_for_computed_alignment",
+    "grid_for_computed_assembly",
+    "grid_from_multi_assembly",
     "grid_from_pairwise",
     "grid_from_reference_multi",
     "grid_from_reference_single",

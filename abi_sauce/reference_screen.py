@@ -53,6 +53,15 @@ def shared_word_percent(read: str, words: frozenset[str]) -> float:
     return 100.0 * len(read_words & words) / len(read_words)
 
 
+def shared_word_count(read: str, words: frozenset[str]) -> int:
+    """How many of a read's distinct words are in ``words``.
+
+    Two reads of one template that overlap by 25 clean bases share about ten
+    words; reads that don't overlap share none.
+    """
+    return len(_words(read) & words)
+
+
 def screen_reads(
     reads: Mapping[str, str],
     references: Mapping[str, str],
@@ -84,5 +93,6 @@ __all__ = [
     "fitting",
     "reference_words",
     "screen_reads",
+    "shared_word_count",
     "shared_word_percent",
 ]

@@ -1,20 +1,29 @@
 from __future__ import annotations
 
+from collections import Counter
+from collections.abc import Callable
+from functools import partial
+from pathlib import Path
 from typing import cast
 from urllib.parse import quote
 
+import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
+from abi_sauce.alignment_planning import suggest_base_name
+from abi_sauce.alignment_viewer_actions import apply_open_read, apply_trim_read
+from abi_sauce.alignment_viewer_component import render_alignment_viewer
 from abi_sauce.assembly_exports import format_assembly_alignment_fasta
+from abi_sauce.assembly_planning import (
+    AssemblyPlan,
+    engine_for_reads,
+    guess_samples,
+    plan_assemblies,
+)
 from abi_sauce.assembly_presenters import (
     assembly_conflicts_to_rows,
     format_assembly_block,
-)
-from abi_sauce.assembly_types import (
-    AssemblyComputationResult,
-    AssemblyConfig,
-    MultiAssemblyResult,
 )
 from abi_sauce.assembly_state import (
     AssemblyDefinition,
@@ -23,19 +32,27 @@ from abi_sauce.assembly_state import (
     delete_assembly_definition,
     set_export_selected_assembly_ids,
     set_selected_assembly_id,
-    suggest_assembly_name,
     sync_assembly_session_state,
     update_assembly_definition,
 )
 from abi_sauce.assembly_trace_figure import build_assembly_trace_figure
+from abi_sauce.assembly_types import (
+    AssemblyComputationResult,
+    AssemblyConfig,
+    AssemblyResult,
+    MultiAssemblyResult,
+)
 from abi_sauce.chromatogram import ChromatogramView, build_chromatogram_view
 from abi_sauce.chromatogram_figure import build_chromatogram_figure
-from abi_sauce.export import to_fasta
 from abi_sauce.exceptions import ExportError
+from abi_sauce.export import to_fasta
 from abi_sauce.models import SequenceRecord, is_sequence_only
+from abi_sauce.read_navigation import clear_alignment_focus, read_alignment_focus
 from abi_sauce.services.assembly_compute import ComputedAssembly
 from abi_sauce.services.assembly_export import prepare_assembly_download
+from abi_sauce.services.batch_trim import PreparedBatch
 from abi_sauce.streamlit_cache import (
+    build_assembly_viewer_payload_for,
     build_cached_figure,
     build_prepared_batch_cache_key,
     build_selected_assembly_trace_view,
@@ -44,7 +61,11 @@ from abi_sauce.streamlit_cache import (
 )
 from abi_sauce.trim_state import build_record_annotations
 from abi_sauce.upload_state import get_active_parsed_batch
-from abi_sauce.viewer_state import get_batch_trim_state, sync_viewer_session_state
+from abi_sauce.viewer_state import (
+    get_batch_trim_state,
+    set_selected_record_name,
+    sync_viewer_session_state,
+)
 
 _ASSEMBLY_SELECT_WIDGET_KEY = "assembly.selected_assembly_widget"
 _SELECTED_CONFLICT_WIDGET_KEY = "assembly.selected_conflict"
@@ -63,19 +84,19 @@ _ASSEMBLY_SIDEBAR_EXPORT_FILENAME_STEM_WIDGET_KEY = (
 )
 _AUTO_PROMPTED_SIGNATURE_KEY = "abi_sauce.assembly.auto_prompted_signature"
 
-_NEW_NAME_WIDGET_KEY = "assembly.dialog.new.name"
-_NEW_READS_WIDGET_KEY = "assembly.dialog.new.reads"
-_NEW_MIN_OVERLAP_WIDGET_KEY = "assembly.dialog.new.min_overlap"
-_NEW_MIN_IDENTITY_WIDGET_KEY = "assembly.dialog.new.min_identity"
-_NEW_QUALITY_MARGIN_WIDGET_KEY = "assembly.dialog.new.quality_margin"
-_NEW_ENGINE_WIDGET_KEY = "assembly.dialog.new.engine_kind"
+_NEW_PREFIX = "assembly.dialog.new."
+_NEW_SUGGESTION_KEY = "assembly.new_assembly.name_suggestion"
 
 _EDIT_NAME_WIDGET_KEY_PREFIX = "assembly.dialog.edit.name"
 _EDIT_READS_WIDGET_KEY_PREFIX = "assembly.dialog.edit.reads"
 _EDIT_MIN_OVERLAP_WIDGET_KEY_PREFIX = "assembly.dialog.edit.min_overlap"
 _EDIT_MIN_IDENTITY_WIDGET_KEY_PREFIX = "assembly.dialog.edit.min_identity"
 _EDIT_QUALITY_MARGIN_WIDGET_KEY_PREFIX = "assembly.dialog.edit.quality_margin"
-_EDIT_ENGINE_WIDGET_KEY_PREFIX = "assembly.dialog.edit.engine_kind"
+
+_CLASSIC_CHART_KEY = "assembly.classic_chart"
+_VIEWER_KEY_PREFIX = "assembly.viewer"
+_OPEN_READ_REQUEST_KEY = "assembly.open_read_request"
+_TRIM_NOTICE_KEY = "assembly.trim_notice"
 
 _ALIGNED_TRACE_ROW_HEIGHT_PX = 84
 _ALIGNED_TRACE_BASE_HEIGHT_PX = 72
@@ -83,10 +104,21 @@ _ALIGNED_TRACE_MIN_HEIGHT_PX = 240
 _ALIGNED_TRACE_VISIBLE_COLUMNS = 150
 
 st.set_page_config(page_title="Assembly", layout="wide")
+
+# "Open in Sequence Viewer" from the alignment viewer: show that read there. The
+# viewer's callback has stored where it came from (abi_sauce.read_navigation).
+_open_read = st.session_state.pop(_OPEN_READ_REQUEST_KEY, None)
+if isinstance(_open_read, str):
+    set_selected_record_name(st.session_state, _open_read)
+    st.switch_page("pages/01_sequence_viewer.py")
+
+_trim_notice = st.session_state.pop(_TRIM_NOTICE_KEY, None)
+if isinstance(_trim_notice, str):
+    st.toast(_trim_notice, icon=":material/content_cut:")
 st.title("Assembly")
 st.caption(
-    "Manage saved assembly definitions, inspect their recomputed results "
-    "against the current trimmed batch, and export consensus sequences."
+    "Join the reads of one template (forward and reverse, or a primer walk) "
+    "into one sequence. Assemblies follow the current trims."
 )
 
 
@@ -163,31 +195,35 @@ def _assembly_select_label(
 
 
 def _engine_label(engine_kind: AssemblyEngineKind) -> str:
-    return "Pairwise" if engine_kind == "pairwise" else "Multi-read"
+    return "Two reads joined" if engine_kind == "pairwise" else "Reads on the longest"
 
 
-def _assembly_member_count_valid(
-    engine_kind: AssemblyEngineKind,
-    *,
-    selected_read_count: int,
-) -> bool:
-    if engine_kind == "pairwise":
-        return selected_read_count == 2
-    return selected_read_count >= 2
+def _remember_picked_assembly() -> None:
+    """Store the assembly picked in the selectbox before the page reruns."""
+    picked = st.session_state.get(_ASSEMBLY_SELECT_WIDGET_KEY)
+    if isinstance(picked, str):
+        set_selected_assembly_id(st.session_state, picked)
 
 
-def _default_dialog_name(
-    *,
-    source_filenames: tuple[str, ...],
-    existing_names: tuple[str, ...],
-    current_name: str | None = None,
-) -> str:
-    if current_name is not None and current_name.strip():
-        return current_name
-    return suggest_assembly_name(
-        source_filenames,
-        existing_names=existing_names,
-    )
+def _kept_sequences(
+    prepared_batch: PreparedBatch, record_names: tuple[str, ...]
+) -> dict[str, str]:
+    return {
+        name: (
+            prepared_batch.trim_results[name].record.sequence
+            if name in prepared_batch.trim_results
+            else ""
+        )
+        for name in record_names
+    }
+
+
+def _mean_quality(prepared_batch: PreparedBatch, name: str) -> float | None:
+    result = prepared_batch.trim_results.get(name)
+    qualities = result.record.qualities if result is not None else None
+    if not qualities or not any(qualities):
+        return None
+    return sum(qualities) / len(qualities)
 
 
 def _assembly_summary_rows(
@@ -250,6 +286,168 @@ def _multi_alignment_rows(result: MultiAssemblyResult) -> list[dict[str, object]
             strict=True,
         )
     ]
+
+
+def _strand_arrow(strand: str) -> str:
+    return "←" if strand == "reverse_complement" else "→"
+
+
+def _read_name(prepared_batch: PreparedBatch, filename: str) -> str:
+    record = prepared_batch.parsed_records.get(filename)
+    return (record.name.strip() if record is not None else "") or Path(filename).stem
+
+
+def _render_status(computed_assembly: ComputedAssembly) -> None:
+    """One line: what was joined, and how long the consensus is; or why not."""
+    result = computed_assembly.result
+    consensus = computed_assembly.consensus_record
+    length = len(consensus.sequence) if consensus is not None else 0
+    unresolved = consensus.sequence.upper().count("N") if consensus is not None else 0
+    tail = f"consensus {length:,} bp" + (
+        f", {unresolved} N where reads disagree without a clear winner"
+        if unresolved
+        else ""
+    )
+    if computed_assembly.status == "ok" and isinstance(result, MultiAssemblyResult):
+        total = len(result.members)
+        st.success(
+            f"{result.included_member_count} of {total} reads joined · {tail}",
+            icon=":material/merge:",
+        )
+        left_out = [member for member in result.members if not member.included]
+        if left_out:
+            st.warning(
+                "Left out: "
+                + "; ".join(
+                    f"{member.display_name} ({member.inclusion_reason})"
+                    for member in left_out
+                )
+                + ". Every read is aligned to the longest one, "
+                f"{next((m.display_name for m in result.members if m.is_seed), '')}; "
+                "a read that doesn't overlap it is left out.",
+                icon=":material/link_off:",
+            )
+    elif computed_assembly.status == "ok" and isinstance(result, AssemblyResult):
+        st.success(
+            f"2 reads joined, overlapping {result.overlap_length:,} bp at "
+            f"{result.percent_identity:.1f}% identity · {tail}",
+            icon=":material/merge:",
+        )
+    elif computed_assembly.status == "rejected":
+        st.warning(
+            "Not joined: "
+            + (computed_assembly.status_reason or "the reads didn't pass the filters")
+            + ". Edit the assembly to change its reads or thresholds.",
+            icon=":material/link_off:",
+        )
+    elif computed_assembly.status == "not_implemented":
+        st.info(computed_assembly.status_reason or "Not available yet.")
+    else:
+        st.error(
+            computed_assembly.status_reason
+            or "This assembly could not be computed from the current reads."
+        )
+
+
+def _member_rows(
+    computed_assembly: ComputedAssembly, prepared_batch: PreparedBatch
+) -> list[dict[str, object]]:
+    """One row per read: its strand, length, overlap and whether it was joined."""
+    result = computed_assembly.result
+    if isinstance(result, MultiAssemblyResult):
+        return [
+            {
+                "read": member.display_name,
+                "file": member.source_filename,
+                "strand": _strand_arrow(member.chosen_orientation),
+                "kept (bp)": member.trimmed_length,
+                "overlap (bp)": None if member.is_seed else member.overlap_length,
+                "identity (%)": (
+                    None
+                    if member.is_seed or member.percent_identity is None
+                    else round(member.percent_identity, 1)
+                ),
+                "status": (
+                    "the longest: others are aligned to it"
+                    if member.is_seed
+                    else (
+                        "joined"
+                        if member.included
+                        else f"left out: {member.inclusion_reason}"
+                    )
+                ),
+            }
+            for member in result.members
+        ]
+    filenames = computed_assembly.definition.source_filenames
+    joined = computed_assembly.status == "ok"
+    strands = (
+        ("forward", result.chosen_right_orientation)
+        if isinstance(result, AssemblyResult)
+        else ("forward", "forward")
+    )
+    return [
+        {
+            "read": _read_name(prepared_batch, filename),
+            "file": filename,
+            "strand": _strand_arrow(strand),
+            "kept (bp)": (
+                prepared_batch.trim_results[filename].trimmed_length
+                if filename in prepared_batch.trim_results
+                else None
+            ),
+            "status": "joined" if joined else "not joined",
+        }
+        for filename, strand in zip(filenames, strands, strict=False)
+    ]
+
+
+def _render_assembly_section(
+    *,
+    computed_assembly: ComputedAssembly,
+    prepared_batch: PreparedBatch,
+    render_classic: Callable[[], None],
+) -> None:
+    """The alignment viewer, or the previous Plotly chart behind a toggle."""
+    definition = computed_assembly.definition
+    heading_col, toggle_col = st.columns([6, 1.4], vertical_alignment="bottom")
+    with heading_col:
+        st.subheader("Aligned reads")
+    with toggle_col:
+        use_classic_chart = st.toggle(
+            "Classic chart",
+            key=_CLASSIC_CHART_KEY,
+            help="Show the previous Plotly chart instead of the alignment viewer.",
+        )
+    if use_classic_chart:
+        render_classic()
+        return
+    payload = build_assembly_viewer_payload_for(computed_assembly, prepared_batch)
+    if payload is None:
+        st.warning("The alignment viewer is unavailable for this assembly.")
+        return
+    viewer_key = f"{_VIEWER_KEY_PREFIX}.{definition.assembly_id}"
+    # Back from the Sequence Viewer: select and centre the column the read was
+    # opened at (once; the viewer ignores a focus it has already applied).
+    focus = read_alignment_focus(st.session_state)
+    if focus is not None and focus["alignment_id"] != definition.assembly_id:
+        focus = None
+    render_alignment_viewer(
+        payload,
+        key=viewer_key,
+        on_open_read=partial(
+            apply_open_read,
+            viewer_key,
+            item_id=definition.assembly_id,
+            item_name=definition.name,
+            page="assembly",
+            request_key=_OPEN_READ_REQUEST_KEY,
+        ),
+        on_trim_read=partial(apply_trim_read, viewer_key, notice_key=_TRIM_NOTICE_KEY),
+        focus=focus,
+    )
+    if focus is not None:
+        clear_alignment_focus(st.session_state)
 
 
 def _render_consensus_downloads(
@@ -433,125 +631,261 @@ def _render_assembly_sidebar_controls(
     return effective_export_selected_ids
 
 
+def _read_labels(
+    prepared_batch: PreparedBatch, record_names: tuple[str, ...]
+) -> dict[str, str]:
+    """Each read's ABI sample name, or its file name when two reads share one."""
+    names = {
+        name: prepared_batch.parsed_records[name].name.strip() or Path(name).stem
+        for name in record_names
+    }
+    counts = Counter(names.values())
+    return {
+        name: label if counts[label] == 1 else Path(name).stem
+        for name, label in names.items()
+    }
+
+
+def _plan_lines(plan: AssemblyPlan, label_of: dict[str, str]) -> None:
+    for planned in plan.assemblies:
+        reads = ", ".join(label_of[name] for name in planned.source_filenames)
+        if planned.engine_kind == "pairwise":
+            how = f"2 reads joined ({reads})"
+        else:
+            how = (
+                f"{len(planned.source_filenames)} reads ({reads}), each aligned to "
+                f"the longest, {label_of[planned.anchor]}"
+            )
+        lines = [f"- **{planned.name}**: {how}"]
+        for name in planned.apart:
+            other = (
+                "the other read"
+                if planned.engine_kind == "pairwise"
+                else label_of[planned.anchor]
+            )
+            lines.append(
+                f"    - :orange[{label_of[name]} doesn't seem to overlap {other}, "
+                "so it will likely be left out]"
+            )
+        st.markdown("\n".join(lines))
+    if plan.left_out:
+        count = len(plan.left_out)
+        with st.expander(
+            f"Not assembled: {count} read{'' if count == 1 else 's'}",
+            expanded=count <= 4,
+        ):
+            st.markdown(
+                "\n".join(
+                    f"- {label_of.get(item.source_filename, item.source_filename)}: "
+                    f"{item.reason}"
+                    for item in plan.left_out
+                )
+            )
+
+
+def _clear_new_dialog_state() -> None:
+    for key in [key for key in st.session_state if str(key).startswith(_NEW_PREFIX)]:
+        del st.session_state[key]
+
+
 @st.dialog(
-    "Create assembly",
-    width="small",
+    "New assembly",
+    width="large",
     on_dismiss="rerun",
 )
 def _create_assembly_dialog(
     *,
     record_names: tuple[str, ...],
-    record_annotations_by_name: dict[str, str],
-    existing_names: tuple[str, ...],
+    prepared_batch: PreparedBatch,
 ) -> None:
-    st.caption(
-        "Saved assemblies store only the read selection and thresholds. "
-        "The actual assembly result is recomputed from the current trimmed batch "
-        "on each rerun."
+    kept = _kept_sequences(prepared_batch, record_names)
+    qualities = {name: _mean_quality(prepared_batch, name) for name in record_names}
+    guessed = guess_samples(
+        {name: prepared_batch.parsed_records[name].name for name in record_names}
     )
 
-    default_reads = tuple(record_names[:2])
-    suggested_name = _default_dialog_name(
-        source_filenames=default_reads,
-        existing_names=existing_names,
+    st.markdown("**1 · Reads**")
+    rows = pd.DataFrame(
+        {
+            "use": [bool(kept[name]) for name in record_names],
+            "sample": [guessed[name] for name in record_names],
+            "file": list(record_names),
+            "kept": [len(kept[name]) for name in record_names],
+            "quality": [
+                "—" if qualities[name] is None else f"Q{qualities[name]:.0f}"
+                for name in record_names
+            ],
+        }
     )
-    assembly_name = st.text_input(
-        "Assembly name",
-        value=suggested_name,
-        key=_NEW_NAME_WIDGET_KEY,
+    edited = st.data_editor(
+        rows,
+        key=f"{_NEW_PREFIX}reads",
+        hide_index=True,
+        width="stretch",
+        disabled=["file", "kept", "quality"],
+        column_config={
+            "use": st.column_config.CheckboxColumn("Use", width="small"),
+            "sample": st.column_config.TextColumn(
+                "Sample",
+                help=(
+                    "Reads with the same sample name are one template and are "
+                    "joined together. Starts as the ABI sample name, without a "
+                    "primer label (_F, _R, M13F, 27F…) when that pairs reads. "
+                    "Edit it to regroup."
+                ),
+            ),
+            "file": st.column_config.TextColumn("File"),
+            "kept": st.column_config.NumberColumn("Kept", format="%d bp"),
+            "quality": st.column_config.TextColumn("Mean Q"),
+        },
     )
-    selected_reads = cast(
-        list[str],
-        st.multiselect(
-            "Reads",
-            options=record_names,
-            default=list(default_reads),
-            format_func=lambda filename: record_annotations_by_name[filename],
-            key=_NEW_READS_WIDGET_KEY,
-        ),
-    )
-    engine_kind = cast(
-        AssemblyEngineKind,
-        st.selectbox(
-            "Engine",
-            options=["pairwise", "multi"],
-            index=0,
-            format_func=_engine_label,
-            key=_NEW_ENGINE_WIDGET_KEY,
-        ),
-    )
-    min_overlap_length = int(
-        st.number_input(
-            "Minimum overlap length",
-            min_value=1,
-            step=1,
-            value=25,
-            key=_NEW_MIN_OVERLAP_WIDGET_KEY,
-        )
-    )
-    min_percent_identity = float(
-        st.number_input(
-            "Minimum percent identity",
-            min_value=0.0,
-            max_value=100.0,
-            step=1.0,
-            value=70.0,
-            key=_NEW_MIN_IDENTITY_WIDGET_KEY,
-        )
-    )
-    quality_margin = int(
-        st.number_input(
-            "Quality margin for mismatch resolution",
-            min_value=1,
-            step=1,
-            value=3,
-            key=_NEW_QUALITY_MARGIN_WIDGET_KEY,
+    selected_reads = [
+        str(name)
+        for name, use in zip(edited["file"], edited["use"], strict=True)
+        if bool(use)
+    ]
+    sample_of = {
+        str(name): (str(sample).strip() if isinstance(sample, str) else "") or name
+        for name, sample in zip(edited["file"], edited["sample"], strict=True)
+    }
+
+    st.markdown("**2 · Put together**")
+    per_sample = bool(
+        st.radio(
+            "Put together",
+            options=[True, False],
+            format_func=lambda value: (
+                "One assembly per sample: the reads of each sample are joined"
+                if value
+                else "One assembly of every ticked read"
+            ),
+            key=f"{_NEW_PREFIX}per_sample",
+            label_visibility="collapsed",
         )
     )
 
-    selection_valid = _assembly_member_count_valid(
-        engine_kind,
-        selected_read_count=len(selected_reads),
-    )
-    if engine_kind == "pairwise" and not selection_valid:
-        st.warning("Current pairwise engine requires exactly 2 selected reads.")
-    elif engine_kind == "multi" and not selection_valid:
-        st.warning("Current multi engine requires at least 2 selected reads.")
-    elif engine_kind == "multi":
+    suggestion = suggest_base_name(selected_reads).replace("Alignment", "Assembly")
+    base_name = suggestion
+    if per_sample:
+        st.caption("Each assembly is named after its sample.")
+    else:
+        st.markdown("**3 · Name**")
+        name_key = f"{_NEW_PREFIX}name"
+        previous = st.session_state.get(_NEW_SUGGESTION_KEY)
+        current = st.session_state.get(name_key)
+        if not isinstance(current, str) or not current.strip() or current == previous:
+            # The name follows the choices until the user types their own.
+            st.session_state[name_key] = suggestion
+        st.session_state[_NEW_SUGGESTION_KEY] = suggestion
+        base_name = (
+            st.text_input("Name", key=name_key, label_visibility="collapsed").strip()
+            or suggestion
+        )
+
+    with st.expander("Advanced"):
+        overlap_col, identity_col, margin_col = st.columns(3)
+        with overlap_col:
+            min_overlap_length = int(
+                st.number_input(
+                    "Minimum overlap (bases)",
+                    min_value=1,
+                    step=1,
+                    value=25,
+                    key=f"{_NEW_PREFIX}overlap",
+                )
+            )
+        with identity_col:
+            min_percent_identity = float(
+                st.number_input(
+                    "Minimum identity of the overlap (%)",
+                    min_value=0.0,
+                    max_value=100.0,
+                    step=1.0,
+                    value=70.0,
+                    key=f"{_NEW_PREFIX}identity",
+                )
+            )
+        with margin_col:
+            quality_margin = int(
+                st.number_input(
+                    "Quality margin",
+                    min_value=1,
+                    step=1,
+                    value=3,
+                    key=f"{_NEW_PREFIX}margin",
+                    help=(
+                        "Where reads disagree, a base wins when its summed "
+                        "quality leads by at least this much; otherwise the "
+                        "consensus has N there."
+                    ),
+                )
+            )
         st.caption(
-            "Multi-read assemblies accept 2 or more reads and are computed from the "
-            "current trimmed batch on each rerun."
+            "A read joins when it overlaps by at least the minimum, at the "
+            "minimum identity or better. Two reads are joined to each other; with "
+            "three or more, each is aligned to the longest read, and a read that "
+            "doesn't overlap it is left out. Scoring: match +1, mismatch −1, gap "
+            "−3 to open and −1 per base, ends free."
         )
 
+    plan = plan_assemblies(
+        reads=selected_reads,
+        kept=kept,
+        sample_of=sample_of,
+        per_sample=per_sample,
+        base_name=base_name,
+        mean_quality={
+            name: quality for name, quality in qualities.items() if quality is not None
+        },
+        min_overlap=min_overlap_length,
+    )
+
+    st.markdown("**What you'll get**")
+    _plan_lines(plan, _read_labels(prepared_batch, record_names))
+    if plan.problem:
+        st.warning(plan.problem)
+    elif any(planned.apart for planned in plan.assemblies):
+        st.caption(
+            "Overlaps are a quick screen of shared 15-base words. The assembly "
+            "itself decides; reads it leaves out are listed with it."
+        )
+
+    count = len(plan.assemblies)
     save_col, cancel_col = st.columns(2)
     with save_col:
         save_clicked = st.button(
-            "Create assembly",
+            "Create assembly" if count <= 1 else f"Create {count} assemblies",
             type="primary",
-            use_container_width=True,
-            disabled=not selection_valid,
+            width="stretch",
+            disabled=plan.problem is not None or not count,
+            key=f"{_NEW_PREFIX}create",
         )
     with cancel_col:
         cancel_clicked = st.button(
-            "Cancel",
-            use_container_width=True,
+            "Cancel", width="stretch", key=f"{_NEW_PREFIX}cancel"
         )
 
     if cancel_clicked:
+        _clear_new_dialog_state()
         st.rerun()
 
-    if save_clicked:
-        create_assembly_definition(
-            st.session_state,
-            name=assembly_name,
-            source_filenames=selected_reads,
-            config=AssemblyConfig(
-                min_overlap_length=min_overlap_length,
-                min_percent_identity=min_percent_identity,
-                quality_margin=quality_margin,
-            ),
-            engine_kind=engine_kind,
-        )
+    if save_clicked and count:
+        created = [
+            create_assembly_definition(
+                st.session_state,
+                name=planned.name,
+                source_filenames=planned.source_filenames,
+                config=AssemblyConfig(
+                    min_overlap_length=min_overlap_length,
+                    min_percent_identity=min_percent_identity,
+                    quality_margin=quality_margin,
+                ),
+                engine_kind=planned.engine_kind,
+            )
+            for planned in plan.assemblies
+        ]
+        set_selected_assembly_id(st.session_state, created[0].assembly_id)
+        _clear_new_dialog_state()
         st.rerun()
 
 
@@ -580,16 +914,6 @@ def _edit_assembly_dialog(
             default=list(definition.source_filenames),
             format_func=lambda filename: record_annotations_by_name[filename],
             key=f"{_EDIT_READS_WIDGET_KEY_PREFIX}.{definition.assembly_id}",
-        ),
-    )
-    engine_kind = cast(
-        AssemblyEngineKind,
-        st.selectbox(
-            "Engine",
-            options=["pairwise", "multi"],
-            index=0 if definition.engine_kind == "pairwise" else 1,
-            format_func=_engine_label,
-            key=f"{_EDIT_ENGINE_WIDGET_KEY_PREFIX}.{definition.assembly_id}",
         ),
     )
     min_overlap_length = int(
@@ -621,18 +945,16 @@ def _edit_assembly_dialog(
         )
     )
 
-    selection_valid = _assembly_member_count_valid(
-        engine_kind,
-        selected_read_count=len(selected_reads),
-    )
-    if engine_kind == "pairwise" and not selection_valid:
-        st.warning("Current pairwise engine requires exactly 2 selected reads.")
-    elif engine_kind == "multi" and not selection_valid:
-        st.warning("Current multi engine requires at least 2 selected reads.")
-    elif engine_kind == "multi":
+    engine_kind = engine_for_reads(len(selected_reads))
+    selection_valid = engine_kind is not None
+    if engine_kind is None:
+        st.warning("Pick at least two reads.")
+    elif engine_kind == "pairwise":
+        st.caption("The two reads are joined to each other.")
+    else:
         st.caption(
-            "Multi-read assemblies accept 2 or more reads and are computed from the "
-            "current trimmed batch on each rerun."
+            f"{len(selected_reads)} reads: each is aligned to the longest, and a "
+            "read that doesn't overlap it is left out."
         )
 
     save_col, cancel_col = st.columns(2)
@@ -669,7 +991,7 @@ def _edit_assembly_dialog(
                 open_internal_gap_score=definition.config.open_internal_gap_score,
                 extend_internal_gap_score=definition.config.extend_internal_gap_score,
             ),
-            engine_kind=engine_kind,
+            engine_kind=engine_kind or definition.engine_kind,
         )
         st.rerun()
 
@@ -744,32 +1066,29 @@ assembly_state = sync_assembly_session_state(
 )
 assembly_definitions_by_id = assembly_state.assemblies_by_id
 
+prepared_batch = prepare_batch_for_trim_state(
+    parsed_batch,
+    get_batch_trim_state(st.session_state),
+)
+
 if not assembly_definitions_by_id:
     auto_prompted_signature = st.session_state.get(_AUTO_PROMPTED_SIGNATURE_KEY)
     if auto_prompted_signature != parsed_batch.signature:
         st.session_state[_AUTO_PROMPTED_SIGNATURE_KEY] = parsed_batch.signature
         _create_assembly_dialog(
-            record_names=record_names,
-            record_annotations_by_name=record_annotations.display_labels_by_record,
-            existing_names=(),
+            record_names=record_names, prepared_batch=prepared_batch
         )
 
     st.info(
-        "No saved assemblies are defined for the current batch yet. "
-        "Create one to keep a reusable read pairing and exportable consensus."
+        "No assemblies yet. An assembly joins the reads of one template "
+        "(forward and reverse, or a primer walk) into one sequence."
     )
-    if st.button("Create assembly", type="primary"):
+    if st.button("New assembly", type="primary"):
         _create_assembly_dialog(
-            record_names=record_names,
-            record_annotations_by_name=record_annotations.display_labels_by_record,
-            existing_names=(),
+            record_names=record_names, prepared_batch=prepared_batch
         )
     st.stop()
 
-prepared_batch = prepare_batch_for_trim_state(
-    parsed_batch,
-    get_batch_trim_state(st.session_state),
-)
 computed_assemblies = compute_saved_assemblies_for_definitions(
     prepared_batch,
     tuple(assembly_definitions_by_id.values()),
@@ -781,12 +1100,26 @@ effective_export_selected_ids = _render_assembly_sidebar_controls(
 )
 
 selected_assembly_id = assembly_state.selected_assembly_id
+_focus = read_alignment_focus(st.session_state)
+if _focus is not None and _focus["alignment_id"] in assembly_definitions_by_id:
+    # Back from the Sequence Viewer: show the assembly the read was opened from.
+    selected_assembly_id = _focus["alignment_id"]
+    set_selected_assembly_id(st.session_state, selected_assembly_id)
+    st.session_state.pop(_ASSEMBLY_SELECT_WIDGET_KEY, None)
 select_options: list[str] = list(assembly_definitions_by_id)
 select_index = (
     select_options.index(selected_assembly_id)
     if selected_assembly_id in assembly_definitions_by_id
     else 0
 )
+
+if st.session_state.get(_ASSEMBLY_SELECT_WIDGET_KEY) not in (
+    None,
+    selected_assembly_id,
+):
+    # The selection changed somewhere else (a new assembly, a deletion): the
+    # picker follows it rather than switching back to what it showed before.
+    st.session_state.pop(_ASSEMBLY_SELECT_WIDGET_KEY, None)
 
 select_col, new_col, edit_col, delete_col = st.columns([5, 1, 1, 1])
 with select_col:
@@ -801,6 +1134,7 @@ with select_col:
                 assembly_id,
             ),
             key=_ASSEMBLY_SELECT_WIDGET_KEY,
+            on_change=_remember_picked_assembly,
         ),
     )
 set_selected_assembly_id(st.session_state, selected_assembly_id)
@@ -810,11 +1144,7 @@ selected_definition = assembly_definitions_by_id[selected_assembly_id]
 with new_col:
     if st.button("New", use_container_width=True):
         _create_assembly_dialog(
-            record_names=record_names,
-            record_annotations_by_name=record_annotations.display_labels_by_record,
-            existing_names=tuple(
-                definition.name for definition in assembly_definitions_by_id.values()
-            ),
+            record_names=record_names, prepared_batch=prepared_batch
         )
 
 with edit_col:
@@ -854,75 +1184,10 @@ if selected_definition is None:
 
 selected_computed_assembly = computed_assemblies[selected_definition.assembly_id]
 selected_result = selected_computed_assembly.result
-
-if isinstance(selected_result, MultiAssemblyResult):
-    member_rows = [
-        {
-            "member": f"read {member.member_index + 1}",
-            "filename": member.source_filename,
-            "display_name": member.display_name,
-            "display_orientation": prepared_batch.parsed_records[
-                member.source_filename
-            ].orientation,
-            "trimmed_length": member.trimmed_length,
-            "has_qualities": member.has_qualities,
-            "has_trace_data": member.has_trace_data,
-            "is_seed": member.is_seed,
-            "included": member.included,
-            "chosen_orientation": member.chosen_orientation.replace("_", "-"),
-            "overlap_length": member.overlap_length,
-            "percent_identity": member.percent_identity,
-            "inclusion_reason": member.inclusion_reason,
-        }
-        for member in selected_result.members
-    ]
-else:
-    member_rows = [
-        {
-            "member": f"read {index}",
-            "filename": source_filename,
-            "display_name": prepared_batch.parsed_records[source_filename].name,
-            "display_orientation": prepared_batch.parsed_records[
-                source_filename
-            ].orientation,
-            "trimmed_length": prepared_batch.trim_results[
-                source_filename
-            ].trimmed_length,
-            "has_qualities": prepared_batch.trim_results[
-                source_filename
-            ].record.qualities
-            is not None,
-            "has_trace_data": prepared_batch.parsed_records[source_filename].trace_data
-            is not None,
-        }
-        for index, source_filename in enumerate(
-            selected_definition.source_filenames,
-            start=1,
-        )
-    ]
+_render_status(selected_computed_assembly)
+member_rows = _member_rows(selected_computed_assembly, prepared_batch)
 
 if selected_result is None:
-    status_message = selected_computed_assembly.status_reason
-    if selected_computed_assembly.status == "ok":
-        st.success(
-            "Assembly candidate passed the current overlap and identity thresholds."
-        )
-    elif selected_computed_assembly.status == "rejected":
-        st.warning(
-            status_message or "Assembly candidate did not pass the current filters."
-        )
-    elif selected_computed_assembly.status == "not_implemented":
-        st.info(status_message or "Assembly engine is not implemented yet.")
-    else:
-        st.error(status_message or "Saved assembly definition could not be resolved.")
-
-    st.write(
-        {
-            "engine_kind": selected_definition.engine_kind,
-            "member_count": len(selected_definition.source_filenames),
-            "status": selected_computed_assembly.status,
-        }
-    )
     st.dataframe(member_rows, hide_index=True, width="stretch")
     st.stop()
 
@@ -959,79 +1224,54 @@ def _build_selected_assembly_figure() -> go.Figure | None:
     return figure
 
 
-# The trace view and figure are a pure function of (batch, definition, theme);
-# reuse them across reruns instead of rebuilding every column on each click.
-aligned_trace_figure = build_cached_figure(
-    figure_key=(
-        "assembly",
-        build_prepared_batch_cache_key(prepared_batch),
-        selected_computed_assembly.definition,
-        theme_type,
-    ),
-    build=_build_selected_assembly_figure,
-)
-if aligned_trace_figure is None:
-    st.error("Aligned trace view could not be built for the selected assembly.")
-    st.stop()
+def _render_classic_chart() -> None:
+    # The trace view and figure are a pure function of (batch, definition,
+    # theme); reuse them across reruns instead of rebuilding every column.
+    aligned_trace_figure = build_cached_figure(
+        figure_key=(
+            "assembly",
+            build_prepared_batch_cache_key(prepared_batch),
+            selected_computed_assembly.definition,
+            theme_type,
+        ),
+        build=_build_selected_assembly_figure,
+    )
+    if aligned_trace_figure is None:
+        st.error("Aligned trace view could not be built for the selected assembly.")
+        return
+    st.plotly_chart(
+        aligned_trace_figure,
+        width="stretch",
+        config={"scrollZoom": False},
+    )
 
-st.subheader("Aligned electropherogram view")
-st.plotly_chart(
-    aligned_trace_figure,
-    width="stretch",
-    config={"scrollZoom": False},
+
+_render_assembly_section(
+    computed_assembly=selected_computed_assembly,
+    prepared_batch=prepared_batch,
+    render_classic=_render_classic_chart,
 )
 
-status_message = selected_computed_assembly.status_reason
-if selected_computed_assembly.status == "ok":
-    st.success("Assembly candidate passed the current overlap and identity thresholds.")
-elif selected_computed_assembly.status == "rejected":
-    st.warning(status_message or "Assembly candidate did not pass the current filters.")
-elif selected_computed_assembly.status == "not_implemented":
-    st.info(status_message or "Assembly engine is not implemented yet.")
-else:
-    st.error(status_message or "Saved assembly definition could not be resolved.")
-
-st.write(
-    {
-        "engine_kind": selected_definition.engine_kind,
-        "member_count": len(selected_definition.source_filenames),
-        "status": selected_computed_assembly.status,
-    }
-)
+st.markdown("**Reads**")
 st.dataframe(member_rows, hide_index=True, width="stretch")
 
-if isinstance(selected_result, MultiAssemblyResult):
-    seed_member = next(
-        (
-            member
-            for member in selected_result.members
-            if member.member_index == selected_result.seed_member_index
-        ),
-        None,
+if consensus_record is not None and consensus_record.sequence:
+    _render_consensus_downloads(
+        consensus_record=consensus_record,
+        result=selected_result,
     )
-    metric_col_1, metric_col_2, metric_col_3, metric_col_4 = st.columns(4)
-    with metric_col_1:
-        st.metric(
-            "Seed read",
-            "NA" if seed_member is None else seed_member.display_name,
-        )
-    with metric_col_2:
-        st.metric("Included members", selected_result.included_member_count)
-    with metric_col_3:
-        st.metric("Excluded members", selected_result.excluded_member_count)
-    with metric_col_4:
-        st.metric("Ambiguous columns", selected_result.ambiguous_column_count)
 
-    if selected_result.aligned_member_sequences:
-        with st.expander("Included-member alignments"):
-            st.dataframe(
-                _multi_alignment_rows(selected_result),
-                hide_index=True,
-                width="stretch",
-            )
-
+if isinstance(selected_result, MultiAssemblyResult):
     if selected_result.columns:
-        with st.expander("Consensus column summary"):
+        with st.expander("Column tables"):
+            if selected_result.aligned_member_sequences:
+                st.caption("Included reads, gapped")
+                st.dataframe(
+                    _multi_alignment_rows(selected_result),
+                    hide_index=True,
+                    width="stretch",
+                )
+            st.caption("Consensus columns")
             st.dataframe(
                 [
                     {
@@ -1049,13 +1289,6 @@ if isinstance(selected_result, MultiAssemblyResult):
                 hide_index=True,
                 width="stretch",
             )
-
-    if consensus_record is not None and consensus_record.sequence:
-        _render_consensus_downloads(
-            consensus_record=consensus_record,
-            result=selected_result,
-        )
-
     st.stop()
 
 left_source_filename, right_source_filename = selected_definition.source_filenames
@@ -1063,12 +1296,6 @@ left_raw_record = prepared_batch.parsed_records[left_source_filename]
 right_raw_record = prepared_batch.parsed_records[right_source_filename]
 left_trim_result = prepared_batch.trim_results[left_source_filename]
 right_trim_result = prepared_batch.trim_results[right_source_filename]
-
-if consensus_record is not None and consensus_record.sequence:
-    _render_consensus_downloads(
-        consensus_record=consensus_record,
-        result=selected_result,
-    )
 
 debug = False
 if debug:

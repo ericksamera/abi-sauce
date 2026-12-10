@@ -422,3 +422,24 @@ def test_the_alignments_page_centres_the_column_a_read_was_opened_at() -> None:
     rows = {row["source"]: row for row in payload["rows"]}
     assert rows["a.ab1"]["read"]["kept"][1] > rows["a.ab1"]["read"]["kept"][0]
     assert rows["a.ab1"]["query"] == {"first": 0}
+
+
+def test_an_arrival_remembers_the_page_it_came_from() -> None:
+    state: dict[str, Any] = {}
+    request = OpenReadRequest(source="a.ab1", index=3)
+    store_read_arrival(
+        state,
+        request,
+        record_orientation="forward",
+        alignment_id="assembly-1",
+        alignment_name="EM3",
+        page="assembly",
+    )
+    arrival = read_read_arrival(state)
+    assert arrival is not None and arrival.page == "assembly"
+    # Stored before pages were recorded: back to the Alignments page.
+    del state["abi_sauce.read_navigation.arrival"]["page"]
+    arrival = read_read_arrival(state)
+    assert arrival is not None and arrival.page == "alignments"
+    state["abi_sauce.read_navigation.arrival"]["page"] = "elsewhere"
+    assert read_read_arrival(state) is None

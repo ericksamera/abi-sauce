@@ -24,6 +24,8 @@ from abi_sauce.models import SequenceOrientation
 
 ReadStrand = Literal["forward", "reverse_complement"]
 TrimSide = Literal["before", "after"]
+# The page a read was opened from, which "Back" returns to.
+ViewerPage = Literal["alignments", "assembly"]
 
 _ARRIVAL_SESSION_KEY: Final[str] = "abi_sauce.read_navigation.arrival"
 _FOCUS_SESSION_KEY: Final[str] = "abi_sauce.read_navigation.alignment_focus"
@@ -190,7 +192,7 @@ class ReadArrival:
     """
 
     record: str
-    alignment_id: str
+    alignment_id: str  # the alignment's or assembly's id
     alignment_name: str
     nonce: int
     orientation: SequenceOrientation | None = None
@@ -199,6 +201,7 @@ class ReadArrival:
     position: int | None = None
     where: str | None = None
     call: str | None = None
+    page: ViewerPage = "alignments"  # where "Back" goes
 
 
 def _next_nonce(session_state: Any) -> int:
@@ -214,12 +217,14 @@ def arrival_for_request(
     alignment_id: str,
     alignment_name: str,
     nonce: int,
+    page: ViewerPage = "alignments",
 ) -> ReadArrival:
     return ReadArrival(
         record=request.source,
         alignment_id=alignment_id,
         alignment_name=alignment_name,
         nonce=nonce,
+        page=page,
         orientation=orientation_on_strand(record_orientation, request.strand),
         base=request.index,
         column=request.column,
@@ -236,6 +241,7 @@ def store_read_arrival(
     record_orientation: SequenceOrientation,
     alignment_id: str,
     alignment_name: str,
+    page: ViewerPage = "alignments",
 ) -> ReadArrival:
     arrival = arrival_for_request(
         request,
@@ -243,6 +249,7 @@ def store_read_arrival(
         alignment_id=alignment_id,
         alignment_name=alignment_name,
         nonce=_next_nonce(session_state),
+        page=page,
     )
     session_state[_ARRIVAL_SESSION_KEY] = asdict(arrival)
     return arrival
@@ -257,6 +264,8 @@ def read_read_arrival(session_state: Any) -> ReadArrival | None:
     except TypeError:
         return None
     if arrival.orientation not in (None, *_STRANDS):
+        return None
+    if arrival.page not in ("alignments", "assembly"):
         return None
     return arrival
 
@@ -317,6 +326,7 @@ __all__ = [
     "ReadArrival",
     "ReadStrand",
     "TrimReadRequest",
+    "ViewerPage",
     "arrival_for_request",
     "clear_alignment_focus",
     "clear_read_arrival",

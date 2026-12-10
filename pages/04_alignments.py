@@ -29,11 +29,8 @@ from abi_sauce.alignment_state import (
     sync_alignment_session_state,
     update_alignment_definition,
 )
-from abi_sauce.alignment_viewer_component import (
-    read_open_read_request,
-    read_trim_read_request,
-    render_alignment_viewer,
-)
+from abi_sauce.alignment_viewer_actions import apply_open_read, apply_trim_read
+from abi_sauce.alignment_viewer_component import render_alignment_viewer
 from abi_sauce.assembly_exports import format_assembly_alignment_fasta
 from abi_sauce.assembly_presenters import (
     assembly_conflicts_to_rows,
@@ -45,10 +42,7 @@ from abi_sauce.export import to_fasta
 from abi_sauce.models import is_sequence_only
 from abi_sauce.read_navigation import (
     clear_alignment_focus,
-    keep_window_for_trim,
     read_alignment_focus,
-    store_read_arrival,
-    strand_window,
 )
 from abi_sauce.reference_alignment import normalize_reference
 from abi_sauce.reference_alignment_exports import format_reference_alignment_fasta
@@ -84,21 +78,12 @@ from abi_sauce.streamlit_cache import (
     compute_saved_alignment_for_definition,
     prepare_batch_for_trim_state,
 )
-from abi_sauce.trace_viewer import (
-    display_trim_windows,
-    trim_config_for_display_window,
-)
-from abi_sauce.trim_history import record_trim_change
 from abi_sauce.trim_state import (
     build_record_annotations,
-    resolve_active_trim_config,
-    with_record_trim_config,
 )
-from abi_sauce.trimming import trim_sequence_record
 from abi_sauce.upload_state import get_active_parsed_batch
 from abi_sauce.viewer_state import (
     get_batch_trim_state,
-    set_batch_trim_state,
     set_selected_record_name,
     sync_viewer_session_state,
 )
@@ -569,78 +554,17 @@ def _render_reference_selection(
 
 
 def _apply_open_read(viewer_key: str, definition: AlignmentDefinition) -> None:
-    request = read_open_read_request(viewer_key)
-    if request is None:
-        return
-    parsed_batch = get_active_parsed_batch(st.session_state)
-    record = (
-        None
-        if parsed_batch is None
-        else parsed_batch.parsed_records.get(request.source)
+    apply_open_read(
+        viewer_key,
+        item_id=definition.alignment_id,
+        item_name=definition.name,
+        page="alignments",
+        request_key=_OPEN_READ_REQUEST_KEY,
     )
-    if record is None:
-        return
-    store_read_arrival(
-        st.session_state,
-        request,
-        record_orientation=record.orientation,
-        alignment_id=definition.alignment_id,
-        alignment_name=definition.name,
-    )
-    st.session_state[_OPEN_READ_REQUEST_KEY] = request.source
 
 
 def _apply_trim_read(viewer_key: str) -> None:
-    """Trim a read before or after a base, from the alignment viewer's base menu."""
-    request = read_trim_read_request(viewer_key)
-    parsed_batch = get_active_parsed_batch(st.session_state)
-    if request is None or parsed_batch is None:
-        return
-    record = parsed_batch.parsed_records.get(request.source)
-    if record is None:
-        return
-    trim_state = get_batch_trim_state(st.session_state)
-    current_config = resolve_active_trim_config(
-        trim_state, selected_record_name=request.source
-    )
-    current_result = trim_sequence_record(record, current_config)
-    windows = display_trim_windows(current_result, orientation=record.orientation)
-    window = keep_window_for_trim(
-        request,
-        length=current_result.original_length,
-        keep_start=windows.keep_start,
-        keep_end=windows.keep_end,
-    )
-    if window is None:
-        return
-    submitted_config = trim_config_for_display_window(
-        current_config,
-        current_result,
-        orientation=record.orientation,
-        keep_start=window[0],
-        keep_end=window[1],
-    )
-    if submitted_config == current_config:
-        return
-    updated_state = with_record_trim_config(
-        trim_state, record_name=request.source, trim_config=submitted_config
-    )
-    # Recorded like a trim made in the Sequence Viewer, so it can be undone there.
-    record_trim_change(st.session_state, before=trim_state, after=updated_state)
-    set_batch_trim_state(st.session_state, updated_state)
-
-    trimmed = trim_sequence_record(record, submitted_config)
-    kept = display_trim_windows(trimmed, orientation=record.orientation)
-    start, end = strand_window(
-        kept.keep_start,
-        kept.keep_end,
-        strand=request.strand,
-        length=trimmed.original_length,
-    )
-    st.session_state[_TRIM_NOTICE_KEY] = (
-        f"{request.source} now keeps bases {start + 1:,}–{end:,} "
-        f"({trimmed.trimmed_length:,} bp). Undo it in the Sequence Viewer."
-    )
+    apply_trim_read(viewer_key, notice_key=_TRIM_NOTICE_KEY)
 
 
 def _render_alignment_section(

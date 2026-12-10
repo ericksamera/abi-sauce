@@ -17,6 +17,7 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from abi_sauce.alignment_state import set_selected_alignment_id
+from abi_sauce.assembly_state import set_selected_assembly_id
 from abi_sauce.chromatogram_figure import build_chromatogram_column_figure
 from abi_sauce.export import to_fasta
 from abi_sauce.models import SequenceOrientation, SequenceRecord, is_sequence_only
@@ -326,7 +327,11 @@ def _render_arrival_bar(arrival: ReadArrival, *, flipped: bool) -> None:
         back_col, text_col = st.columns([3, 17], vertical_alignment="center")
         with back_col:
             back_clicked = st.button(
-                "Back to alignment",
+                (
+                    "Back to assembly"
+                    if arrival.page == "assembly"
+                    else "Back to alignment"
+                ),
                 icon=":material/arrow_back:",
                 key="sample_viewer.arrival_back",
                 width="stretch",
@@ -346,8 +351,11 @@ def _render_arrival_bar(arrival: ReadArrival, *, flipped: bool) -> None:
             st.markdown(text)
     if back_clicked:
         store_alignment_focus(st.session_state, arrival)
-        set_selected_alignment_id(st.session_state, arrival.alignment_id)
         clear_read_arrival(st.session_state)
+        if arrival.page == "assembly":
+            set_selected_assembly_id(st.session_state, arrival.alignment_id)
+            st.switch_page("pages/03_assembly.py")
+        set_selected_alignment_id(st.session_state, arrival.alignment_id)
         st.switch_page("pages/04_alignments.py")
 
 

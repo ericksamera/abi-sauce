@@ -471,6 +471,7 @@ class AlignmentViewer {
       .filter((entry) => entry.feature);
     this.coverage = this.computeCoverage();
     this.root.classList.toggle("abi-av-no-coding", !this.codingLanes.length);
+    this.root.classList.toggle("abi-av-no-reference", !this.reference);
 
     const saved = viewStates.get(data.id);
     const centreColumn =
