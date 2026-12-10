@@ -48,6 +48,29 @@ def test_a_primer_label_is_taken_off_only_when_it_pairs_reads() -> None:
     }
 
 
+def test_sample_underscore_primer_names_group_by_what_comes_before() -> None:
+    # {sample}[-{extra}]_{primer}[-{F/R}]: eight 16S primers per isolate.
+    primers = ("27-F", "341-F", "515-F", "530-F", "685-R", "806-R", "1100-R")
+    names = {
+        f"{isolate}_{primer}_{well}.ab1": f"{isolate}_{primer}"
+        for isolate, well in (("TBG-56", "A1"), ("TBG-59", "A3"))
+        for primer in (*primers, "1492-R")
+    }
+    guessed = guess_samples(names)
+    assert {guessed[filename] for filename in names} == {"TBG-56", "TBG-59"}
+    assert guessed["TBG-56_685-R_A1.ab1"] == "TBG-56"
+    assert guessed["TBG-59_1492-R_A3.ab1"] == "TBG-59"
+    # The direction is optional, and may follow the number directly.
+    assert primer_stem("TBG-56_1100") == "TBG-56"
+    assert primer_stem("TBG-56_685R") == "TBG-56"
+    assert primer_stem("TBG-56-2_27-F") == "TBG-56-2"
+    assert primer_stem("EM3_M13-F") == "EM3"
+    # Not primers: a well, a replicate, a number after a hyphen.
+    assert primer_stem("plate1_A1") is None
+    assert primer_stem("sample_R1") is None
+    assert primer_stem("TBG-27") is None
+
+
 def test_one_assembly_per_sample_with_the_engine_following_the_reads() -> None:
     kept = {
         # EM3: forward and reverse reads of one amplicon, overlapping by 400.

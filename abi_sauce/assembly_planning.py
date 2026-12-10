@@ -6,9 +6,10 @@ joined, so the dialog groups ticked reads by sample and makes one assembly per
 sample (or, if asked, one assembly of every ticked read).
 
 A read's sample starts as its ABI sample name. When names differ only by a
-trailing primer label (``EM3_F`` / ``EM3_R``, ``iso5-27F`` / ``iso5-1492R``),
-the label is taken off so that those reads land in one sample; the user can
-edit any sample name in the dialog.
+trailing primer label, the label is taken off so that those reads land in one
+sample: ``{sample}_{primer}[-{F/R}]`` (``TBG-56_27-F`` ... ``TBG-56_1492-R``
+are sample ``TBG-56``), or a primer label after another separator
+(``EM3-fwd`` / ``EM3-rev``). The user can edit any sample name in the dialog.
 
 The engine follows the number of reads: two are joined pairwise, three or more
 are each aligned to the longest read (the multi-read engine). That engine
@@ -35,25 +36,47 @@ OVERLAP_WORDS: Final[int] = 3
 
 _DIRECTION = r"(?:f|r|fw|fwd|for|forward|rv|rev|reverse)"
 _SEPARATOR = r"[\s_.\-]+"
-# A trailing primer label: a direction alone (_F, -rev), a vector primer (M13F,
-# M13-21, T7term, SP6, BGH-R), a 16S or ITS primer (27F, 1492R, ITS4), or a
-# gene primer ending in a direction (hisD-F, hisDR2).
-_PRIMER_LABEL: Final[re.Pattern[str]] = re.compile(
-    _SEPARATOR
-    + r"(?:"
-    + _DIRECTION
+# 16S rRNA primers, by the E. coli position they start at.
+_16S = (
+    r"(?:8|27|63|104|338|341|357|515|518|519|530|533|685|704|785|799|805|806"
+    r"|907|926|1046|1100|1114|1369|1385|1389|1391|1392|1406|1492|1525)"
+)
+# A primer label: a direction alone (F, rev), a vector primer (M13F, M13-21,
+# T7term, SP6, BGH-R), a 16S or ITS primer (27F, 1492R, ITS4), or a gene
+# primer ending in a direction (hisD-F, hisDR2).
+_LABEL = (
+    _DIRECTION
     + r"|m13[\s_\-]?(?:"
     + _DIRECTION
     + r"|uni|rp)?[\s_\-]?\(?-?\d{0,3}\)?"
     + r"|t7(?:[\s_\-]?(?:term|terminator|prom|promoter))?|t3|sp6"
     + r"|(?:bgh|cmv|egfp|pgex|puc|pcr)[\s_\-]?\w{0,3}"
-    + r"|(?:8|27|63|338|341|357|515|518|519|530|533|785|799|806|907|926|1100"
-    + r"|1114|1369|1389|1391|1392|1406|1492|1525)[fr]"
+    + r"|"
+    + _16S
+    + r"[fr]"
     + r"|its[1-5]f?"
     + r"|[a-z][a-z0-9]{0,9}[\s_\-]?"
     + _DIRECTION
     + r"\d?"
-    + r")$",
+)
+_PRIMER_LABEL: Final[re.Pattern[str]] = re.compile(
+    _SEPARATOR + r"(?:" + _LABEL + r")$", re.IGNORECASE
+)
+# Names written {sample}_{primer}[-{F/R}] (TBG-56_1100-R, TBG-56_27-F,
+# EM3_M13-F): after the last underscore, a primer label, a 16S primer number
+# with or without its direction (1100, 1100R, 1100-R), or any primer name
+# whose direction follows a hyphen (685-R, hisD-F). The sample, hyphens and
+# all, is everything before that underscore.
+_UNDERSCORE_PRIMER: Final[re.Pattern[str]] = re.compile(
+    r"(?:"
+    + _LABEL
+    + r"|"
+    + _16S
+    + r"(?:[\s\-]?[fr])?"
+    + r"|[a-z0-9]{1,12}[\s\-]"
+    + _DIRECTION
+    + r"\d?"
+    + r")",
     re.IGNORECASE,
 )
 
@@ -85,11 +108,20 @@ class AssemblyPlan:
 
 
 def primer_stem(name: str) -> str | None:
-    """``name`` without a trailing primer label, or None when it has none."""
-    match = _PRIMER_LABEL.search(name.strip())
+    """``name`` without a trailing primer label, or None when it has none.
+
+    ``{sample}_{primer}[-{F/R}]`` comes first: the sample is everything before
+    the last underscore, so ``TBG-56_1100-R`` is sample ``TBG-56``. Otherwise
+    a primer label after any separator is taken off (``EM3-fwd``).
+    """
+    name = name.strip()
+    head, underscore, tail = name.rpartition("_")
+    if underscore and head.strip(" _.-") and _UNDERSCORE_PRIMER.fullmatch(tail):
+        return head.rstrip(" _.-")
+    match = _PRIMER_LABEL.search(name)
     if match is None or match.start() == 0:
         return None
-    return name.strip()[: match.start()]
+    return name[: match.start()]
 
 
 def guess_samples(names: Mapping[str, str]) -> dict[str, str]:

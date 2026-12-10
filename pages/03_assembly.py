@@ -729,9 +729,11 @@ def _create_assembly_dialog(
                 "Sample",
                 help=(
                     "Reads with the same sample name are one template and are "
-                    "joined together. Starts as the ABI sample name, without a "
-                    "primer label (_F, _R, M13F, 27F…) when that pairs reads. "
-                    "Edit it to regroup."
+                    "joined together. Starts as the ABI sample name without its "
+                    "primer when that pairs reads: in {sample}_{primer}[-F/R] "
+                    "names (TBG-56_1100-R) everything before the last "
+                    "underscore, otherwise a trailing primer label (-F, -rev, "
+                    "M13F, 27F…). Edit it to regroup."
                 ),
             ),
             "file": st.column_config.TextColumn("File"),
