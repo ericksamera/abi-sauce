@@ -91,6 +91,7 @@ function loadPrefs() {
     traces: true,
     translation: true,
     dots: false,
+    varying: true,
     col: 12,
     zoom: "bases",
   };
@@ -100,6 +101,7 @@ function loadPrefs() {
       traces: stored.traces !== false,
       translation: stored.translation !== false,
       dots: stored.dots === true,
+      varying: stored.varying !== false,
       col: clamp(Number(stored.col) || defaults.col, MIN_COL, MAX_COL),
       zoom: stored.zoom === "whole" ? "whole" : "bases",
     };
@@ -226,11 +228,26 @@ const TEMPLATE = `
     <button type="button" class="abi-tv-btn abi-av-open" hidden>Open in Sequence Viewer</button>
     <button type="button" class="abi-tv-btn abi-av-more" aria-haspopup="menu" aria-label="Base menu for this column" title="Base menu (Shift+F10)" hidden>⋯</button>
   </div>
+  <div class="abi-av-alleles" hidden></div>
   <div class="abi-av-tablewrap">
     <table class="abi-av-table abi-av-disagreements">
       <thead><tr><th scope="col">Position</th><th scope="col">Reference</th><th scope="col">Consensus</th><th scope="col">Reads</th><th scope="col">Feature</th><th scope="col">Effect</th><th scope="col">Call</th></tr></thead>
       <tbody></tbody>
     </table>
+  </div>
+  <div class="abi-av-samples" hidden>
+    <div class="abi-av-samples-head">
+      <div class="abi-av-proteins-title">Alleles by sample</div>
+      <span class="abi-tv-spacer"></span>
+      <label class="abi-tv-ctl"><input type="checkbox" class="abi-av-only-varying">Only sites where samples differ</label>
+    </div>
+    <div class="abi-av-sub abi-av-samples-note"></div>
+    <div class="abi-av-tablewrap">
+      <table class="abi-av-table abi-av-matrix">
+        <thead></thead>
+        <tbody></tbody>
+      </table>
+    </div>
   </div>
   <div class="abi-av-proteins" hidden>
     <div class="abi-av-proteins-title">Protein by read</div>
@@ -278,6 +295,12 @@ class AlignmentViewer {
     this.menu = $(".abi-av-menu");
     this.tableWrap = $(".abi-av-tablewrap");
     this.tableBody = $(".abi-av-disagreements tbody");
+    this.allelesEl = $(".abi-av-alleles");
+    this.samplesEl = $(".abi-av-samples");
+    this.samplesNote = $(".abi-av-samples-note");
+    this.onlyVarying = $(".abi-av-only-varying");
+    this.matrixHead = $(".abi-av-matrix thead");
+    this.matrixBody = $(".abi-av-matrix tbody");
     this.proteinsEl = $(".abi-av-proteins");
     this.proteinBody = $(".abi-av-proteins tbody");
     this.probe = $(".abi-tv-probe");
@@ -295,6 +318,7 @@ class AlignmentViewer {
     this.showTraces.checked = prefs.traces;
     this.showTranslation.checked = prefs.translation;
     this.showDots.checked = prefs.dots;
+    this.onlyVarying.checked = prefs.varying;
     this.bindEvents();
   }
 
@@ -428,6 +452,9 @@ class AlignmentViewer {
       (entry) => entry.mode === "reads",
     );
     this.proteins = data.proteins || [];
+    // Reads that share a sample name are one sample (see group_rows_by_sample).
+    this.samples = data.samples || [];
+    this.sites = data.sites || [];
     this.coverage = this.computeCoverage();
     this.root.classList.toggle("abi-av-no-coding", !this.codingLanes.length);
 
@@ -465,6 +492,7 @@ class AlignmentViewer {
     }
     this.closeMenu();
     this.renderTable();
+    this.renderMatrix();
     this.renderProteins();
     this.applyZoom();
     this.updateStatus();
@@ -1661,6 +1689,7 @@ class AlignmentViewer {
       this.detailEl.textContent = parts.length
         ? parts.join(" · ")
         : "No disagreements";
+      this.renderAlleles(null, null);
       return;
     }
     if (item) {
@@ -1686,10 +1715,19 @@ class AlignmentViewer {
       parts.push(`reference ${reference.replaceAll("-", "–") || "–"}`);
     }
     if (item?.run) parts.push(this.runText(item.run));
-    for (const { row, bases, quality } of this.cellsText(start, end, covering))
-      parts.push(
-        `${row.label} ${bases.replaceAll("-", "–")}${quality === null ? "" : ` (Q${quality})`}`,
-      );
+    // With several samples the allele panel below lists what each one has.
+    const panel = this.renderAlleles(start, end);
+    if (panel)
+      parts.push(`${covering.length} read${covering.length === 1 ? "" : "s"}`);
+    else
+      for (const { row, bases, quality } of this.cellsText(
+        start,
+        end,
+        covering,
+      ))
+        parts.push(
+          `${row.label} ${bases.replaceAll("-", "–")}${quality === null ? "" : ` (Q${quality})`}`,
+        );
     if (!covering.length) parts.push("no reads here");
     if (item?.feature) parts.push(`${item.feature}: ${this.effectText(item)}`);
     this.detailEl.textContent = parts.join(" · ");
@@ -1886,6 +1924,351 @@ class AlignmentViewer {
         "abi-av-current",
         Number(tr.dataset.index) === this.current,
       );
+    this.markMatrix();
+  }
+
+  // ---- alleles by sample --------------------------------------------------------
+
+  // The site (a disagreement widened to whole codons) holding these columns.
+  siteAt(start, end = start) {
+    const index = this.sites.findIndex(
+      (site) => site.start <= end && site.end >= start,
+    );
+    return index >= 0 ? index : null;
+  }
+
+  // What each sample has over columns no site covers: bases only, from its
+  // reads, merged where they agree (``?`` past a read's end).
+  columnAlleles(start, end) {
+    const reference = this.reference
+      ? this.reference.slice(start, end + 1)
+      : null;
+    return this.samples.map((sample) => {
+      const reads = [];
+      for (const index of sample.rows) {
+        const row = this.rows[index];
+        let text = "";
+        let q = null;
+        let covered = false;
+        for (let column = start; column <= end; column += 1) {
+          const base = row.bases[column];
+          if (base === " ") {
+            text += "?";
+            continue;
+          }
+          covered = true;
+          text += base;
+          const quality = row.qual[column];
+          if (quality !== 255) q = q === null ? quality : Math.min(q, quality);
+        }
+        if (covered) reads.push([index, text, q]);
+      }
+      const allele = {
+        state: "none",
+        bases: null,
+        q: null,
+        strands: [],
+        reads,
+      };
+      if (!reads.length) return allele;
+      const whole = reads.filter((read) => !read[1].includes("?"));
+      const pool = whole.length ? whole : reads;
+      let merged = pool[0][1].split("");
+      for (const [, text] of pool.slice(1)) {
+        for (let k = 0; merged && k < text.length; k += 1) {
+          if (text[k] === "?") continue;
+          if (merged[k] === "?") merged[k] = text[k];
+          else if (merged[k] !== text[k]) merged = null;
+        }
+      }
+      if (!merged) {
+        const best = pool.reduce((a, b) =>
+          (b[2] ?? -1) > (a[2] ?? -1) ? b : a,
+        );
+        return { ...allele, state: "conflict", bases: best[1] };
+      }
+      const text = merged.join("");
+      const qualities = pool.map((read) => read[2]).filter((q) => q !== null);
+      return {
+        ...allele,
+        bases: text,
+        q: qualities.length ? Math.max(...qualities) : null,
+        strands: [...new Set(pool.map((read) => this.rows[read[0]].strand))],
+        state: text.includes("?")
+          ? "partial"
+          : reference === null
+            ? "call"
+            : text === reference
+              ? "same"
+              : "differs",
+      };
+    });
+  }
+
+  alleleCode(allele) {
+    if (allele.state === "none") return "–";
+    if (allele.codon) return allele.codon.replaceAll("-", "–");
+    return (allele.bases || "").replaceAll("-", "–").replaceAll("?", "·");
+  }
+
+  strandArrows(strands) {
+    const forward = strands.includes("forward") ? "→" : "";
+    const reverse = strands.includes("reverse_complement") ? "←" : "";
+    return forward + reverse;
+  }
+
+  // Each read's call, for a sample whose reads disagree or a tooltip.
+  readsText(allele) {
+    return allele.reads
+      .map(([index, text, q]) => {
+        const row = this.rows[index];
+        const arrow = row.strand === "forward" ? "→" : "←";
+        return `${arrow} ${row.source}: ${text.replaceAll("-", "–").replaceAll("?", "·")}${q === null ? "" : ` Q${q}`}`;
+      })
+      .join("\n");
+  }
+
+  // Shows what every sample has at the selected column; false when hidden.
+  renderAlleles(start, end) {
+    const panel = this.allelesEl;
+    if (start === null || this.samples.length < 2) {
+      panel.hidden = true;
+      panel.replaceChildren();
+      return false;
+    }
+    const siteIndex = this.siteAt(start, end);
+    const site = siteIndex === null ? null : this.sites[siteIndex];
+    const from = site ? site.start : start;
+    const to = site ? site.end : end;
+    const alleles = site ? site.alleles : this.columnAlleles(from, to);
+    const reference = site?.reference || null;
+
+    const groups = new Map();
+    alleles.forEach((allele, sampleIndex) => {
+      const key =
+        allele.state === "none" || allele.state === "conflict"
+          ? allele.state
+          : `${allele.state}|${allele.bases}`;
+      if (!groups.has(key)) groups.set(key, { allele, samples: [] });
+      groups.get(key).samples.push(sampleIndex);
+    });
+    const rank = (group) =>
+      group.allele.state === "same"
+        ? 0
+        : group.allele.state === "none"
+          ? 3
+          : group.allele.state === "conflict"
+            ? 2
+            : 1;
+    const ordered = [...groups.values()].sort(
+      (a, b) => rank(a) - rank(b) || b.samples.length - a.samples.length,
+    );
+    const distinct = ordered.filter(
+      (group) => !["none", "conflict", "partial"].includes(group.allele.state),
+    ).length;
+
+    const head = el("div", "abi-av-alleles-head");
+    const where = this.positionText(from, to);
+    head.appendChild(
+      el(
+        "span",
+        "abi-av-strong",
+        `Alleles at ${/^\d/.test(where) ? `reference ${where}` : where}`,
+      ),
+    );
+    const facts = [];
+    if (site?.feature)
+      facts.push(
+        `${site.feature} codon${site.codons.length > 1 ? "s" : ""} ${site.codons.map(fmt).join("–")}`,
+      );
+    if (reference)
+      facts.push(
+        `reference ${reference.codon || reference.bases.replaceAll("-", "–")}${reference.aa ? ` (${reference.aa})` : ""}`,
+      );
+    else if (this.reference && !site)
+      facts.push(
+        `reference ${this.reference.slice(from, to + 1).replaceAll("-", "–")}`,
+      );
+    facts.push(
+      `${distinct} allele${distinct === 1 ? "" : "s"} in ${this.samples.length} samples`,
+    );
+    head.appendChild(el("span", "abi-av-sub", ` · ${facts.join(" · ")}`));
+
+    const list = el("div", "abi-av-allele-list");
+    for (const group of ordered) {
+      const { allele } = group;
+      const line = el("div", `abi-av-allele abi-av-al-${allele.state}`);
+      const code = el("span", "abi-av-allele-code", this.alleleCode(allele));
+      const what = el("span", "abi-av-allele-what");
+      if (allele.state === "none") what.textContent = "not covered";
+      else if (allele.state === "conflict") what.textContent = "reads disagree";
+      else {
+        const bits = [];
+        if (allele.aa) bits.push(allele.aa);
+        if (allele.change) bits.push(allele.change);
+        else if (allele.state === "same") bits.push("as reference");
+        if (allele.outcome && allele.outcome !== allele.change)
+          bits.push(`protein ${allele.outcome}`);
+        if (allele.state === "partial") bits.push("reads stop inside");
+        what.textContent = bits.join(" · ");
+      }
+      const who = el("span", "abi-av-allele-who");
+      for (const sampleIndex of group.samples) {
+        const sample = this.samples[sampleIndex];
+        const own = alleles[sampleIndex];
+        const chip = el("span", "abi-av-sample");
+        chip.textContent = sample.name;
+        const arrows = this.strandArrows(own.strands || []);
+        if (arrows) chip.appendChild(el("span", "abi-av-sub", ` ${arrows}`));
+        if (own.state === "conflict") {
+          chip.appendChild(
+            el(
+              "span",
+              "abi-av-sub",
+              ` ${own.reads
+                .map(
+                  ([index, text, q]) =>
+                    `${this.rows[index].strand === "forward" ? "→" : "←"} ${text.replaceAll("-", "–")}${q === null ? "" : ` Q${q}`}`,
+                )
+                .join(" / ")}`,
+            ),
+          );
+        } else if (own.q !== null && own.q < this.lowQuality) {
+          chip.appendChild(el("span", "abi-av-low", ` Q${own.q}`));
+        }
+        if (own.reads.length) chip.title = this.readsText(own);
+        who.appendChild(chip);
+      }
+      line.append(
+        code,
+        what,
+        el("span", "abi-av-allele-count", String(group.samples.length)),
+        who,
+      );
+      list.appendChild(line);
+    }
+    panel.replaceChildren(head, list);
+    panel.hidden = false;
+    return true;
+  }
+
+  // One row per sample, one column per site: the allele table.
+  renderMatrix() {
+    if (this.samples.length < 2 || !this.sites.length) {
+      this.samplesEl.hidden = true;
+      this.matrixHead.replaceChildren();
+      this.matrixBody.replaceChildren();
+      return;
+    }
+    const multi = this.samples.filter((sample) => sample.rows.length > 1);
+    const shown = this.sites
+      .map((site, index) => index)
+      .filter((index) => !prefs.varying || this.sites[index].varies);
+    const hidden = this.sites.length - shown.length;
+    this.samplesNote.textContent =
+      `${this.samples.length} samples · ${shown.length} site${shown.length === 1 ? "" : "s"}` +
+      (hidden
+        ? ` (${hidden} more where every sample has the same allele)`
+        : "") +
+      (multi.length
+        ? ` · reads with the same sample name are read together (${multi.length} sample${multi.length === 1 ? "" : "s"} with more than one read)`
+        : "") +
+      " · click a column to show it";
+    const head = el("tr");
+    head.appendChild(el("th", "abi-av-matrix-name", "Sample"));
+    if (!shown.length) {
+      const th = el(
+        "th",
+        "abi-av-empty",
+        "Every sample has the same allele at every site.",
+      );
+      head.appendChild(th);
+    }
+    shown.forEach((index) => {
+      const site = this.sites[index];
+      const th = el("th");
+      th.dataset.site = String(index);
+      th.tabIndex = 0;
+      th.appendChild(
+        el("div", "abi-av-num", this.positionText(site.start, site.end)),
+      );
+      const sub = [];
+      if (site.feature && site.codons.length)
+        sub.push(`codon ${site.codons.map(fmt).join("–")}`);
+      if (site.reference)
+        sub.push(
+          `${site.reference.codon || site.reference.bases.replaceAll("-", "–")}${site.reference.aa ? ` ${site.reference.aa}` : ""}`,
+        );
+      if (sub.length) th.appendChild(el("div", "abi-av-sub", sub.join(" · ")));
+      th.title = site.feature
+        ? `${site.feature}: click to show these bases`
+        : "Click to show these bases";
+      head.appendChild(th);
+    });
+    this.matrixHead.replaceChildren(head);
+    const body = this.samples.map((sample, sampleIndex) => {
+      const tr = el("tr");
+      const name = el("th", "abi-av-matrix-name");
+      name.scope = "row";
+      name.textContent = sample.name;
+      if (sample.rows.length > 1)
+        name.appendChild(
+          el("span", "abi-av-sub", ` ${sample.rows.length} reads`),
+        );
+      name.title = sample.rows
+        .map((index) => this.rows[index].source)
+        .join("\n");
+      tr.appendChild(name);
+      shown.forEach((index) => {
+        const site = this.sites[index];
+        const allele = site.alleles[sampleIndex];
+        const td = el("td", `abi-av-cell abi-av-al-${allele.state}`);
+        td.dataset.site = String(index);
+        td.appendChild(el("div", "abi-av-code", this.alleleCode(allele)));
+        const sub =
+          allele.state === "conflict"
+            ? "reads disagree"
+            : allele.state === "none"
+              ? ""
+              : allele.aa ||
+                allele.change ||
+                (allele.state === "partial" ? "partial" : "");
+        if (sub) td.appendChild(el("div", "abi-av-sub", sub));
+        if (allele.q !== null && allele.q < this.lowQuality)
+          td.classList.add("abi-av-al-lowq");
+        const tip = [];
+        if (allele.change) tip.push(allele.change);
+        if (allele.outcome && allele.outcome !== allele.change)
+          tip.push(`protein ${allele.outcome}`);
+        if (allele.reads.length) tip.push(this.readsText(allele));
+        if (tip.length) td.title = tip.join("\n");
+        tr.appendChild(td);
+      });
+      return tr;
+    });
+    this.matrixBody.replaceChildren(...body);
+    this.samplesEl.hidden = false;
+    this.markMatrix();
+  }
+
+  markMatrix() {
+    if (this.samplesEl.hidden) return;
+    let column = this.selected;
+    if (column === null && this.current >= 0)
+      column = this.disagreements[this.current]?.start ?? null;
+    const current = column === null ? null : this.siteAt(column);
+    for (const cell of this.samplesEl.querySelectorAll("[data-site]"))
+      cell.classList.toggle(
+        "abi-av-current",
+        current !== null && Number(cell.dataset.site) === current,
+      );
+  }
+
+  goToSite(index) {
+    const site = this.sites[index];
+    if (!site) return;
+    if (site.disagreements.length) this.goTo(site.disagreements[0]);
+    else this.selectColumn(site.start);
   }
 
   // ---- base menu --------------------------------------------------------------
@@ -2484,6 +2867,11 @@ class AlignmentViewer {
         this.applyZoom();
         this.requestDraw();
       });
+    this.listen(this.onlyVarying, "change", () => {
+      prefs.varying = this.onlyVarying.checked;
+      savePrefs();
+      this.renderMatrix();
+    });
     this.listen(this.prevBtn, "click", () => this.step(-1));
     this.listen(this.nextBtn, "click", () => this.step(1));
     this.listen(this.openBtn, "click", () => {
@@ -2546,6 +2934,17 @@ class AlignmentViewer {
     this.listen(this.tableBody, "click", (event) => {
       const tr = event.target.closest?.("tr[data-index]");
       if (tr) this.goTo(Number(tr.dataset.index));
+    });
+    this.listen(this.samplesEl, "click", (event) => {
+      const cell = event.target.closest?.("[data-site]");
+      if (cell) this.goToSite(Number(cell.dataset.site));
+    });
+    this.listen(this.samplesEl, "keydown", (event) => {
+      const cell = event.target.closest?.("th[data-site]");
+      if (cell && (event.key === "Enter" || event.key === " ")) {
+        event.preventDefault();
+        this.goToSite(Number(cell.dataset.site));
+      }
     });
     this.listen(this.tableBody, "keydown", (event) => {
       const tr = event.target.closest?.("tr[data-index]");

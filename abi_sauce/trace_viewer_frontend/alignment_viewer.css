@@ -251,3 +251,165 @@
 .abi-av-more[hidden] {
   display: none;
 }
+
+/* Alleles by sample: the panel under the status bar for the selected column,
+   and the table of every site. Reads that share a sample name are one sample. */
+
+.abi-av-alleles {
+  margin-top: 8px;
+  padding: 8px 12px;
+  border: 1px solid var(--st-border-color);
+  border-radius: var(--st-base-radius, 0.5rem);
+  background: var(--abi-tv-panel);
+  font-size: 13px;
+}
+
+.abi-av-alleles[hidden],
+.abi-av-samples[hidden] {
+  display: none;
+}
+
+.abi-av-alleles-head {
+  margin-bottom: 6px;
+}
+
+.abi-av-allele-list {
+  display: grid;
+  grid-template-columns: max-content max-content max-content 1fr;
+  column-gap: 12px;
+  row-gap: 4px;
+  align-items: baseline;
+}
+
+.abi-av-allele {
+  display: contents;
+}
+
+.abi-av-allele-code {
+  font-family: var(--st-code-font, monospace);
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--st-text-color) 8%, transparent);
+  white-space: nowrap;
+}
+
+.abi-av-al-differs .abi-av-allele-code {
+  color: var(--st-red-text-color, #b91c1c);
+  background: var(--st-red-background-color, rgba(239, 68, 68, 0.14));
+}
+
+.abi-av-al-conflict .abi-av-allele-code {
+  color: var(--st-orange-text-color, #b45309);
+  background: var(--st-orange-background-color, rgba(245, 158, 11, 0.16));
+}
+
+.abi-av-al-none .abi-av-allele-code,
+.abi-av-al-none .abi-av-allele-what {
+  opacity: 0.6;
+}
+
+.abi-av-allele-what {
+  white-space: nowrap;
+}
+
+.abi-av-allele-count {
+  font-variant-numeric: tabular-nums;
+  opacity: 0.7;
+}
+
+.abi-av-allele-who {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+}
+
+.abi-av-sample {
+  white-space: nowrap;
+}
+
+.abi-av-low {
+  color: var(--abi-tv-flag);
+}
+
+.abi-av-samples {
+  margin-top: 16px;
+}
+
+.abi-av-samples .abi-av-tablewrap {
+  margin-top: 6px;
+}
+
+.abi-av-samples-note {
+  margin: 0;
+}
+
+.abi-av-matrix {
+  width: auto;
+}
+
+.abi-av-matrix th[data-site],
+.abi-av-matrix td {
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.abi-av-matrix .abi-av-matrix-name {
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  background: var(--st-secondary-background-color);
+  text-align: left;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.abi-av-matrix thead .abi-av-matrix-name {
+  z-index: 2;
+}
+
+.abi-av-cell .abi-av-code {
+  font-weight: 600;
+  word-break: normal;
+}
+
+.abi-av-cell.abi-av-al-same .abi-av-code {
+  font-weight: 400;
+  opacity: 0.55;
+}
+
+.abi-av-cell.abi-av-al-differs .abi-av-code {
+  color: var(--st-red-text-color, #b91c1c);
+}
+
+.abi-av-cell.abi-av-al-conflict .abi-av-code {
+  color: var(--st-orange-text-color, #b45309);
+}
+
+.abi-av-cell.abi-av-al-none {
+  opacity: 0.45;
+}
+
+.abi-av-cell.abi-av-al-lowq .abi-av-code {
+  text-decoration: underline dotted var(--abi-tv-flag);
+  text-underline-offset: 3px;
+}
+
+.abi-av-matrix .abi-av-current {
+  background: color-mix(in srgb, var(--st-text-color) 10%, transparent);
+}
+
+.abi-av-matrix th[data-site]:focus-visible {
+  outline: 2px solid var(--st-primary-color);
+  outline-offset: -2px;
+}
+
+.abi-av-samples-head {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+}
+
+.abi-av-samples-head .abi-av-proteins-title {
+  margin: 0;
+}

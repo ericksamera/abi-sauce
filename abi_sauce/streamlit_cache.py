@@ -8,6 +8,7 @@ import streamlit as st
 
 from abi_sauce.alignment_state import AlignmentDefinition
 from abi_sauce.alignment_viewer import (
+    ALIGNMENT_VIEWER_PAYLOAD_VERSION,
     build_alignment_viewer_payload,
     grid_for_computed_alignment,
     read_on_strand,
@@ -310,6 +311,7 @@ def build_alignment_viewer_payload_for(
     return build_cached_figure(
         figure_key=(
             "alignment_viewer",
+            ALIGNMENT_VIEWER_PAYLOAD_VERSION,
             build_prepared_batch_cache_key(prepared_batch),
             definition,
             (

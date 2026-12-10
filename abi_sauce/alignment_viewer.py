@@ -19,7 +19,13 @@ The payload adds:
   reference's codon grid, the consensus (when every read makes the same
   protein) or each read (when they don't) translated in its own frame, and the
   protein each read makes, named as HGVS does (see ``alignment_frames``).
-  Read errors are put right from the consensus before a read is translated.
+  Read errors are put right from the consensus before a read is translated;
+- samples and their alleles: reads that share a sample name (the ABI file's
+  sample name) are one sample, and at each site (a disagreement, widened to
+  whole codons in a coding feature) every sample's allele is given from its
+  own reads: bases, codon and amino acid, quality, strands, or that its reads
+  disagree or don't reach the site. Unlike the consensus, this does not assume
+  that every read comes from the same DNA.
 
 Columns and rows are 0-based in the payload; reference positions are 1-based.
 """
@@ -32,6 +38,7 @@ from dataclasses import dataclass
 from typing import Any, Final, Literal, cast
 
 import numpy as np
+from Bio.Seq import Seq
 
 from abi_sauce.alignment_frames import (
     CodingFeature,
@@ -56,7 +63,7 @@ from abi_sauce.trace_coordinates import oriented_trim_interval
 from abi_sauce.trace_viewer import display_trim_windows
 from abi_sauce.trimming import TrimResult
 
-ALIGNMENT_VIEWER_PAYLOAD_VERSION: Final[int] = 3
+ALIGNMENT_VIEWER_PAYLOAD_VERSION: Final[int] = 4
 TRACE_SAMPLES_PER_COLUMN: Final[int] = 10
 LOW_QUALITY: Final[int] = 20
 # One read at this quality (or two at LOW_QUALITY) is enough to count an allele
@@ -1071,6 +1078,317 @@ def _frames_payload(frames: Sequence[_FeatureFrames]) -> dict[str, Any]:
     return {"mode": mode, "features": features}
 
 
+# ---- samples and their alleles -----------------------------------------------------
+#
+# Reads that share a name (the ABI file's sample name) come from one sample, so
+# they are read together: what does each sample have at a site? A site is a
+# disagreement, widened to whole codons when it falls in a coding feature, so
+# that neighbouring changes in one codon (CTC -> TCC) read as one allele.
+
+
+@dataclass(frozen=True, slots=True)
+class SampleGroup:
+    """The reads of one sample, by row index, in alignment order."""
+
+    name: str
+    rows: tuple[int, ...]
+
+
+def group_rows_by_sample(rows: Sequence[AlignmentGridRow]) -> list[SampleGroup]:
+    """Group reads by sample name, in the order samples first appear."""
+    grouped: dict[str, list[int]] = {}
+    for index, row in enumerate(rows):
+        grouped.setdefault(row.name.strip() or row.source_filename, []).append(index)
+    return [SampleGroup(name, tuple(indices)) for name, indices in grouped.items()]
+
+
+@dataclass(frozen=True, slots=True)
+class AlleleSite:
+    """Columns read as one allele, and the coding feature's codons they hold."""
+
+    start: int
+    end: int
+    disagreements: tuple[int, ...]
+    feature: CodingFeature | None = None
+    codons: tuple[int, ...] = ()  # 0-based codon numbers, in reading order
+
+
+def _touched_positions(
+    positions: Sequence[int | None], start: int, end: int
+) -> set[int]:
+    touched: set[int] = set()
+    for column in range(start, end + 1):
+        position = positions[column]
+        if position is not None:
+            touched.add(position)
+            continue
+        for step in (-1, 1):
+            neighbour = _neighbour_position(positions, column, step)
+            if neighbour is not None:
+                touched.add(neighbour)
+    return touched
+
+
+def allele_sites(
+    grid: AlignmentGrid,
+    disagreements: Sequence[Disagreement],
+    *,
+    coding: Sequence[CodingFeature] = (),
+    column_of: Mapping[int, int] | None = None,
+) -> list[AlleleSite]:
+    """One site per disagreement, widened to whole codons, overlaps merged."""
+    column_of = column_of or {}
+    positions = grid.reference_positions() if grid.reference is not None else []
+    codon_of = [
+        {
+            position: number
+            for number, codon in enumerate(item.codons)
+            for position in codon
+        }
+        for item in coding
+    ]
+    sites: list[AlleleSite] = []
+    for index, disagreement in enumerate(disagreements):
+        start, end = disagreement.start, disagreement.end
+        feature: CodingFeature | None = None
+        codons: tuple[int, ...] = ()
+        if positions:
+            touched = _touched_positions(positions, start, end)
+            for item, numbers in zip(coding, codon_of, strict=True):
+                hit = sorted({numbers[p] for p in touched if p in numbers})
+                columns = [
+                    column_of.get(position)
+                    for number in hit
+                    for position in item.codons[number]
+                ]
+                if not hit or any(column is None for column in columns):
+                    continue
+                feature, codons = item, tuple(hit)
+                cols = [column for column in columns if column is not None]
+                start, end = min(start, *cols), max(end, *cols)
+                break
+        sites.append(AlleleSite(start, end, (index,), feature, codons))
+    sites.sort(key=lambda site: (site.start, site.end))
+    merged: list[AlleleSite] = []
+    for site in sites:
+        previous = merged[-1] if merged else None
+        if previous is not None and site.start <= previous.end:
+            feature, codons = previous.feature, previous.codons
+            if feature is None:
+                feature, codons = site.feature, site.codons
+            elif site.feature is feature:
+                # Codon numbers grow in reading order, on either strand.
+                codons = tuple(sorted(set(codons) | set(site.codons)))
+            merged[-1] = AlleleSite(
+                previous.start,
+                max(previous.end, site.end),
+                previous.disagreements + site.disagreements,
+                feature,
+                codons,
+            )
+        else:
+            merged.append(site)
+    return merged
+
+
+def _read_allele(
+    row: AlignmentGridRow, start: int, end: int
+) -> tuple[str, int | None] | None:
+    """A read's cells over a site (``?`` past its ends) and its lowest quality."""
+    cells = row.bases[start : end + 1]
+    if all(cell == _NO_CELL for cell in cells):
+        return None
+    qualities = [
+        quality
+        for offset, cell in enumerate(cells)
+        if cell != _NO_CELL
+        and (quality := _call_quality(row, start + offset)) is not None
+    ]
+    text = cells.replace(_NO_CELL, "?")
+    return text, (min(qualities) if qualities else None)
+
+
+def _merge_texts(texts: Sequence[str]) -> str | None:
+    """One allele from reads that agree wherever they both reach, else None."""
+    merged = list(texts[0])
+    for text in texts[1:]:
+        for index, cell in enumerate(text):
+            if cell == "?":
+                continue
+            if merged[index] == "?":
+                merged[index] = cell
+            elif merged[index] != cell:
+                return None
+    return "".join(merged)
+
+
+def _coding_allele(text: str, reference: str, site: AlleleSite) -> dict[str, Any]:
+    """Codons on the coding strand, amino acids and the change, for a site in a CDS."""
+    item = site.feature
+    if item is None or "?" in text:
+        return {"codon": None, "aa": None, "change": None}
+    strand = item.feature.strand
+    table = item.feature.translation_table
+    bases = text.replace("-", "")
+    expected = len(reference.replace("-", ""))
+    reading = bases[::-1] if strand == -1 else bases
+    shown = str(Seq(bases).reverse_complement()) if strand == -1 else bases
+    if len(shown) % 3 == 0:
+        shown = " ".join(shown[index : index + 3] for index in range(0, len(shown), 3))
+    if len(bases) != expected:
+        shift = len(bases) - expected
+        kind = "in-frame" if shift % 3 == 0 else "frameshift"
+        sign = "+" if shift > 0 else "−"
+        # Keep the gaps, so the lost or extra bases show where they are.
+        gapped = str(Seq(text).reverse_complement()) if strand == -1 else text
+        return {"codon": gapped, "aa": None, "change": f"{kind} ({sign}{abs(shift)})"}
+    letters = [
+        translate_codon(reading[index : index + 3], strand=strand, table=table)
+        for index in range(0, len(reading), 3)
+    ]
+    if any(letter is None for letter in letters):
+        return {"codon": shown, "aa": None, "change": None}
+    aa = "".join(letter for letter in letters if letter is not None)
+    names = "-".join(
+        "Stop" if letter == "*" else amino_acid_name(letter) for letter in aa
+    )
+    changes = []
+    for number, letter in zip(site.codons, aa, strict=False):
+        before = item.protein[number]
+        if letter != before:
+            changes.append(
+                f"{amino_acid_name(before)}{number + 1}{amino_acid_name(letter)}"
+            )
+    if not changes and bases != reference.replace("-", ""):
+        changes = [
+            f"{amino_acid_name(item.protein[number])}{number + 1}="
+            for number in site.codons[:1]
+        ]
+    return {"codon": shown, "aa": names, "change": "; ".join(changes) or None}
+
+
+def sample_allele_payload(
+    grid: AlignmentGrid,
+    sites: Sequence[AlleleSite],
+    samples: Sequence[SampleGroup],
+) -> list[dict[str, Any]]:
+    """Per site: the reference allele and what each sample holds there.
+
+    Each sample's state is ``same`` or ``differs`` (from the reference),
+    ``call`` (no reference), ``conflict`` (its reads disagree where both
+    reach), ``partial`` (no read spans the whole site) or ``none``.
+    """
+    payload: list[dict[str, Any]] = []
+    for site in sites:
+        reference = (
+            grid.reference[site.start : site.end + 1]
+            if grid.reference is not None
+            else None
+        )
+        entry: dict[str, Any] = {
+            "start": site.start,
+            "end": site.end,
+            "disagreements": list(site.disagreements),
+            "feature": site.feature.feature.name if site.feature is not None else None,
+            "codons": [number + 1 for number in site.codons],
+            "reference": None,
+            "alleles": [],
+        }
+        if reference is not None:
+            entry["reference"] = {
+                "bases": reference,
+                **(
+                    _coding_allele(reference, reference, site)
+                    if site.feature is not None
+                    else {"codon": None, "aa": None, "change": None}
+                ),
+            }
+        for sample in samples:
+            reads: list[tuple[int, str, int | None]] = []
+            for index in sample.rows:
+                found = _read_allele(grid.rows[index], site.start, site.end)
+                if found is not None:
+                    reads.append((index, found[0], found[1]))
+            allele: dict[str, Any] = {
+                "state": "none",
+                "bases": None,
+                "q": None,
+                "strands": [],
+                "reads": [[index, text, quality] for index, text, quality in reads],
+            }
+            if reads:
+                whole = [read for read in reads if "?" not in read[1]]
+                pool = whole or reads
+                text = _merge_texts([read[1] for read in pool])
+                if text is None:
+                    allele["state"] = "conflict"
+                    best = max(
+                        pool, key=lambda read: -1 if read[2] is None else read[2]
+                    )
+                    allele["bases"] = best[1]
+                else:
+                    qualities = [read[2] for read in pool if read[2] is not None]
+                    allele["bases"] = text
+                    allele["q"] = max(qualities) if qualities else None
+                    allele["strands"] = sorted(
+                        {grid.rows[read[0]].strand for read in pool}
+                    )
+                    if "?" in text:
+                        allele["state"] = "partial"
+                    elif reference is None:
+                        allele["state"] = "call"
+                    else:
+                        allele["state"] = "same" if text == reference else "differs"
+                    if site.feature is not None and reference is not None:
+                        allele.update(_coding_allele(text, reference, site))
+            entry["alleles"].append(allele)
+        called = {
+            allele["bases"]
+            for allele in entry["alleles"]
+            if allele["state"] in ("same", "differs", "call")
+        }
+        # Do the samples hold different alleles here, or only differ from the
+        # reference all the same way?
+        entry["varies"] = len(called) > 1 or any(
+            allele["state"] == "conflict" for allele in entry["alleles"]
+        )
+        payload.append(entry)
+    return payload
+
+
+def _with_outcomes(
+    sites: list[dict[str, Any]],
+    disagreements: Sequence[Mapping[str, Any]],
+    samples: Sequence[SampleGroup],
+) -> list[dict[str, Any]]:
+    """Add the protein each differing sample makes, from its disagreements.
+
+    The name covers the whole protein (``Gln52Lysfs*27`` starts at the first
+    changed amino acid), so it is given beside the site's own change.
+    """
+    for site in sites:
+        for sample, allele in zip(samples, site["alleles"], strict=True):
+            if allele["state"] not in ("differs", "conflict"):
+                continue
+            own = set(sample.rows)
+            for index in site["disagreements"]:
+                item = disagreements[index]
+                groups = item.get("effects") or (
+                    [{"rows": item["rows"], "name": item["effect"]}]
+                    if item.get("effect")
+                    else []
+                )
+                names = [
+                    group["name"]
+                    for group in groups
+                    if group.get("name") and own & set(group["rows"])
+                ]
+                if names:
+                    allele["outcome"] = names[0]
+                    break
+    return sites
+
+
 def build_alignment_viewer_payload(
     grid: AlignmentGrid,
     *,
@@ -1102,6 +1420,8 @@ def build_alignment_viewer_payload(
         features, coding = _feature_payload(grid, reference_record, column_of=column_of)
 
     found = find_disagreements(grid)
+    samples = group_rows_by_sample(grid.rows)
+    sites = allele_sites(grid, found, coding=coding, column_of=column_of)
     frames: list[_FeatureFrames] = []
     if grid.reference is not None and coding:
         corrected = _corrected_rows(grid, found)
@@ -1193,6 +1513,12 @@ def build_alignment_viewer_payload(
             for row in grid.rows
         ],
         "disagreements": disagreements,
+        "samples": [
+            {"name": sample.name, "rows": list(sample.rows)} for sample in samples
+        ],
+        "sites": _with_outcomes(
+            sample_allele_payload(grid, sites, samples), disagreements, samples
+        ),
         "features": features,
         "frames": _frames_payload(frames),
         "proteins": _proteins_payload(frames, positions=positions),
@@ -1205,8 +1531,11 @@ __all__ = [
     "AlignmentGrid",
     "AlignmentGridRow",
     "AlignmentKind",
+    "AlleleSite",
     "Disagreement",
+    "SampleGroup",
     "TRACE_SAMPLES_PER_COLUMN",
+    "allele_sites",
     "build_alignment_viewer_payload",
     "find_disagreements",
     "indel_run",
@@ -1214,6 +1543,8 @@ __all__ = [
     "grid_from_pairwise",
     "grid_from_reference_multi",
     "grid_from_reference_single",
+    "group_rows_by_sample",
     "read_on_strand",
     "reference_record_for",
+    "sample_allele_payload",
 ]

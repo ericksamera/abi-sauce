@@ -228,6 +228,13 @@ def _event_option_label(event_row: dict[str, object]) -> str:
     )
 
 
+def _remember_picked_alignment() -> None:
+    """Store the alignment picked in the selectbox before the page reruns."""
+    picked = st.session_state.get(_ALIGNMENT_SELECT_WIDGET_KEY)
+    if isinstance(picked, str):
+        set_selected_alignment_id(st.session_state, picked)
+
+
 def _alignment_select_label(
     alignment_definitions_by_id: dict[str, AlignmentDefinition],
     alignment_id: str,
@@ -1593,6 +1600,14 @@ select_index = (
     else 0
 )
 
+if st.session_state.get(_ALIGNMENT_SELECT_WIDGET_KEY) not in (
+    None,
+    selected_alignment_id,
+):
+    # The selection changed somewhere else (a new alignment, a deletion): the
+    # picker follows it rather than switching back to what it showed before.
+    st.session_state.pop(_ALIGNMENT_SELECT_WIDGET_KEY, None)
+
 select_col, new_col, edit_col, delete_col = st.columns([5, 1, 1, 1])
 with select_col:
     selected_alignment_id = cast(
@@ -1606,6 +1621,7 @@ with select_col:
                 alignment_id,
             ),
             key=_ALIGNMENT_SELECT_WIDGET_KEY,
+            on_change=_remember_picked_alignment,
         ),
     )
 set_selected_alignment_id(st.session_state, selected_alignment_id)
