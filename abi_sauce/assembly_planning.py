@@ -11,6 +11,10 @@ sample: ``{sample}_{primer}[-{F/R}]`` (``TBG-56_27-F`` ... ``TBG-56_1492-R``
 are sample ``TBG-56``), or a primer label after another separator
 (``EM3-fwd`` / ``EM3-rev``). The user can edit any sample name in the dialog.
 
+Samples can come from file names instead, which are easier to rename than an
+ABI file's sample name: the file name without its primer, plate well and run
+date (``TBG-MG3_27-F_Zymo_G2_20220712.ab1`` is sample ``TBG-MG3_Zymo``).
+
 The engine follows the number of reads: two are joined pairwise, three or more
 are each aligned to the longest read (the multi-read engine). That engine
 leaves out a read that doesn't overlap the longest one, so each plan screens
@@ -24,6 +28,7 @@ import re
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import PurePath
 from typing import Final
 
 from abi_sauce.assembly_state import AssemblyEngineKind
@@ -78,6 +83,43 @@ _UNDERSCORE_PRIMER: Final[re.Pattern[str]] = re.compile(
     + r"\d?"
     + r")",
     re.IGNORECASE,
+)
+
+
+# File names, split on underscores (TBG-MG3_27-F_Zymo_G2_20220712.ab1):
+# run dates and times the sequencer adds, a plate well (A1-P24), and a primer
+# token. In a file name every token is judged on its own, so only clear primer
+# tokens count: a direction alone, a vector, 16S or ITS primer, or a name with
+# a hyphenated direction (27-F, 1100-R, hisD-F). Words like Zymo, Water or
+# with-Betaine stay part of the sample.
+_DATE_TIME: Final[re.Pattern[str]] = re.compile(r"\d{6}|\d{8}|\d{12}|\d{14}")
+_WELL: Final[re.Pattern[str]] = re.compile(
+    r"[a-p](?:0?[1-9]|1\d|2[0-4])", re.IGNORECASE
+)
+_NAMED_PRIMER = (
+    _DIRECTION
+    + r"|m13[\s\-]?(?:"
+    + _DIRECTION
+    + r"|uni|rp)?[\s\-]?\(?-?\d{0,3}\)?"
+    + r"|t7(?:[\s\-]?(?:term|terminator|prom|promoter))?|t3|sp6"
+    + r"|(?:bgh|cmv|egfp|pgex|puc)(?:[\s\-]?"
+    + _DIRECTION
+    + r")?"
+    + r"|"
+    + _16S
+    + r"(?:[\s\-]?[fr])?"
+    + r"|its[1-5]f?"
+)
+_FILE_NAMED_PRIMER: Final[re.Pattern[str]] = re.compile(
+    r"(?:" + _NAMED_PRIMER + r")", re.IGNORECASE
+)
+_FILE_PRIMER: Final[re.Pattern[str]] = re.compile(
+    r"(?:" + _NAMED_PRIMER + r"|[a-z0-9]{1,12}[\s\-]" + _DIRECTION + r"\d?)",
+    re.IGNORECASE,
+)
+# A direction joined to a name with a hyphen or space (EM3-F, EM3 rev).
+_JOINED_DIRECTION: Final[re.Pattern[str]] = re.compile(
+    r"[\s\-]" + _DIRECTION + r"$", re.IGNORECASE
 )
 
 
@@ -143,6 +185,61 @@ def guess_samples(names: Mapping[str, str]) -> dict[str, str]:
         )
         for filename in names
     }
+
+
+def _without_well(tokens: list[str]) -> list[str]:
+    """Drop one plate well: the last token if it is one, else the first."""
+    if len(tokens) > 1 and _WELL.fullmatch(tokens[-1]):
+        return tokens[:-1]
+    if len(tokens) > 1 and _WELL.fullmatch(tokens[0]):
+        return tokens[1:]
+    return tokens
+
+
+def _file_tokens(filename: str) -> list[str]:
+    stem = PurePath(filename).stem
+    return [
+        token for token in stem.split("_") if token and not _DATE_TIME.fullmatch(token)
+    ]
+
+
+def file_read_label(filename: str) -> str:
+    """A file's name without its extension, run date and time, and plate well.
+
+    ``TBG-MG3_27-F_Zymo_G2_20220712.ab1`` is ``TBG-MG3_27-F_Zymo``.
+    """
+    tokens = _without_well(_file_tokens(filename))
+    return "_".join(tokens) or PurePath(filename).stem
+
+
+def sample_from_filename(filename: str) -> str:
+    """A read's sample from its file name: the label without the primer.
+
+    ``TBG-MG3_27-F_Zymo_G2_20220712.ab1`` is sample ``TBG-MG3_Zymo``,
+    ``TBG-56_1100-R_G1_20221221_203917.ab1`` is ``TBG-56`` and
+    ``A1_EM3_F_20211013_183743.ab1`` is ``EM3``. With no primer token, a
+    direction joined to the name is taken off (``EM3-F_A1`` is ``EM3``).
+    """
+    tokens = _file_tokens(filename)
+    rest = [token for token in tokens if not _FILE_PRIMER.fullmatch(token)]
+    if all(_WELL.fullmatch(token) for token in rest):
+        # Only a well would be left (EM3-F_A1): a hyphenated "primer" was the
+        # name. Take off named primers alone.
+        rest = [token for token in tokens if not _FILE_NAMED_PRIMER.fullmatch(token)]
+    removed = len(tokens) - len(rest)
+    rest = _without_well(rest)
+    if not rest:
+        return file_read_label(filename)
+    if not removed:
+        joined = _JOINED_DIRECTION.sub("", rest[-1])
+        if joined:
+            rest[-1] = joined
+    return "_".join(rest)
+
+
+def guess_samples_from_files(filenames: Sequence[str]) -> dict[str, str]:
+    """Each read's sample from its file name (see ``sample_from_filename``)."""
+    return {filename: sample_from_filename(filename) for filename in filenames}
 
 
 def engine_for_reads(read_count: int) -> AssemblyEngineKind | None:
@@ -285,9 +382,12 @@ __all__ = [
     "PlannedAssembly",
     "anchor_read",
     "engine_for_reads",
+    "file_read_label",
     "guess_samples",
+    "guess_samples_from_files",
     "overlap_words",
     "plan_assemblies",
     "primer_stem",
     "reads_apart",
+    "sample_from_filename",
 ]

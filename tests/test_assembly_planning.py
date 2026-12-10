@@ -5,7 +5,9 @@ from __future__ import annotations
 import random
 
 from abi_sauce.assembly_planning import (
+    file_read_label,
     guess_samples,
+    guess_samples_from_files,
     plan_assemblies,
     primer_stem,
 )
@@ -69,6 +71,38 @@ def test_sample_underscore_primer_names_group_by_what_comes_before() -> None:
     assert primer_stem("plate1_A1") is None
     assert primer_stem("sample_R1") is None
     assert primer_stem("TBG-27") is None
+
+
+def test_samples_from_file_names_drop_the_primer_well_and_run_date() -> None:
+    files = [
+        "TBG-MG3_27-F_Zymo_G2_20220712.ab1",
+        "TBG-MG3_1492-R_Zymo_G3_20220712.ab1",
+        "TBG-MG3_27-F_with-Betaine_A1_20220714.ab1",
+        "TBG-MG3_1492-R_with-Betaine_A2_20220714.ab1",
+        "TBG-MG4_27-F_Norgen_B1_20220712.ab1",
+        "TBG-56_1100-R_G1_20221221_203917.ab1",
+        "A1_EM3_F_20211013_183743.ab1",
+        "F4_EM8_20211013_192006.ab1",
+        "EM3-F_A1_20211013.ab1",
+        "B12_F_A3_20211013.ab1",
+        "x_Water_A2_20220712.ab1",
+    ]
+    assert guess_samples_from_files(files) == {
+        # Each condition (kit, additive) is its own template.
+        "TBG-MG3_27-F_Zymo_G2_20220712.ab1": "TBG-MG3_Zymo",
+        "TBG-MG3_1492-R_Zymo_G3_20220712.ab1": "TBG-MG3_Zymo",
+        "TBG-MG3_27-F_with-Betaine_A1_20220714.ab1": "TBG-MG3_with-Betaine",
+        "TBG-MG3_1492-R_with-Betaine_A2_20220714.ab1": "TBG-MG3_with-Betaine",
+        "TBG-MG4_27-F_Norgen_B1_20220712.ab1": "TBG-MG4_Norgen",
+        "TBG-56_1100-R_G1_20221221_203917.ab1": "TBG-56",
+        "A1_EM3_F_20211013_183743.ab1": "EM3",  # a well first
+        "F4_EM8_20211013_192006.ab1": "EM8",
+        "EM3-F_A1_20211013.ab1": "EM3",  # the direction joined to the name
+        "B12_F_A3_20211013.ab1": "B12",  # a sample that looks like a well
+        "x_Water_A2_20220712.ab1": "x_Water",  # not a primer: ends in r
+    }
+    assert file_read_label("TBG-MG3_27-F_Zymo_G2_20220712.ab1") == "TBG-MG3_27-F_Zymo"
+    assert file_read_label("A1_EM3_F_20211013_183743.ab1") == "EM3_F"
 
 
 def test_one_assembly_per_sample_with_the_engine_following_the_reads() -> None:

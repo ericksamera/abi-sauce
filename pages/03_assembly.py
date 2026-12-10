@@ -18,7 +18,9 @@ from abi_sauce.assembly_exports import format_assembly_alignment_fasta
 from abi_sauce.assembly_planning import (
     AssemblyPlan,
     engine_for_reads,
+    file_read_label,
     guess_samples,
+    guess_samples_from_files,
     plan_assemblies,
 )
 from abi_sauce.assembly_presenters import (
@@ -635,11 +637,22 @@ def _render_assembly_sidebar_controls(
 
 
 def _read_labels(
-    prepared_batch: PreparedBatch, record_names: tuple[str, ...]
+    prepared_batch: PreparedBatch,
+    record_names: tuple[str, ...],
+    *,
+    from_files: bool,
 ) -> dict[str, str]:
-    """Each read's ABI sample name, or its file name when two reads share one."""
+    """Each read's short name, or its file name when two reads share one.
+
+    From file names: the name without its run date, time and well
+    (TBG-MG3_27-F_Zymo); otherwise the ABI sample name.
+    """
     names = {
-        name: prepared_batch.parsed_records[name].name.strip() or Path(name).stem
+        name: (
+            file_read_label(name)
+            if from_files
+            else prepared_batch.parsed_records[name].name.strip() or Path(name).stem
+        )
         for name in record_names
     }
     counts = Counter(names.values())
@@ -711,14 +724,40 @@ def _create_assembly_dialog(
     )
     kept = _kept_sequences(trial, record_names)
     qualities = {name: _mean_quality(trial, name) for name in record_names}
-    guessed = guess_samples(
-        {name: prepared_batch.parsed_records[name].name for name in record_names}
-    )
 
     st.markdown("**1 · Reads**")
+    from_files = (
+        st.radio(
+            "Sample names from",
+            options=["files", "abi"],
+            format_func=lambda value: (
+                "File names" if value == "files" else "ABI sample names"
+            ),
+            horizontal=True,
+            key=f"{_NEW_PREFIX}samples_from",
+            help=(
+                "File names: the name without its primer, plate well and run "
+                "date, so TBG-MG3_27-F_Zymo_G2_20220712.ab1 is sample "
+                "TBG-MG3_Zymo. Renaming files is often easier than editing "
+                "the sample name stored in each ABI file."
+            ),
+        )
+        == "files"
+    )
+    guessed = (
+        guess_samples_from_files(record_names)
+        if from_files
+        else guess_samples(
+            {name: prepared_batch.parsed_records[name].name for name in record_names}
+        )
+    )
     rows = pd.DataFrame(
         {
-            "use": [bool(kept[name]) for name in record_names],
+            # Reads shorter than the minimum length after trimming start unticked.
+            "use": [
+                bool(kept[name]) and name in trial and trial[name].passed_min_length
+                for name in record_names
+            ],
             "sample": [guessed[name] for name in record_names],
             "file": list(record_names),
             "kept": [len(kept[name]) for name in record_names],
@@ -735,16 +774,21 @@ def _create_assembly_dialog(
         width="stretch",
         disabled=["file", "kept", "quality"],
         column_config={
-            "use": st.column_config.CheckboxColumn("Use", width="small"),
+            "use": st.column_config.CheckboxColumn(
+                "Use",
+                width="small",
+                help="Reads shorter than the minimum length after trimming "
+                "start unticked.",
+            ),
             "sample": st.column_config.TextColumn(
                 "Sample",
                 help=(
                     "Reads with the same sample name are one template and are "
-                    "joined together. Starts as the ABI sample name without its "
-                    "primer when that pairs reads: in {sample}_{primer}[-F/R] "
-                    "names (TBG-56_1100-R) everything before the last "
-                    "underscore, otherwise a trailing primer label (-F, -rev, "
-                    "M13F, 27F…). Edit it to regroup."
+                    "joined together. From file names: the name without its "
+                    "primer (27-F, 1100-R, F, M13F…), plate well and run date. "
+                    "From ABI sample names: the name without its primer when "
+                    "that pairs reads (TBG-56_1100-R is TBG-56). Edit it to "
+                    "regroup."
                 ),
             ),
             "file": st.column_config.TextColumn("File"),
@@ -855,7 +899,7 @@ def _create_assembly_dialog(
     )
 
     st.markdown("**What you'll get**")
-    _plan_lines(plan, _read_labels(prepared_batch, record_names))
+    _plan_lines(plan, _read_labels(prepared_batch, record_names, from_files=from_files))
     if plan.problem:
         st.warning(plan.problem)
     elif any(planned.apart for planned in plan.assemblies):

@@ -1167,7 +1167,11 @@ def _create_alignment_dialog(
     st.markdown("**1 · Reads**")
     rows = pd.DataFrame(
         {
-            "use": [bool(kept[name]) for name in record_names],
+            # Reads shorter than the minimum length after trimming start unticked.
+            "use": [
+                bool(kept[name]) and name in trial and trial[name].passed_min_length
+                for name in record_names
+            ],
             "sample": [sample_of[name] for name in record_names],
             "file": list(record_names),
             "kept": [len(kept[name]) for name in record_names],
@@ -1185,7 +1189,12 @@ def _create_alignment_dialog(
         width="stretch",
         disabled=["sample", "file", "kept", "quality", "fits"],
         column_config={
-            "use": st.column_config.CheckboxColumn("Use", width="small"),
+            "use": st.column_config.CheckboxColumn(
+                "Use",
+                width="small",
+                help="Reads shorter than the minimum length after trimming "
+                "start unticked.",
+            ),
             "sample": st.column_config.TextColumn("Sample"),
             "file": st.column_config.TextColumn("File"),
             "kept": st.column_config.NumberColumn("Kept", format="%d bp"),

@@ -40,7 +40,7 @@ def _assembly_app() -> AppTest:
         "B1_EM3_R_20211013_183744.ab1": _read("EM3_R", _reverse(template[250:650])),
         # A walk: C overlaps B but not A, the longest read.
         "C1_EM6_F_20211013_183745.ab1": _read("EM6_F", template[0:450]),
-        "D1_EM6_mid_20211013_183746.ab1": _read("EM6_midF", template[350:750]),
+        "D1_EM6_mid-F_20211013_183746.ab1": _read("EM6_midF", template[350:750]),
         "E1_EM6_R_20211013_183747.ab1": _read("EM6_R", _reverse(template[650:900])),
         "F1_EM5_F_20211013_183748.ab1": _read("EM5_F", template[0:400]),
         # EM7's reads disagree at two neighbouring bases (template 120-121).
@@ -69,7 +69,7 @@ def test_new_assembly_makes_one_assembly_per_sample() -> None:
     text = " ".join(str(markdown.value) for markdown in app.markdown)
     assert "**EM3**: 2 reads joined (EM3_F, EM3_R)" in text
     assert (
-        "3 reads (EM6_F, EM6_midF, EM6_R), each aligned to the longest, EM6_F" in text
+        "3 reads (EM6_F, EM6_mid-F, EM6_R), each aligned to the longest, EM6_F" in text
     )
     assert "EM6_R doesn't seem to overlap EM6_F, so it will likely be left out" in text
     [create] = [button for button in app.button if button.label.startswith("Create")]
@@ -117,7 +117,7 @@ def test_the_viewer_shows_an_assemblys_reads_as_one_sample() -> None:
         "EM6",
         (
             "C1_EM6_F_20211013_183745.ab1",
-            "D1_EM6_mid_20211013_183746.ab1",
+            "D1_EM6_mid-F_20211013_183746.ab1",
             "E1_EM6_R_20211013_183747.ab1",
         ),
     )
@@ -216,3 +216,44 @@ def test_the_dialog_can_take_the_ticked_reads_trims_off() -> None:
     assert can_undo(app.session_state, trims)
     # Said once, after the dialog closes.
     assert "Trims taken off 8 reads (whole reads)" in str(app.toast[0].value)
+
+
+def test_samples_can_come_from_abi_names_instead_of_file_names() -> None:
+    app = _assembly_app()
+    app.run()
+    text = " ".join(str(markdown.value) for markdown in app.markdown)
+    # File names: EM5_F's file is sample EM5.
+    assert "EM5_F: the only read of sample EM5:" in text
+    app.radio(key="assembly.dialog.new.samples_from").set_value("abi").run()
+    assert not app.exception
+    text = " ".join(str(markdown.value) for markdown in app.markdown)
+    # ABI names: a lone EM5_F keeps its name; F/R pairs still pair.
+    assert "EM5_F: the only read of sample EM5_F:" in text
+    assert "**EM3**: 2 reads joined (EM3_F, EM3_R)" in text
+
+
+def test_reads_shorter_than_the_minimum_length_start_unticked() -> None:
+    rng = random.Random(9)
+    template = "".join(rng.choice("ACGT") for _ in range(400))
+    records = {
+        "A1_EM9_F_20211013_183743.ab1": _read("EM9_F", template[0:20]),  # < 25
+        "B1_EM9_R_20211013_183744.ab1": _read("EM9_R", _reverse(template[50:400])),
+        "C1_EM2_F_20211013_183745.ab1": _read("EM2_F", template[0:300]),
+        "D1_EM2_R_20211013_183746.ab1": _read("EM2_R", _reverse(template[100:400])),
+    }
+    batch = parse_uploads(
+        [SequenceUpload(name, b"x") for name in records],
+        parse_upload=lambda upload: records[upload.filename],
+    )
+    state: dict[str, object] = {}
+    set_active_parsed_batch(state, batch)
+    app = AppTest.from_file(_ASSEMBLY_PAGE, default_timeout=30)
+    for key, value in state.items():
+        app.session_state[key] = value
+    app.run()
+    assert not app.exception
+    text = " ".join(str(markdown.value) for markdown in app.markdown)
+    assert "**EM2**: 2 reads joined (EM2_F, EM2_R)" in text
+    # EM9_F keeps 20 bases: unticked, so EM9_R has nothing to join.
+    assert "EM9_R: the only read of sample EM9" in text
+    assert "EM9_F" not in text
