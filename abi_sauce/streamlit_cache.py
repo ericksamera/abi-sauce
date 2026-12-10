@@ -1,11 +1,13 @@
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 import hashlib
 from typing import TypeAlias
 
+import plotly.graph_objects as go
 import streamlit as st
 
+from abi_sauce.alignment_state import AlignmentDefinition
 from abi_sauce.assembly_types import AssemblyStrand, MultiAssemblyResult
 from abi_sauce.assembly_state import AssemblyDefinition
 from abi_sauce.assembly_trace import (
@@ -15,7 +17,11 @@ from abi_sauce.assembly_trace import (
     build_multi_assembly_trace_view,
     build_pairwise_assembly_trace_view,
 )
-from abi_sauce.models import SequenceRecord, TraceData
+from abi_sauce.models import SequenceRecord, encode_int_sequence
+from abi_sauce.services.alignment_compute import (
+    ComputedAlignment,
+    compute_saved_alignment,
+)
 from abi_sauce.services.assembly_compute import (
     ComputedAssembly,
     compute_saved_assemblies,
@@ -35,6 +41,18 @@ from abi_sauce.trim_state import (
     resolve_batch_trim_inputs,
 )
 from abi_sauce.trimming import TrimConfig, TrimResult, trim_sequence_record
+
+# Caching strategy
+# ----------------
+# * Cache keys are content digests. Trace arrays dominate record size, so their
+#   digest is memoized on ``TraceData`` (see ``TraceData.content_digest``); every
+#   other record field is hashed on each call, which costs microseconds.
+# * Large, read-only results use ``st.cache_resource`` so a cache hit returns the
+#   stored object instead of unpickling a copy (``st.cache_data`` deep-copies the
+#   whole PreparedBatch, including every trace, on each hit). Callers must treat
+#   these results as immutable.
+# * Per-record trimming is not cached: trimming a 96-read plate takes a few
+#   milliseconds, which is cheaper than any cache lookup for it.
 
 ParsedBatchCacheKey: TypeAlias = tuple[
     BatchSignature,
@@ -58,12 +76,13 @@ ComputedAssemblyCacheKey: TypeAlias = tuple[
     str | None,
 ]
 AssemblyTraceRowSourceCacheKey: TypeAlias = tuple[str, str, AssemblyStrand]
-TrimmedRecordCacheKey: TypeAlias = tuple[str, TrimConfig]
+FigureCacheKey: TypeAlias = tuple[object, ...]
 
-_PREPARED_BATCH_CACHE_VERSION = 3
+_PREPARED_BATCH_CACHE_VERSION = 4
 _COMPUTED_ASSEMBLIES_CACHE_VERSION = 2
+_COMPUTED_ALIGNMENT_CACHE_VERSION = 1
+_FIGURE_CACHE_VERSION = 1
 _ASSEMBLY_TRACE_ROW_SOURCE_CACHE_VERSION = 1
-_TRIM_SEQUENCE_RECORD_CACHE_VERSION = 1
 _ASSEMBLY_TRACE_VIEW_CACHE_VERSION = 2
 
 
@@ -163,42 +182,39 @@ def build_assembly_trace_row_source_cache_key(
     )
 
 
-def build_trimmed_record_cache_key(
-    parsed_record: SequenceRecord,
-    trim_config: TrimConfig,
-) -> TrimmedRecordCacheKey:
-    """Return a stable cache key for one record/config trim computation."""
-    return (
-        _sequence_record_cache_digest(parsed_record),
-        trim_config,
-    )
+def clear_streamlit_caches() -> None:
+    """Clear every cache used by this module (data and resource caches)."""
+    st.cache_data.clear()
+    st.cache_resource.clear()
 
 
-@st.cache_data(show_spinner=False, max_entries=4096)
-def _trim_sequence_record_cached(
+# Large alignment figures hold ~25 MB each; a handful covers the active views.
+@st.cache_resource(show_spinner=False, max_entries=8)
+def _build_figure_cached(
     *,
     cache_version: int,
-    trimmed_record_key: TrimmedRecordCacheKey,
-    _parsed_record: SequenceRecord,
-    _trim_config: TrimConfig,
-) -> TrimResult:
-    """Return one cached trim result for a single record/config pair."""
-    return trim_sequence_record(_parsed_record, _trim_config)
+    figure_key: FigureCacheKey,
+    _build: Callable[[], go.Figure],
+) -> go.Figure:
+    """Build one figure per key (see ``build_cached_figure``)."""
+    return _build()
 
 
-def trim_sequence_record_for_cache(
-    parsed_record: SequenceRecord,
-    trim_config: TrimConfig,
-) -> TrimResult:
-    """Return one cached trim result for a single record/config pair."""
-    return _trim_sequence_record_cached(
-        cache_version=_TRIM_SEQUENCE_RECORD_CACHE_VERSION,
-        trimmed_record_key=build_trimmed_record_cache_key(
-            parsed_record,
-            trim_config,
-        ),
-        _parsed_record=parsed_record,
-        _trim_config=trim_config,
+def build_cached_figure(
+    *,
+    figure_key: FigureCacheKey,
+    build: Callable[[], go.Figure],
+) -> go.Figure:
+    """Build a Plotly figure once per key and reuse it on later reruns.
+
+    ``figure_key`` must capture every input ``build`` depends on. The figure is
+    shared across reruns and sessions, so apply all layout changes inside
+    ``build`` and never mutate the returned figure.
+    """
+    return _build_figure_cached(
+        cache_version=_FIGURE_CACHE_VERSION,
+        figure_key=figure_key,
+        _build=build,
     )
 
 
@@ -238,7 +254,7 @@ def build_assembly_trace_row_source_for_member(
     )
 
 
-@st.cache_data(show_spinner=False, max_entries=16)
+@st.cache_resource(show_spinner=False, max_entries=16)
 def _prepare_batch_cached(
     *,
     cache_version: int,
@@ -247,14 +263,17 @@ def _prepare_batch_cached(
     _parsed_batch: ParsedBatch,
     _resolved_trim_inputs: ResolvedBatchTrimInputs,
 ) -> PreparedBatch:
-    """Return one prepared batch for a parsed batch plus resolved trim inputs."""
+    """Return one prepared batch for a parsed batch plus resolved trim inputs.
+
+    Cached as a shared resource: the returned PreparedBatch must not be mutated.
+    """
     effective_trim_configs_by_name = resolve_effective_trim_configs(
         _parsed_batch,
         default_trim_config=_resolved_trim_inputs.default_trim_config,
         trim_configs_by_name=_resolved_trim_inputs.trim_configs_by_name,
     )
     trim_results = {
-        source_filename: trim_sequence_record_for_cache(
+        source_filename: trim_sequence_record(
             _parsed_batch.parsed_records[source_filename],
             effective_trim_configs_by_name[source_filename],
         )
@@ -316,6 +335,35 @@ def compute_saved_assemblies_for_definitions(
         definitions_key=build_assembly_definitions_cache_key(definitions_tuple),
         _prepared_batch=prepared_batch,
         _definitions=definitions_tuple,
+    )
+
+
+# A multi-read reference result with trace views is ~20-25 MB, so keep few entries.
+@st.cache_resource(show_spinner=False, max_entries=16)
+def _compute_saved_alignment_cached(
+    *,
+    cache_version: int,
+    prepared_batch_key: PreparedBatchCacheKey,
+    definition: AlignmentDefinition,
+    _prepared_batch: PreparedBatch,
+) -> ComputedAlignment:
+    """Return one saved alignment resolved against one prepared batch.
+
+    Cached as a shared resource: the returned ComputedAlignment must not be mutated.
+    """
+    return compute_saved_alignment(_prepared_batch, definition)
+
+
+def compute_saved_alignment_for_definition(
+    prepared_batch: PreparedBatch,
+    definition: AlignmentDefinition,
+) -> ComputedAlignment:
+    """Return the cached result for one saved alignment definition."""
+    return _compute_saved_alignment_cached(
+        cache_version=_COMPUTED_ALIGNMENT_CACHE_VERSION,
+        prepared_batch_key=build_prepared_batch_cache_key(prepared_batch),
+        definition=definition,
+        _prepared_batch=prepared_batch,
     )
 
 
@@ -408,22 +456,32 @@ def build_selected_assembly_trace_view(
 
 
 def _sequence_record_cache_digest(record: SequenceRecord) -> str:
-    snapshot = (
-        record.record_id,
-        record.name,
-        record.description,
-        record.sequence,
-        record.source_format,
-        record.orientation,
-        (
-            None
-            if record.qualities is None
-            else tuple(int(value) for value in record.qualities)
-        ),
-        _trace_data_cache_snapshot(record.trace_data),
-        _annotations_cache_snapshot(record.annotations),
+    hasher = hashlib.blake2b(digest_size=16)
+    hasher.update(
+        repr(
+            (
+                record.record_id,
+                record.name,
+                record.description,
+                record.sequence,
+                record.source_format,
+                record.orientation,
+            )
+        ).encode("utf-8")
     )
-    return _stable_repr_digest(snapshot)
+    hasher.update(b"\x00qualities\x00")
+    hasher.update(
+        b"none" if record.qualities is None else encode_int_sequence(record.qualities)
+    )
+    hasher.update(b"\x00trace\x00")
+    hasher.update(
+        b"none"
+        if record.trace_data is None
+        else record.trace_data.content_digest().encode("ascii")
+    )
+    hasher.update(b"\x00annotations\x00")
+    hasher.update(repr(_annotations_cache_snapshot(record.annotations)).encode("utf-8"))
+    return hasher.hexdigest()
 
 
 def _trim_result_cache_digest(trim_result: TrimResult) -> str:
@@ -440,25 +498,6 @@ def _trim_result_cache_digest(trim_result: TrimResult) -> str:
         trim_result.quality_bases_removed_right,
     )
     return _stable_repr_digest(snapshot)
-
-
-def _trace_data_cache_snapshot(
-    trace_data: TraceData | None,
-) -> tuple[str | None, tuple[int, ...], tuple[tuple[str, tuple[int, ...]], ...]] | None:
-    if trace_data is None:
-        return None
-
-    return (
-        trace_data.channel_order,
-        tuple(int(value) for value in trace_data.base_positions),
-        tuple(
-            (
-                channel_name,
-                tuple(int(value) for value in signal),
-            )
-            for channel_name, signal in sorted(trace_data.channels.items())
-        ),
-    )
 
 
 def _annotations_cache_snapshot(

@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+from array import array
+from collections.abc import Sequence
 from dataclasses import dataclass, field
+import hashlib
 from pathlib import Path
 from typing import Any, Literal
 
@@ -27,11 +30,46 @@ class SequenceUpload:
 
 @dataclass(slots=True)
 class TraceData:
-    """Chromatogram-level information for trace-based formats such as ABI."""
+    """Chromatogram-level information for trace-based formats such as ABI.
+
+    Trace arrays are treated as immutable once constructed: ``content_digest``
+    memoizes its result, so mutate a copy rather than the arrays in place.
+    """
 
     channels: dict[str, list[int]]
     base_positions: list[int] = field(default_factory=list)
     channel_order: str | None = None
+    _content_digest: str | None = field(
+        default=None,
+        init=False,
+        repr=False,
+        compare=False,
+    )
+
+    def content_digest(self) -> str:
+        """Return a memoized digest of the channel order, peaks, and signals."""
+        if self._content_digest is None:
+            hasher = hashlib.blake2b(digest_size=16)
+            hasher.update(repr(self.channel_order).encode("utf-8"))
+            hasher.update(b"\x00base_positions\x00")
+            hasher.update(encode_int_sequence(self.base_positions))
+            for channel_name in sorted(self.channels):
+                hasher.update(f"\x00{channel_name}\x00".encode("utf-8"))
+                hasher.update(encode_int_sequence(self.channels[channel_name]))
+            self._content_digest = hasher.hexdigest()
+        return self._content_digest
+
+
+def encode_int_sequence(values: Sequence[int]) -> bytes:
+    """Return a compact byte encoding of an integer sequence for hashing.
+
+    Packs values as signed 64-bit integers; anything that does not fit falls back
+    to a tagged ``repr`` so distinct inputs never share an encoding.
+    """
+    try:
+        return b"q" + array("q", values).tobytes()
+    except (OverflowError, TypeError):
+        return b"r" + repr(list(values)).encode("utf-8")
 
 
 @dataclass(slots=True)

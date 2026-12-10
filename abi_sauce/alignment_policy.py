@@ -91,29 +91,51 @@ def select_best_oriented_alignment(
         if allowed_strands is not None
         else ("forward", "reverse_complement")
     )
-
-    best_alignment: SelectedOrientedAlignment | None = None
-    for strand in candidate_strands:
-        oriented_sequence = (
+    oriented_sequences = {
+        strand: (
             display_query_sequence
             if strand == "forward"
             else reverse_complement_sequence(display_query_sequence)
         )
-        alignments = aligner.align(target_sequence, oriented_sequence)
-        if len(alignments) == 0:
+        for strand in candidate_strands
+    }
+
+    # Pick the strand from scores alone (no traceback), then build the alignment
+    # once. Earlier strands win ties, as before. ``next(iter(...))`` takes the
+    # first optimal alignment without ``len()``, which would count every
+    # co-optimal path.
+    ranked_strands = _strands_by_descending_score(
+        candidate_strands,
+        scores={
+            strand: float(aligner.score(target_sequence, oriented_sequences[strand]))
+            for strand in candidate_strands
+        },
+    )
+    for strand in ranked_strands:
+        alignment = next(
+            iter(aligner.align(target_sequence, oriented_sequences[strand])),
+            None,
+        )
+        if alignment is None:
             continue
-        alignment = alignments[0]
-        candidate = SelectedOrientedAlignment(
+        return SelectedOrientedAlignment(
             strand=strand,
-            sequence=oriented_sequence,
+            sequence=oriented_sequences[strand],
             qualities=oriented_qualities(display_query_qualities, strand=strand),
             alignment=alignment,
             score=float(alignment.score),
         )
-        if best_alignment is None or candidate.score > best_alignment.score:
-            best_alignment = candidate
 
-    return best_alignment
+    return None
+
+
+def _strands_by_descending_score(
+    strands: tuple[AlignmentStrand, ...],
+    *,
+    scores: dict[AlignmentStrand, float],
+) -> tuple[AlignmentStrand, ...]:
+    """Order strands by score, keeping the original order among ties."""
+    return tuple(sorted(strands, key=lambda strand: -scores[strand]))
 
 
 def alignment_overlap_metrics(

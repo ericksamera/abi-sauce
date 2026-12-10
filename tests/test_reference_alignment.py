@@ -181,3 +181,87 @@ def test_alignment_events_use_display_trace_coordinates_for_reverse_complement_s
     assert event_rows[0]["type"] == "mismatch"
     assert event_rows[0]["query_pos"] == 5
     assert event_rows[0]["trace_x"] == 94
+
+
+def _scan_flanking_qualities(qualities, query_indices, column):
+    """Reference oracle: the original per-column scan, kept to pin behaviour."""
+    current = query_indices[column]
+    if current >= 0:
+        left = qualities[current - 1] if current - 1 >= 0 else None
+        right = qualities[current + 1] if current + 1 < len(qualities) else None
+        return left, right
+    previous = next(
+        (query_indices[i] for i in range(column - 1, -1, -1) if query_indices[i] >= 0),
+        None,
+    )
+    following = next(
+        (
+            query_indices[i]
+            for i in range(column + 1, len(query_indices))
+            if query_indices[i] >= 0
+        ),
+        None,
+    )
+    return (
+        None if previous is None else qualities[previous],
+        None if following is None else qualities[following],
+    )
+
+
+def _scan_context_index(indices, column):
+    if indices[column] >= 0:
+        return indices[column]
+    for i in range(column + 1, len(indices)):
+        if indices[i] >= 0:
+            return indices[i]
+    for i in range(column - 1, -1, -1):
+        if indices[i] >= 0:
+            return indices[i]
+    return None
+
+
+def test_alignment_events_flanks_and_context_match_column_scan() -> None:
+    # Reference overhangs on both sides plus an internal insertion and deletion,
+    # so gap columns occur at the ends and in the middle of the alignment.
+    reference = "TTTTTTGGACGTACGTTAGCATGCCAGTAAAAAA"
+    read = "GGACGTACGTCTAGCATGCAGTA"
+    qualities = list(range(10, 10 + len(read)))
+    raw_record = make_record(name="gappy", sequence=read, qualities=qualities)
+    trim_result = trim_sequence_record(raw_record, TrimConfig())
+
+    result = align_trimmed_read_to_reference(
+        raw_record=raw_record,
+        trim_result=trim_result,
+        reference_text=reference,
+        strand_policy="forward",
+        context_window=3,
+    )
+
+    target_indices = [-1 if char == "-" else 0 for char in result.aligned_reference]
+    query_indices = [-1 if char == "-" else 0 for char in result.aligned_query]
+    next_target = next_query = 0
+    for column, (ref_char, query_char) in enumerate(
+        zip(result.aligned_reference, result.aligned_query, strict=True)
+    ):
+        if ref_char != "-":
+            target_indices[column] = next_target
+            next_target += 1
+        if query_char != "-":
+            query_indices[column] = next_query
+            next_query += 1
+
+    reference_sequence = reference
+    assert any(event.event_type == "deletion" for event in result.events)
+    assert any(event.event_type == "insertion" for event in result.events)
+    for event in result.events:
+        column = event.column_index - 1
+        assert (event.flank_q_left, event.flank_q_right) == _scan_flanking_qualities(
+            qualities, query_indices, column
+        )
+        ref_index = _scan_context_index(target_indices, column)
+        query_index = _scan_context_index(query_indices, column)
+        assert (
+            event.context_ref
+            == reference_sequence[max(ref_index - 3, 0) : ref_index + 4]
+        )
+        assert event.context_query == read[max(query_index - 3, 0) : query_index + 4]

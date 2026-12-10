@@ -5,6 +5,7 @@ from typing import Final
 
 import plotly.graph_objects as go
 
+from abi_sauce.plotly_payload import trace_dict
 from abi_sauce.reference_alignment_multi_trace import (
     ReferenceMultiAlignmentTraceCell,
     ReferenceMultiAlignmentTraceChannelSegment,
@@ -252,7 +253,8 @@ def _add_reference_band(
         name="Reference background",
     )
     figure.add_trace(
-        go.Scattergl(
+        trace_dict(
+            "scattergl",
             x=[
                 _column_center(column.column_index, cell_width=view.cell_width)
                 for column in view.columns
@@ -267,7 +269,8 @@ def _add_reference_band(
         )
     )
     figure.add_trace(
-        go.Scattergl(
+        trace_dict(
+            "scattergl",
             x=[
                 _column_center(column.column_index, cell_width=view.cell_width)
                 for column in view.columns
@@ -317,7 +320,8 @@ def _add_consensus_band(
         name="Consensus background",
     )
     figure.add_trace(
-        go.Scattergl(
+        trace_dict(
+            "scattergl",
             x=[
                 _column_center(column.column_index, cell_width=view.cell_width)
                 for column in view.columns
@@ -332,7 +336,8 @@ def _add_consensus_band(
         )
     )
     figure.add_trace(
-        go.Scattergl(
+        trace_dict(
+            "scattergl",
             x=[
                 _column_center(column.column_index, cell_width=view.cell_width)
                 for column in view.columns
@@ -403,7 +408,8 @@ def _add_background_bars(
     if not x_values:
         return
     figure.add_trace(
-        go.Bar(
+        trace_dict(
+            "bar",
             x=x_values,
             y=[height] * len(x_values),
             base=[y_base] * len(x_values),
@@ -448,7 +454,8 @@ def _add_row_channel_segments(
         if not x_values:
             continue
         figure.add_trace(
-            go.Scattergl(
+            trace_dict(
+                "scattergl",
                 x=x_values,
                 y=y_values,
                 mode="lines",
@@ -476,7 +483,8 @@ def _add_row_base_labels(
 ) -> None:
     text_y = row.y_top + y_offset - 0.35
     figure.add_trace(
-        go.Scattergl(
+        trace_dict(
+            "scattergl",
             x=[cell.cell_center for cell in row.cells],
             y=[text_y] * len(row.cells),
             text=[cell.query_base for cell in row.cells],
@@ -509,7 +517,8 @@ def _add_row_hover_markers(
     y_offset: float,
 ) -> None:
     figure.add_trace(
-        go.Scattergl(
+        trace_dict(
+            "scattergl",
             x=[cell.cell_center for cell in row.cells],
             y=[_row_midpoint(row, y_offset=y_offset)] * len(row.cells),
             mode="markers",

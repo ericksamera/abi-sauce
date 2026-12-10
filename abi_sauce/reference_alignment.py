@@ -175,8 +175,14 @@ def _extract_alignment_details(
     int | None,
     int | None,
 ]:
-    target_indices = alignment.indices[0]
-    query_indices = alignment.indices[1]
+    target_indices = [int(value) for value in alignment.indices[0]]
+    query_indices = [int(value) for value in alignment.indices[1]]
+    # Nearest non-gap neighbours per column, precomputed in O(n). Scanning per gap
+    # column was O(n^2) across long terminal overhangs.
+    previous_target_indices, next_target_indices = _nearest_non_gap_indices(
+        target_indices
+    )
+    previous_query_indices, next_query_indices = _nearest_non_gap_indices(query_indices)
 
     aligned_reference_chars: list[str] = []
     aligned_query_chars: list[str] = []
@@ -245,8 +251,9 @@ def _extract_alignment_details(
         )
         flank_q_left, flank_q_right = _flanking_qualities_for_column(
             oriented_query_qualities,
-            query_indices,
-            column_index=column_index - 1,
+            current_index=resolved_query_index,
+            previous_index=previous_query_indices[column_index - 1],
+            next_index=next_query_indices[column_index - 1],
         )
         trace_x = trace_position_for_oriented_query_index(
             raw_record=raw_record,
@@ -258,12 +265,20 @@ def _extract_alignment_details(
         )
         context_ref = _context_window(
             reference_sequence,
-            _context_index_for_column(target_indices, column_index - 1),
+            _context_index_for_column(
+                current_index=resolved_target_index,
+                previous_index=previous_target_indices[column_index - 1],
+                next_index=next_target_indices[column_index - 1],
+            ),
             window=context_window,
         )
         context_query = _context_window(
             oriented_query_sequence,
-            _context_index_for_column(query_indices, column_index - 1),
+            _context_index_for_column(
+                current_index=resolved_query_index,
+                previous_index=previous_query_indices[column_index - 1],
+                next_index=next_query_indices[column_index - 1],
+            ),
             window=context_window,
         )
 
@@ -333,16 +348,37 @@ def _extract_alignment_details(
     )
 
 
+def _nearest_non_gap_indices(
+    indices: list[int],
+) -> tuple[list[int | None], list[int | None]]:
+    """Return, per column, the nearest non-gap index strictly before and after it."""
+    previous_indices: list[int | None] = []
+    last_seen: int | None = None
+    for value in indices:
+        previous_indices.append(last_seen)
+        if value >= 0:
+            last_seen = value
+
+    next_indices: list[int | None] = [None] * len(indices)
+    next_seen: int | None = None
+    for position in range(len(indices) - 1, -1, -1):
+        next_indices[position] = next_seen
+        if indices[position] >= 0:
+            next_seen = indices[position]
+
+    return previous_indices, next_indices
+
+
 def _flanking_qualities_for_column(
     qualities: list[int] | None,
-    indices,
     *,
-    column_index: int,
+    current_index: int,
+    previous_index: int | None,
+    next_index: int | None,
 ) -> tuple[int | None, int | None]:
     if qualities is None:
         return (None, None)
 
-    current_index = int(indices[column_index])
     if current_index >= 0:
         left = qualities[current_index - 1] if current_index - 1 >= 0 else None
         right = (
@@ -353,41 +389,23 @@ def _flanking_qualities_for_column(
             None if right is None else int(right),
         )
 
-    previous_index = None
-    for scan_index in range(column_index - 1, -1, -1):
-        value = int(indices[scan_index])
-        if value >= 0:
-            previous_index = value
-            break
-
-    next_index = None
-    for scan_index in range(column_index + 1, len(indices)):
-        value = int(indices[scan_index])
-        if value >= 0:
-            next_index = value
-            break
-
     left = None if previous_index is None else int(qualities[previous_index])
     right = None if next_index is None else int(qualities[next_index])
     return (left, right)
 
 
-def _context_index_for_column(indices, column_index: int) -> int | None:
-    current_index = int(indices[column_index])
+def _context_index_for_column(
+    *,
+    current_index: int,
+    previous_index: int | None,
+    next_index: int | None,
+) -> int | None:
+    """Return the column's own index, else the next non-gap, else the previous."""
     if current_index >= 0:
         return current_index
-
-    for scan_index in range(column_index + 1, len(indices)):
-        value = int(indices[scan_index])
-        if value >= 0:
-            return value
-
-    for scan_index in range(column_index - 1, -1, -1):
-        value = int(indices[scan_index])
-        if value >= 0:
-            return value
-
-    return None
+    if next_index is not None:
+        return next_index
+    return previous_index
 
 
 def _context_window(sequence: str, index: int | None, *, window: int) -> str:

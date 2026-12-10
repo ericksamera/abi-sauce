@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, Protocol, cast
 
+import plotly.graph_objects as go
 import streamlit as st
 
 from abi_sauce.alignment_state import (
@@ -47,12 +48,13 @@ from abi_sauce.reference_library_state import (
     list_stored_references,
     store_reference,
 )
-from abi_sauce.services.alignment_compute import (
-    ComputedAlignment,
-    compute_saved_alignments,
-)
+from abi_sauce.services.alignment_compute import ComputedAlignment
+from abi_sauce.services.batch_trim import PreparedBatch
 from abi_sauce.streamlit_cache import (
+    build_cached_figure,
+    build_prepared_batch_cache_key,
     build_selected_assembly_trace_view,
+    compute_saved_alignment_for_definition,
     prepare_batch_for_trim_state,
 )
 from abi_sauce.trim_state import build_record_annotations
@@ -648,6 +650,7 @@ def _render_pairwise_result(
 def _render_reference_single_result(
     *,
     computed_alignment: ComputedAlignment,
+    prepared_batch: PreparedBatch,
     theme_type: str,
 ) -> None:
     reference_alignment = computed_alignment.reference_alignment
@@ -683,26 +686,42 @@ def _render_reference_single_result(
             else None
         )
         st.subheader("Aligned electropherogram view")
-        aligned_trace_figure = build_reference_alignment_trace_figure(
-            trace_view,
-            theme_type=theme_type,
-            selected_column_index=resolved_selected_column_index,
-        )
-        if resolved_selected_column_index is not None:
-            aligned_trace_figure.update_xaxes(
-                range=_centered_alignment_x_range(
-                    alignment_length=trace_view.alignment_length,
-                    cell_width=trace_view.cell_width,
-                    center_column_index=resolved_selected_column_index,
-                )
+
+        def _build_reference_single_figure() -> go.Figure:
+            figure = build_reference_alignment_trace_figure(
+                trace_view,
+                theme_type=theme_type,
+                selected_column_index=resolved_selected_column_index,
             )
-        aligned_trace_figure.update_layout(
-            height=max(
-                _ALIGNED_TRACE_MIN_HEIGHT_PX,
-                _ALIGNED_TRACE_BASE_HEIGHT_PX
-                + (len(trace_view.rows) * _ALIGNED_TRACE_ROW_HEIGHT_PX),
+            if resolved_selected_column_index is not None:
+                figure.update_xaxes(
+                    range=_centered_alignment_x_range(
+                        alignment_length=trace_view.alignment_length,
+                        cell_width=trace_view.cell_width,
+                        center_column_index=resolved_selected_column_index,
+                    )
+                )
+            figure.update_layout(
+                height=max(
+                    _ALIGNED_TRACE_MIN_HEIGHT_PX,
+                    _ALIGNED_TRACE_BASE_HEIGHT_PX
+                    + (len(trace_view.rows) * _ALIGNED_TRACE_ROW_HEIGHT_PX),
+                ),
+                margin={"l": 24, "r": 24, "t": 24, "b": 56},
+            )
+            return figure
+
+        # The figure is a pure function of (batch, definition, theme, selection);
+        # reuse it across reruns instead of rebuilding thousands of columns.
+        aligned_trace_figure = build_cached_figure(
+            figure_key=(
+                "reference_single",
+                build_prepared_batch_cache_key(prepared_batch),
+                computed_alignment.definition,
+                theme_type,
+                resolved_selected_column_index,
             ),
-            margin={"l": 24, "r": 24, "t": 24, "b": 56},
+            build=_build_reference_single_figure,
         )
         st.plotly_chart(
             aligned_trace_figure,
@@ -767,6 +786,7 @@ def _render_reference_single_result(
 def _render_reference_multi_result(
     *,
     computed_alignment: ComputedAlignment,
+    prepared_batch: PreparedBatch,
     theme_type: str,
 ) -> None:
     reference_multi_alignment = computed_alignment.reference_multi_alignment
@@ -793,18 +813,33 @@ def _render_reference_multi_result(
     trace_view = reference_multi_alignment.trace_view
     if trace_view is not None:
         st.subheader("Aligned electropherogram view")
-        aligned_trace_figure = build_reference_multi_alignment_trace_figure(
-            trace_view,
-            theme_type=theme_type,
-            selected_column_index=None,
-        )
-        aligned_trace_figure.update_layout(
-            height=max(
-                _ALIGNED_TRACE_MIN_HEIGHT_PX,
-                _ALIGNED_TRACE_BASE_HEIGHT_PX
-                + (len(trace_view.rows) * _ALIGNED_TRACE_ROW_HEIGHT_PX),
+
+        def _build_reference_multi_figure() -> go.Figure:
+            figure = build_reference_multi_alignment_trace_figure(
+                trace_view,
+                theme_type=theme_type,
+                selected_column_index=None,
+            )
+            figure.update_layout(
+                height=max(
+                    _ALIGNED_TRACE_MIN_HEIGHT_PX,
+                    _ALIGNED_TRACE_BASE_HEIGHT_PX
+                    + (len(trace_view.rows) * _ALIGNED_TRACE_ROW_HEIGHT_PX),
+                ),
+                margin={"l": 24, "r": 24, "t": 24, "b": 56},
+            )
+            return figure
+
+        # The figure is a pure function of (batch, definition, theme); reuse it
+        # across reruns instead of rebuilding every reference column.
+        aligned_trace_figure = build_cached_figure(
+            figure_key=(
+                "reference_multi",
+                build_prepared_batch_cache_key(prepared_batch),
+                computed_alignment.definition,
+                theme_type,
             ),
-            margin={"l": 24, "r": 24, "t": 24, "b": 56},
+            build=_build_reference_multi_figure,
         )
         st.plotly_chart(
             aligned_trace_figure,
@@ -1327,10 +1362,6 @@ prepared_batch = prepare_batch_for_trim_state(
     parsed_batch,
     get_batch_trim_state(st.session_state),
 )
-computed_alignments = compute_saved_alignments(
-    prepared_batch,
-    tuple(alignment_definitions_by_id.values()),
-)
 
 selected_alignment_id = alignment_state.selected_alignment_id
 select_options: list[str] = list(alignment_definitions_by_id)
@@ -1386,7 +1417,11 @@ with delete_col:
     if st.button("Delete", use_container_width=True):
         _delete_alignment_dialog(selected_definition)
 
-selected_computed_alignment = computed_alignments[selected_definition.alignment_id]
+# Only the selected alignment is rendered, so only it is computed (and cached).
+selected_computed_alignment = compute_saved_alignment_for_definition(
+    prepared_batch,
+    selected_definition,
+)
 
 status_message = selected_computed_alignment.status_reason
 if selected_computed_alignment.status == "ok":
@@ -1421,11 +1456,13 @@ if selected_definition.engine_kind == "pairwise":
 elif selected_definition.engine_kind == "reference_single":
     _render_reference_single_result(
         computed_alignment=selected_computed_alignment,
+        prepared_batch=prepared_batch,
         theme_type=theme_type,
     )
 elif selected_definition.engine_kind == "reference_multi":
     _render_reference_multi_result(
         computed_alignment=selected_computed_alignment,
+        prepared_batch=prepared_batch,
         theme_type=theme_type,
     )
 else:

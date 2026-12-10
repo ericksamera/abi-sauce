@@ -12,6 +12,7 @@ from abi_sauce.assembly_trace import (
     AssemblyTraceRow,
     AssemblyTraceView,
 )
+from abi_sauce.plotly_payload import trace_dict
 
 
 @dataclass(frozen=True, slots=True)
@@ -219,7 +220,8 @@ def _add_consensus_band(
     )
 
     figure.add_trace(
-        go.Scattergl(
+        trace_dict(
+            "scattergl",
             x=[
                 _column_center(column.column_index, cell_width=view.cell_width)
                 for column in view.columns
@@ -234,7 +236,8 @@ def _add_consensus_band(
         )
     )
     figure.add_trace(
-        go.Scattergl(
+        trace_dict(
+            "scattergl",
             x=[
                 _column_center(column.column_index, cell_width=view.cell_width)
                 for column in view.columns
@@ -296,7 +299,8 @@ def _add_background_bars(
         return
 
     figure.add_trace(
-        go.Bar(
+        trace_dict(
+            "bar",
             x=x_values,
             y=[height] * len(x_values),
             base=[y_base] * len(x_values),
@@ -353,7 +357,8 @@ def _add_row_channel_segments(
             theme=theme,
         )
         figure.add_trace(
-            go.Scattergl(
+            trace_dict(
+                "scattergl",
                 x=x_values,
                 y=y_values,
                 mode="lines",
@@ -373,7 +378,8 @@ def _add_row_base_labels(
 ) -> None:
     text_y = row.y_top - 0.35
     figure.add_trace(
-        go.Scattergl(
+        trace_dict(
+            "scattergl",
             x=[cell.cell_center for cell in row.cells],
             y=[text_y] * len(row.cells),
             text=[cell.base for cell in row.cells],
@@ -405,7 +411,8 @@ def _add_row_hover_markers(
     row: AssemblyTraceRow,
 ) -> None:
     figure.add_trace(
-        go.Scattergl(
+        trace_dict(
+            "scattergl",
             x=[cell.cell_center for cell in row.cells],
             y=[_row_midpoint(row)] * len(row.cells),
             mode="markers",
