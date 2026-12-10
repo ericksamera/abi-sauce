@@ -283,7 +283,15 @@ def _manifest_entry(computed_assembly: ComputedAssembly) -> dict[str, object]:
             "min_overlap_length": definition.config.min_overlap_length,
             "min_percent_identity": definition.config.min_percent_identity,
             "min_consensus_quality": definition.config.min_consensus_quality,
+            "identity_min_quality": definition.config.identity_min_quality,
+            "consensus_trim_run": definition.config.consensus_trim_run,
+            "consensus_trim_quality": definition.config.consensus_trim_quality,
+            "consensus_trim_single_read": (
+                definition.config.consensus_trim_single_read
+            ),
         },
+        "reverse_complement": definition.reverse_complement,
+        "consensus_trimmed_bases": list(computed_assembly.trimmed_bases),
         "consensus_record_name": (
             None
             if computed_assembly.consensus_record is None

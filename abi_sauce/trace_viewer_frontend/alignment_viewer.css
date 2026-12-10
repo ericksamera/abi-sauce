@@ -430,3 +430,7 @@
 .abi-av-matrix td.abi-av-matrix-protein {
   cursor: default;
 }
+
+.abi-av-trimmed-note {
+  margin: 8px 0 6px;
+}

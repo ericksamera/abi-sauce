@@ -31,6 +31,17 @@ class AssemblyConfig:
     # Assemblies: the consensus says N where its quality (the winning base's
     # summed read qualities less the runner-up's) is below this; 0 never.
     min_consensus_quality: int = 20
+    # Assemblies: identity of an overlap counts only columns where both reads'
+    # bases are at least this good (0: every column), so low-quality tails don't
+    # count against a join. With fewer than IDENTITY_MIN_GOOD_COLUMNS such
+    # columns, every column counts.
+    identity_min_quality: int = 0
+    # Assemblies: trim the consensus ends until this many bases in a row reach
+    # consensus_trim_quality (0: no trimming); with consensus_trim_single_read,
+    # those bases must also be covered by two reads or more.
+    consensus_trim_run: int = 20
+    consensus_trim_quality: int = 20
+    consensus_trim_single_read: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,6 +109,7 @@ class AssemblyResult:
     conflicts: tuple[AssemblyConflict, ...] = ()
     # One per base of consensus_sequence.
     consensus_qualities: tuple[int, ...] = ()
+    consensus_depths: tuple[int, ...] = ()
 
     @property
     def conflict_count(self) -> int:
@@ -170,6 +182,7 @@ class MultiAssemblyResult:
     ambiguous_column_count: int = 0
     # One per base of consensus_sequence.
     consensus_qualities: tuple[int, ...] = ()
+    consensus_depths: tuple[int, ...] = ()
 
     @property
     def conflict_count(self) -> int:

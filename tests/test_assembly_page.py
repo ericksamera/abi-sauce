@@ -303,3 +303,81 @@ def test_new_assemblies_can_be_made_reverse_complemented() -> None:
     definitions = read_assembly_session_state(app.session_state).assemblies_by_id
     assert definitions
     assert all(definition.reverse_complement for definition in definitions.values())
+
+
+def test_new_assemblies_join_on_good_bases_and_trim_their_consensus_ends() -> None:
+    app = _assembly_app()
+    app.run()  # the dialog opens by itself
+    assert not app.exception
+    assert app.number_input(key="assembly.dialog.new.overlap").value == 30
+    assert app.number_input(key="assembly.dialog.new.identity").value == 80.0
+    assert app.checkbox(key="assembly.dialog.new.identity_good_only").value
+    assert app.number_input(key="assembly.dialog.new.identity_min_quality").value == 20
+    assert app.checkbox(key="assembly.dialog.new.trim_ends").value
+    assert app.number_input(key="assembly.dialog.new.trim_run").value == 20
+    assert app.number_input(key="assembly.dialog.new.trim_quality").value == 20
+    assert not app.checkbox(key="assembly.dialog.new.trim_single_read").value
+    # "No trimming" is a tip, not the default.
+    assert app.radio(key="assembly.dialog.new.trim_mode").value != "none"
+    captions = " ".join(str(caption.value) for caption in app.caption)
+    assert "**No trimming** usually gets the most sequence through" in captions
+
+    app.checkbox(key="assembly.dialog.new.trim_single_read").check().run()
+    [create] = [button for button in app.button if button.label.startswith("Create")]
+    create.click().run()
+    assert not app.exception
+    definitions = read_assembly_session_state(app.session_state).assemblies_by_id
+    configs = {definition.config for definition in definitions.values()}
+    assert configs == {
+        AssemblyConfig(
+            min_overlap_length=30,
+            min_percent_identity=80.0,
+            identity_min_quality=20,
+            consensus_trim_single_read=True,
+        )
+    }
+
+
+def test_the_trimmed_consensus_ends_can_be_hidden_or_downloaded() -> None:
+    app = _assembly_app()
+    app.session_state["abi_sauce.assembly.auto_prompted_signature"] = "skip"
+    app.run()
+    # EM7_F covers template 0-400 and EM7_R 60-500: trimmed to what both cover.
+    create_assembly_definition(
+        app.session_state,
+        name="EM7",
+        source_filenames=(
+            "G1_EM7_F_20211013_183749.ab1",
+            "H1_EM7_R_20211013_183750.ab1",
+        ),
+        config=AssemblyConfig(consensus_trim_single_read=True),
+        engine_kind="pairwise",
+    )
+    app.run()
+    assert not app.exception
+    [status] = [str(item.value) for item in app.success if "joined" in str(item.value)]
+    assert "consensus 340 bp kept (positions 61–400)" in status
+    assert "60 at the start and 100 at the end trimmed" in status
+    captions = " ".join(str(caption.value) for caption in app.caption)
+    assert "starts at position 61" in captions
+
+    shown = _component_payload(app, "abi_sauce_alignment_viewer")
+    assert shown["kept"] is not None
+    assert shown["position_offset"] == 0
+    # The reads' disagreement at template 120-121 is in the kept part.
+    assert len(shown["disagreements"]) == 1
+
+    [fasta] = [block for block in app.code if str(block.value).startswith(">EM7")]
+    assert len(str(fasta.value).splitlines()[1]) == 340
+    app.checkbox(key="assembly.downloads.include_trimmed_ends").check().run()
+    [fasta] = [block for block in app.code if str(block.value).startswith(">EM7")]
+    assert len(str(fasta.value).splitlines()[1]) == 500
+
+    app.toggle(key="assembly.show_trimmed_ends").set_value(False).run()
+    assert not app.exception
+    cropped = _component_payload(app, "abi_sauce_alignment_viewer")
+    assert cropped["position_offset"] == 60
+    assert cropped["length"] < shown["length"]
+    assert cropped["consensus"].replace("-", "") == (
+        shown["consensus"].replace("-", "").replace(" ", "")[60:400]
+    )

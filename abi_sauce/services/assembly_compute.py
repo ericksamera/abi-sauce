@@ -8,11 +8,13 @@ from abi_sauce.assembly_exports import (
     consensus_record_from_multi_result,
     consensus_record_from_result,
     reverse_complement_consensus,
+    trim_consensus,
 )
 from abi_sauce.assembly_multi import assemble_trimmed_multi
 from abi_sauce.assembly_pairwise import assemble_trimmed_pair
 from abi_sauce.assembly_state import AssemblyDefinition
 from abi_sauce.assembly_types import AssemblyComputationResult, MultiAssemblyResult
+from abi_sauce.consensus_calling import kept_range
 from abi_sauce.models import SequenceRecord
 from abi_sauce.services.batch_trim import PreparedBatch
 
@@ -37,6 +39,29 @@ class ComputedAssembly:
     # Shown and exported reverse-complemented relative to how the engine built
     # it (see ``assembly_is_flipped``); the consensus record already is.
     flipped: bool = False
+    # The consensus kept once its ends are trimmed, [start, end) in the
+    # engine's consensus (before any flip); None when nothing is trimmed.
+    kept: tuple[int, int] | None = None
+    # The whole consensus, trimmed ends included (flipped like the record).
+    full_consensus_record: SequenceRecord | None = None
+
+    @property
+    def trimmed_bases(self) -> tuple[int, int]:
+        """Bases trimmed from the start and the end, as shown."""
+        if self.kept is None or self.full_consensus_record is None:
+            return 0, 0
+        length = len(self.full_consensus_record.sequence)
+        start, end = self.kept[0], length - self.kept[1]
+        return (end, start) if self.flipped else (start, end)
+
+    @property
+    def kept_positions(self) -> tuple[int, int] | None:
+        """1-based first and last positions of the kept consensus, as shown."""
+        if self.kept is None or self.full_consensus_record is None:
+            return None
+        length = len(self.full_consensus_record.sequence)
+        before, after = self.trimmed_bases
+        return before + 1, length - after
 
     @property
     def is_accepted(self) -> bool:
@@ -63,9 +88,13 @@ def compute_saved_assembly(
         )
 
     if definition.engine_kind == "pairwise":
-        return _oriented(_compute_saved_pairwise_assembly(prepared_batch, definition))
+        return _oriented(
+            _trimmed(_compute_saved_pairwise_assembly(prepared_batch, definition))
+        )
     if definition.engine_kind == "multi":
-        return _oriented(compute_saved_multi_assembly(prepared_batch, definition))
+        return _oriented(
+            _trimmed(compute_saved_multi_assembly(prepared_batch, definition))
+        )
 
     return ComputedAssembly(
         definition=definition,
@@ -103,16 +132,57 @@ def assembly_is_flipped(
     return built_reversed != definition.reverse_complement
 
 
+def consensus_kept_range(
+    computed: ComputedAssembly,
+) -> tuple[int, int] | None:
+    """The consensus kept once its ends are trimmed (see ``kept_range``)."""
+    result = computed.result
+    config = computed.definition.config
+    if result is None or not result.consensus_qualities:
+        return None
+    if len(result.consensus_qualities) != len(result.consensus_sequence):
+        return None
+    kept = kept_range(
+        result.consensus_qualities,
+        result.consensus_depths,
+        run=config.consensus_trim_run,
+        min_quality=config.consensus_trim_quality,
+        min_depth=2 if config.consensus_trim_single_read else 1,
+    )
+    if kept is None or kept == (0, len(result.consensus_sequence)):
+        return None
+    return kept
+
+
+def _trimmed(computed: ComputedAssembly) -> ComputedAssembly:
+    record = computed.consensus_record
+    if record is None:
+        return computed
+    kept = consensus_kept_range(computed)
+    if kept is None:
+        return replace(computed, full_consensus_record=record)
+    return replace(
+        computed,
+        kept=kept,
+        full_consensus_record=record,
+        consensus_record=trim_consensus(record, *kept),
+    )
+
+
 def _oriented(computed: ComputedAssembly) -> ComputedAssembly:
     flipped = assembly_is_flipped(computed.definition, computed.result)
     if not flipped:
         return computed
     record = computed.consensus_record
+    full = computed.full_consensus_record
     return replace(
         computed,
         flipped=True,
         consensus_record=(
             None if record is None else reverse_complement_consensus(record)
+        ),
+        full_consensus_record=(
+            None if full is None else reverse_complement_consensus(full)
         ),
     )
 

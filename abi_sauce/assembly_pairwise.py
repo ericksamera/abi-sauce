@@ -4,6 +4,7 @@ from Bio import Align
 
 from abi_sauce.alignment_policy import (
     build_semiglobal_aligner,
+    identity_percent,
     oriented_qualities,
     select_best_oriented_alignment,
 )
@@ -130,6 +131,7 @@ def assemble_trimmed_pair(
         chosen_right_orientation=best_right_alignment.strand,
         min_consensus_quality=resolved_config.min_consensus_quality,
         score=best_right_alignment.score,
+        identity_min_quality=resolved_config.identity_min_quality,
     )
 
     if result.overlap_length <= 0:
@@ -179,6 +181,7 @@ def _extract_assembly_result(
     chosen_right_orientation: AssemblyStrand,
     min_consensus_quality: int,
     score: float,
+    identity_min_quality: int = 0,
 ) -> AssemblyResult:
     target_indices = [int(index) for index in alignment.indices[0]]
     query_indices = [int(index) for index in alignment.indices[1]]
@@ -207,12 +210,15 @@ def _extract_assembly_result(
     match_line_chars: list[str] = []
     gapped_consensus_chars: list[str] = []
     consensus_qualities: list[int] = []
+    consensus_depths: list[int] = []
     columns: list[AssemblyColumn] = []
     conflicts: list[AssemblyConflict] = []
 
     overlap_length = 0
     match_count = 0
     mismatch_count = 0
+    good_length = 0
+    good_matches = 0
 
     for column_index, (
         resolved_target_index,
@@ -234,6 +240,7 @@ def _extract_assembly_result(
         gapped_consensus_chars.append(call.base)
         if call.base != "-":
             consensus_qualities.append(call.quality)
+            consensus_depths.append(call.depth)
 
         if left_base != "-" and right_base != "-":
             overlap_length += 1
@@ -243,6 +250,14 @@ def _extract_assembly_result(
             else:
                 mismatch_count += 1
                 match_line_chars.append(".")
+            if (
+                identity_min_quality > 0
+                and left_quality is not None
+                and right_quality is not None
+                and min(left_quality, right_quality) >= identity_min_quality
+            ):
+                good_length += 1
+                good_matches += left_base == right_base
         else:
             match_line_chars.append(" ")
 
@@ -288,7 +303,12 @@ def _extract_assembly_result(
         if call.resolution != "concordant":
             conflicts.append(_conflict_from_column(column))
 
-    percent_identity = (match_count / overlap_length) * 100.0 if overlap_length else 0.0
+    percent_identity = identity_percent(
+        match_count,
+        overlap_length,
+        good_matches=good_matches,
+        good_length=good_length,
+    )
 
     return AssemblyResult(
         left_source_filename=left_source_filename,
@@ -312,6 +332,7 @@ def _extract_assembly_result(
         columns=tuple(columns),
         conflicts=tuple(conflicts),
         consensus_qualities=tuple(consensus_qualities),
+        consensus_depths=tuple(consensus_depths),
     )
 
 
@@ -357,6 +378,7 @@ def _replace_result_acceptance(
         columns=result.columns,
         conflicts=result.conflicts,
         consensus_qualities=result.consensus_qualities,
+        consensus_depths=result.consensus_depths,
     )
 
 

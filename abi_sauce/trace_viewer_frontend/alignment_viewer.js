@@ -241,6 +241,7 @@ const TEMPLATE = `
     <button type="button" class="abi-tv-btn abi-av-more" aria-haspopup="menu" aria-label="Base menu for this column" title="Base menu (Shift+F10)" hidden>⋯</button>
   </div>
   <div class="abi-av-alleles" hidden></div>
+  <p class="abi-av-sub abi-av-trimmed-note" hidden></p>
   <div class="abi-av-tablewrap">
     <table class="abi-av-table abi-av-disagreements">
       <thead><tr><th scope="col">Position</th><th scope="col">Reference</th><th scope="col">Consensus</th><th scope="col">Reads</th><th scope="col">Feature</th><th scope="col">Effect</th><th scope="col">Call</th></tr></thead>
@@ -299,6 +300,7 @@ class AlignmentViewer {
     this.menu = $(".abi-av-menu");
     this.tableWrap = $(".abi-av-tablewrap");
     this.tableBody = $(".abi-av-disagreements tbody");
+    this.trimmedNote = $(".abi-av-trimmed-note");
     this.allelesEl = $(".abi-av-alleles");
     this.samplesEl = $(".abi-av-samples");
     this.samplesNote = $(".abi-av-samples-note");
@@ -451,6 +453,10 @@ class AlignmentViewer {
       ),
     ].sort((a, b) => a - b);
     this.disagreements = data.disagreements || [];
+    // An assembly's kept consensus, [first, last] columns, once its ends are
+    // trimmed; disagreements in the trimmed ends are only counted.
+    this.kept = Array.isArray(data.kept) ? data.kept : null;
+    this.trimmedDisagreements = data.trimmed_disagreements || 0;
     const featureById = new Map(this.features.map((f) => [f.id, f]));
     this.frameFeatures = ((data.frames && data.frames.features) || [])
       .map((entry) => ({ ...entry, feature: featureById.get(entry.feature) }))
@@ -561,7 +567,9 @@ class AlignmentViewer {
         }
       }
     } else {
-      let position = 0;
+      // Consensus positions count the whole consensus, so a view cropped to
+      // its kept part starts after the bases trimmed before it.
+      let position = data.position_offset || 0;
       for (let column = 0; column < data.length; column += 1) {
         const base = data.consensus[column];
         if (base !== " " && base !== "-") {
@@ -625,6 +633,8 @@ class AlignmentViewer {
       cover2: dark ? "rgba(34, 197, 94, 0.45)" : "rgba(22, 163, 74, 0.4)",
       cover1: dark ? "rgba(234, 179, 8, 0.45)" : "rgba(202, 138, 4, 0.4)",
       weak: dark ? "rgba(234, 179, 8, 0.24)" : "rgba(202, 138, 4, 0.18)",
+      trimmed: dark ? "rgba(14, 17, 23, 0.62)" : "rgba(255, 255, 255, 0.64)",
+      keptEdge: dark ? "#fbbf24" : "#d97706",
       font: getComputedStyle(this.root).fontFamily,
       codeFont,
     };
@@ -949,9 +959,29 @@ class AlignmentViewer {
         codeSize,
       );
     });
+    this.drawTrimmedEnds(ctx, tops.consensus, tops.height, first, last);
     ctx.restore();
 
     this.drawGutter(ctx, tops);
+  }
+
+  // Consensus ends trimmed off: greyed over the consensus and reads, with the
+  // kept consensus's edges marked.
+  drawTrimmedEnds(ctx, top, bottom, first, last) {
+    if (!this.kept) return;
+    const p = this.palette;
+    const cw = this.colWidth();
+    const [keepFrom, keepTo] = this.kept;
+    ctx.fillStyle = p.trimmed;
+    for (const [a, b] of [
+      [first, Math.min(last, keepFrom - 1)],
+      [Math.max(first, keepTo + 1), last],
+    ])
+      if (b >= a) ctx.fillRect(this.x(a), top, (b - a + 1) * cw, bottom - top);
+    ctx.fillStyle = p.keptEdge;
+    for (const edge of [keepFrom, keepTo + 1])
+      if (edge >= first && edge <= last + 1)
+        ctx.fillRect(this.x(edge) - 1, top, 2, bottom - top);
   }
 
   drawRuler(ctx, top, first, last) {
@@ -1553,6 +1583,26 @@ class AlignmentViewer {
       }
     });
 
+    if (this.kept) {
+      // The consensus ends trimmed off, greyed; the kept part's edges marked.
+      const [keepFrom, keepTo] = this.kept;
+      const top = tops.coverage;
+      const bottom = tops.height;
+      ctx.fillStyle = p.trimmed;
+      if (keepFrom > 0)
+        ctx.fillRect(wx(0), top, wx(keepFrom) - wx(0), bottom - top);
+      if (keepTo < length - 1)
+        ctx.fillRect(
+          wx(keepTo + 1),
+          top,
+          wx(length) - wx(keepTo + 1),
+          bottom - top,
+        );
+      ctx.fillStyle = p.keptEdge;
+      ctx.fillRect(wx(keepFrom) - 1, top, 2, bottom - top);
+      ctx.fillRect(wx(keepTo + 1) - 1, top, 2, bottom - top);
+    }
+
     const current = this.disagreements[this.current];
     if (current) {
       ctx.fillStyle = p.text;
@@ -1659,6 +1709,16 @@ class AlignmentViewer {
         Math.max(2, (item.end - item.start + 1) * scale),
         height - 4,
       );
+    }
+    if (this.kept) {
+      const [keepFrom, keepTo] = this.kept;
+      ctx.fillStyle = p.trimmed;
+      if (keepFrom > 0) ctx.fillRect(0, 0, ox(keepFrom), height);
+      if (keepTo < length - 1)
+        ctx.fillRect(ox(keepTo + 1), 0, width - ox(keepTo + 1), height);
+      ctx.fillStyle = p.keptEdge;
+      ctx.fillRect(ox(keepFrom) - 1, 0, 2, height);
+      ctx.fillRect(ox(keepTo + 1) - 1, 0, 2, height);
     }
     // The part shown below.
     const visible = this.visibleColumns();
@@ -1919,14 +1979,21 @@ class AlignmentViewer {
         "abi-av-empty",
         this.reference
           ? "The reads agree with the reference everywhere they cover it."
-          : this.rows.length === 2
-            ? "The two reads agree everywhere they overlap."
-            : "The reads agree everywhere they overlap.",
+          : this.kept || this.trimmedDisagreements
+            ? "The reads agree everywhere in the kept consensus."
+            : this.rows.length === 2
+              ? "The two reads agree everywhere they overlap."
+              : "The reads agree everywhere they overlap.",
       );
       td.colSpan = 7;
       tr.appendChild(td);
       rows.push(tr);
     }
+    const trimmed = this.trimmedDisagreements;
+    this.trimmedNote.hidden = !trimmed;
+    this.trimmedNote.textContent = trimmed
+      ? `${fmt(trimmed)} more disagreement${trimmed === 1 ? "" : "s"} in the trimmed ends of the consensus, not listed.`
+      : "";
     this.tableBody.replaceChildren(...rows);
     this.markTable();
   }

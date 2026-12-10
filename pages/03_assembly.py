@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from typing import cast
@@ -10,6 +11,7 @@ from urllib.parse import quote
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
+from streamlit.delta_generator import DeltaGenerator
 
 from abi_sauce.alignment_planning import suggest_base_name
 from abi_sauce.alignment_viewer_actions import apply_open_read, apply_trim_read
@@ -103,12 +105,12 @@ _NEW_SUGGESTION_KEY = "assembly.new_assembly.name_suggestion"
 
 _EDIT_NAME_WIDGET_KEY_PREFIX = "assembly.dialog.edit.name"
 _EDIT_READS_WIDGET_KEY_PREFIX = "assembly.dialog.edit.reads"
-_EDIT_MIN_OVERLAP_WIDGET_KEY_PREFIX = "assembly.dialog.edit.min_overlap"
-_EDIT_MIN_IDENTITY_WIDGET_KEY_PREFIX = "assembly.dialog.edit.min_identity"
-_EDIT_MIN_CONSENSUS_Q_WIDGET_KEY_PREFIX = "assembly.dialog.edit.min_consensus_quality"
+_EDIT_PREFIX = "assembly.dialog.edit."
 _EDIT_REVERSE_COMPLEMENT_WIDGET_KEY_PREFIX = "assembly.dialog.edit.reverse_complement"
 
 _CLASSIC_CHART_KEY = "assembly.classic_chart"
+_SHOW_TRIMMED_ENDS_KEY = "assembly.show_trimmed_ends"
+_INCLUDE_TRIMMED_ENDS_KEY = "assembly.downloads.include_trimmed_ends"
 _REVERSE_COMPLEMENT_KEY_PREFIX = "assembly.reverse_complement"
 _VIEWER_KEY_PREFIX = "assembly.viewer"
 _OPEN_READ_REQUEST_KEY = "assembly.open_read_request"
@@ -123,8 +125,34 @@ _CONSENSUS_QUALITY_HELP = (
 )
 _CONSENSUS_CAPTION = (
     "The consensus weighs each read by its quality: low-quality bases count for "
-    "little, and a single read's extra base is outvoted by the reads around it."
+    "little, and a single read's extra base is outvoted by the reads around it. "
+    "A read's N or mixed-base call (W, K, R…) doesn't vote."
 )
+_JOIN_CAPTION = (
+    "A read joins when it overlaps by at least the minimum, at the minimum "
+    "identity or better. With good bases only, identity counts the overlap's "
+    "columns where both reads call Q{q} or better, when there are at least 20; "
+    "so a read's weak tail can't make a true overlap look poor, nor a junk "
+    "overlap look good. Two reads are joined to each other; with three or more, "
+    "each is aligned to the longest read. Scoring: match +1, mismatch −1, gap "
+    "−3 to open and −1 per base, ends free."
+)
+_TRIM_ENDS_CAPTION = (
+    "From each end, the consensus is trimmed up to the first run of good bases "
+    "in a row. The trimmed ends stay in the viewer, greyed, and can be "
+    "downloaded too; positions count the whole consensus."
+)
+_TRIM_TIP = (
+    ":material/lightbulb: Tip: with the consensus ends trimmed (Advanced), "
+    "**No trimming** usually gets the most sequence through: the reads' weaker "
+    "ends still help join them and back each other up, and the consensus is "
+    "trimmed where it stays weak."
+)
+# New assemblies' joining rule: in simulated 16S walks this joined every true
+# overlap at the ends of 900 bp reads and none of the reads 100 bp apart.
+_NEW_MIN_OVERLAP = 30
+_NEW_MIN_IDENTITY = 80.0
+_NEW_IDENTITY_MIN_QUALITY = 20
 
 _ALIGNED_TRACE_ROW_HEIGHT_PX = 84
 _ALIGNED_TRACE_BASE_HEIGHT_PX = 72
@@ -327,7 +355,7 @@ def _render_status(computed_assembly: ComputedAssembly) -> None:
     consensus = computed_assembly.consensus_record
     length = len(consensus.sequence) if consensus is not None else 0
     unresolved = consensus.sequence.upper().count("N") if consensus is not None else 0
-    tail = f"consensus {length:,} bp" + (
+    tail = _consensus_summary(computed_assembly, length) + (
         f", {unresolved} N where reads disagree without a clear winner"
         if unresolved
         else ""
@@ -371,6 +399,26 @@ def _render_status(computed_assembly: ComputedAssembly) -> None:
             computed_assembly.status_reason
             or "This assembly could not be computed from the current reads."
         )
+
+
+def _consensus_summary(computed_assembly: ComputedAssembly, length: int) -> str:
+    """The consensus length, and what its ends lost to trimming."""
+    positions = computed_assembly.kept_positions
+    if positions is None:
+        return f"consensus {length:,} bp"
+    before, after = computed_assembly.trimmed_bases
+    trimmed = " and ".join(
+        part
+        for part in (
+            f"{before:,} at the start" if before else "",
+            f"{after:,} at the end" if after else "",
+        )
+        if part
+    )
+    return (
+        f"consensus {length:,} bp kept (positions {positions[0]:,}–"
+        f"{positions[1]:,}), {trimmed} trimmed"
+    )
 
 
 def _member_rows(
@@ -434,8 +482,8 @@ def _render_assembly_section(
 ) -> None:
     """The alignment viewer, or the previous Plotly chart behind a toggle."""
     definition = computed_assembly.definition
-    heading_col, flip_col, toggle_col = st.columns(
-        [5, 1.6, 1.4], vertical_alignment="bottom"
+    heading_col, ends_col, flip_col, toggle_col = st.columns(
+        [4.4, 1.7, 1.6, 1.4], vertical_alignment="bottom"
     )
     with heading_col:
         st.subheader("Aligned reads")
@@ -460,7 +508,28 @@ def _render_assembly_section(
             key=_CLASSIC_CHART_KEY,
             help="Show the previous Plotly chart instead of the alignment viewer.",
         )
-    st.caption(_orientation_text(computed_assembly, prepared_batch))
+    show_trimmed_ends = True
+    with ends_col:
+        if computed_assembly.kept is not None and not use_classic_chart:
+            show_trimmed_ends = st.toggle(
+                "Show trimmed ends",
+                value=True,
+                key=_SHOW_TRIMMED_ENDS_KEY,
+                help=(
+                    "Greyed, outside the amber lines. Off shows only the kept "
+                    "consensus; positions still count the whole consensus."
+                ),
+            )
+    st.caption(
+        " ".join(
+            part
+            for part in (
+                _orientation_text(computed_assembly, prepared_batch),
+                _trimmed_ends_text(computed_assembly),
+            )
+            if part
+        )
+    )
     if use_classic_chart:
         if computed_assembly.flipped:
             st.caption(
@@ -469,7 +538,9 @@ def _render_assembly_section(
             )
         render_classic()
         return
-    payload = build_assembly_viewer_payload_for(computed_assembly, prepared_batch)
+    payload = build_assembly_viewer_payload_for(
+        computed_assembly, prepared_batch, show_trimmed_ends=show_trimmed_ends
+    )
     if payload is None:
         st.warning("The alignment viewer is unavailable for this assembly.")
         return
@@ -520,12 +591,38 @@ def _orientation_text(
     return f"On the strand of {first}, its first read."
 
 
+def _trimmed_ends_text(computed_assembly: ComputedAssembly) -> str:
+    positions = computed_assembly.kept_positions
+    if positions is None:
+        return ""
+    return (
+        "Its consensus ends are trimmed where they stay weak; the kept "
+        f"consensus, and its FASTA, starts at position {positions[0]:,}."
+    )
+
+
 def _render_consensus_downloads(
     *,
     consensus_record: SequenceRecord,
     result: AssemblyComputationResult,
     flipped: bool = False,
+    full_record: SequenceRecord | None = None,
 ) -> None:
+    trimmed_length = (
+        0
+        if full_record is None
+        else len(full_record.sequence) - len(consensus_record.sequence)
+    )
+    if (
+        full_record is not None
+        and trimmed_length > 0
+        and st.checkbox(
+            f"Include the trimmed ends ({trimmed_length:,} bp)",
+            key=_INCLUDE_TRIMMED_ENDS_KEY,
+            help="Download the whole consensus, weak ends and all.",
+        )
+    ):
+        consensus_record = full_record
     consensus_fasta = to_fasta(consensus_record, line_width=None)
     alignment_fasta = format_assembly_alignment_fasta(
         result,
@@ -780,6 +877,140 @@ def _plan_lines(plan: AssemblyPlan, label_of: dict[str, str]) -> None:
             )
 
 
+def _advanced_settings(
+    key: Callable[[str], str], config: AssemblyConfig, *, wide: bool
+) -> AssemblyConfig:
+    """Joining reads, the consensus and its ends; returns ``config`` changed."""
+
+    def columns(count: int) -> list[DeltaGenerator]:
+        if wide:
+            return list(st.columns(count, vertical_alignment="bottom"))
+        return [st.container() for _ in range(count)]
+
+    st.markdown("**Joining reads**")
+    overlap_col, identity_col, good_col = columns(3)
+    with overlap_col:
+        min_overlap_length = int(
+            st.number_input(
+                "Minimum overlap (bases)",
+                min_value=1,
+                step=1,
+                value=config.min_overlap_length,
+                key=key("overlap"),
+            )
+        )
+    with identity_col:
+        min_percent_identity = float(
+            st.number_input(
+                "Minimum identity of the overlap (%)",
+                min_value=0.0,
+                max_value=100.0,
+                step=1.0,
+                value=config.min_percent_identity,
+                key=key("identity"),
+            )
+        )
+    with good_col:
+        good_only = st.checkbox(
+            "Count identity over good bases only",
+            value=config.identity_min_quality > 0,
+            key=key("identity_good_only"),
+        )
+        identity_min_quality = int(
+            st.number_input(
+                "Good base: Q at least",
+                min_value=1,
+                max_value=60,
+                step=5,
+                value=config.identity_min_quality or 20,
+                key=key("identity_min_quality"),
+                disabled=not good_only,
+            )
+        )
+    st.caption(_JOIN_CAPTION.format(q=identity_min_quality))
+
+    st.markdown("**Consensus**")
+    quality_col = st.columns(3)[0] if wide else st.container()
+    with quality_col:
+        min_consensus_quality = int(
+            st.number_input(
+                "Call N below consensus Q",
+                min_value=0,
+                max_value=90,
+                step=5,
+                value=config.min_consensus_quality,
+                key=key("min_consensus_quality"),
+                help=_CONSENSUS_QUALITY_HELP,
+            )
+        )
+    st.caption(_CONSENSUS_CAPTION)
+
+    st.markdown("**Consensus ends**")
+    trim_col, run_col, trim_q_col = columns(3)
+    with trim_col:
+        trim_ends = st.checkbox(
+            "Trim the consensus ends",
+            value=config.consensus_trim_run > 0,
+            key=key("trim_ends"),
+        )
+    with run_col:
+        trim_run = int(
+            st.number_input(
+                "Good bases in a row",
+                min_value=1,
+                max_value=200,
+                step=5,
+                value=config.consensus_trim_run or 20,
+                key=key("trim_run"),
+                disabled=not trim_ends,
+            )
+        )
+    with trim_q_col:
+        trim_quality = int(
+            st.number_input(
+                "Good: consensus Q at least",
+                min_value=0,
+                max_value=90,
+                step=5,
+                value=config.consensus_trim_quality,
+                key=key("trim_quality"),
+                disabled=not trim_ends,
+            )
+        )
+    trim_single_read = st.checkbox(
+        "Also trim ends only one read covers",
+        value=config.consensus_trim_single_read,
+        key=key("trim_single_read"),
+        disabled=not trim_ends,
+        help=(
+            "Keep only consensus that at least two reads back. Off keeps a "
+            "single read's good end."
+        ),
+    )
+    st.caption(_TRIM_ENDS_CAPTION)
+
+    return replace(
+        config,
+        min_overlap_length=min_overlap_length,
+        min_percent_identity=min_percent_identity,
+        identity_min_quality=identity_min_quality if good_only else 0,
+        min_consensus_quality=min_consensus_quality,
+        consensus_trim_run=trim_run if trim_ends else 0,
+        consensus_trim_quality=trim_quality,
+        consensus_trim_single_read=trim_single_read,
+    )
+
+
+def _new_assembly_config() -> AssemblyConfig:
+    """What a new assembly starts with."""
+    return AssemblyConfig(
+        min_overlap_length=_NEW_MIN_OVERLAP,
+        min_percent_identity=_NEW_MIN_IDENTITY,
+        identity_min_quality=_NEW_IDENTITY_MIN_QUALITY,
+        min_consensus_quality=DEFAULT_MIN_CONSENSUS_QUALITY,
+    )
+
+
 def _clear_new_dialog_state() -> None:
     for key in [key for key in st.session_state if str(key).startswith(_NEW_PREFIX)]:
         del st.session_state[key]
@@ -889,6 +1120,8 @@ def _create_assembly_dialog(
         for name, sample in zip(edited["file"], edited["sample"], strict=True)
     }
     trim_choice = render_trim_choice(_NEW_PREFIX, ticked=selected_reads)
+    if bool(st.session_state.get(f"{_NEW_PREFIX}trim_ends", True)):
+        st.caption(_TRIM_TIP)
 
     st.markdown("**2 · Put together**")
     per_sample = bool(
@@ -934,48 +1167,10 @@ def _create_assembly_dialog(
     )
 
     with st.expander("Advanced"):
-        overlap_col, identity_col, margin_col = st.columns(3)
-        with overlap_col:
-            min_overlap_length = int(
-                st.number_input(
-                    "Minimum overlap (bases)",
-                    min_value=1,
-                    step=1,
-                    value=25,
-                    key=f"{_NEW_PREFIX}overlap",
-                )
-            )
-        with identity_col:
-            min_percent_identity = float(
-                st.number_input(
-                    "Minimum identity of the overlap (%)",
-                    min_value=0.0,
-                    max_value=100.0,
-                    step=1.0,
-                    value=70.0,
-                    key=f"{_NEW_PREFIX}identity",
-                )
-            )
-        with margin_col:
-            min_consensus_quality = int(
-                st.number_input(
-                    "Call N below consensus Q",
-                    min_value=0,
-                    max_value=90,
-                    step=5,
-                    value=DEFAULT_MIN_CONSENSUS_QUALITY,
-                    key=f"{_NEW_PREFIX}min_consensus_quality",
-                    help=_CONSENSUS_QUALITY_HELP,
-                )
-            )
-        st.caption(
-            "A read joins when it overlaps by at least the minimum, at the "
-            "minimum identity or better. Two reads are joined to each other; with "
-            "three or more, each is aligned to the longest read, and a read that "
-            "doesn't overlap it is left out. Scoring: match +1, mismatch −1, gap "
-            "−3 to open and −1 per base, ends free."
+        config = _advanced_settings(
+            lambda name: f"{_NEW_PREFIX}{name}", _new_assembly_config(), wide=True
         )
-        st.caption(_CONSENSUS_CAPTION)
+    min_overlap_length = config.min_overlap_length
 
     plan = plan_assemblies(
         reads=selected_reads,
@@ -1027,11 +1222,7 @@ def _create_assembly_dialog(
                 st.session_state,
                 name=planned.name,
                 source_filenames=planned.source_filenames,
-                config=AssemblyConfig(
-                    min_overlap_length=min_overlap_length,
-                    min_percent_identity=min_percent_identity,
-                    min_consensus_quality=min_consensus_quality,
-                ),
+                config=config,
                 engine_kind=planned.engine_kind,
                 reverse_complement=reverse_complement,
             )
@@ -1069,36 +1260,12 @@ def _edit_assembly_dialog(
             key=f"{_EDIT_READS_WIDGET_KEY_PREFIX}.{definition.assembly_id}",
         ),
     )
-    min_overlap_length = int(
-        st.number_input(
-            "Minimum overlap length",
-            min_value=1,
-            step=1,
-            value=definition.config.min_overlap_length,
-            key=f"{_EDIT_MIN_OVERLAP_WIDGET_KEY_PREFIX}.{definition.assembly_id}",
+    with st.expander("Advanced"):
+        config = _advanced_settings(
+            lambda name: f"{_EDIT_PREFIX}{name}.{definition.assembly_id}",
+            definition.config,
+            wide=False,
         )
-    )
-    min_percent_identity = float(
-        st.number_input(
-            "Minimum percent identity",
-            min_value=0.0,
-            max_value=100.0,
-            step=1.0,
-            value=definition.config.min_percent_identity,
-            key=f"{_EDIT_MIN_IDENTITY_WIDGET_KEY_PREFIX}.{definition.assembly_id}",
-        )
-    )
-    min_consensus_quality = int(
-        st.number_input(
-            "Call N below consensus Q",
-            min_value=0,
-            max_value=90,
-            step=5,
-            value=definition.config.min_consensus_quality,
-            key=f"{_EDIT_MIN_CONSENSUS_Q_WIDGET_KEY_PREFIX}.{definition.assembly_id}",
-            help=_CONSENSUS_QUALITY_HELP,
-        )
-    )
 
     reverse_complement = st.checkbox(
         "Reverse-complement",
@@ -1147,16 +1314,7 @@ def _edit_assembly_dialog(
             assembly_id=definition.assembly_id,
             name=assembly_name,
             source_filenames=selected_reads,
-            config=AssemblyConfig(
-                min_overlap_length=min_overlap_length,
-                min_percent_identity=min_percent_identity,
-                quality_margin=definition.config.quality_margin,
-                min_consensus_quality=min_consensus_quality,
-                match_score=definition.config.match_score,
-                mismatch_score=definition.config.mismatch_score,
-                open_internal_gap_score=definition.config.open_internal_gap_score,
-                extend_internal_gap_score=definition.config.extend_internal_gap_score,
-            ),
+            config=config,
             engine_kind=engine_kind or definition.engine_kind,
             reverse_complement=reverse_complement,
         )
@@ -1427,6 +1585,7 @@ if consensus_record is not None and consensus_record.sequence:
         consensus_record=consensus_record,
         result=selected_result,
         flipped=selected_computed_assembly.flipped,
+        full_record=selected_computed_assembly.full_consensus_record,
     )
 
 if isinstance(selected_result, MultiAssemblyResult):

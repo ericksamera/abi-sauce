@@ -17,14 +17,15 @@ gaps of the reads around it.
 
 Where the consensus quality is below a threshold (Q20 by default), the
 consensus says N rather than guess; where a gap wins, the column has no base.
-An N read base carries no information and does not vote.
+An N read base, or a mixed-base call (W, K, R, Y, M, S...), carries no choice
+of base and does not vote.
 """
 
 from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Final
 
 from abi_sauce.assembly_types import ConflictResolution
@@ -34,6 +35,9 @@ DEFAULT_MIN_CONSENSUS_QUALITY: Final[int] = 20
 MAX_CONSENSUS_QUALITY: Final[int] = 90
 # A read without qualities (a FASTA read, say) counts as this.
 UNKNOWN_QUALITY: Final[int] = 20
+# What a read can vote for. N and mixed-base calls (IUPAC W, K, R, Y, M, S...)
+# say the read can't tell, so they don't vote.
+_VOTING: Final[frozenset[str]] = frozenset("ACGT-")
 
 ReadCell = tuple[str, int | None]  # (base or "-", quality)
 
@@ -49,6 +53,8 @@ class ConsensusCall:
     base: str  # the consensus base, "N", or "-" (no base in this column)
     quality: int  # 0 to MAX_CONSENSUS_QUALITY
     resolution: ConflictResolution
+    # Reads that span the column (each votes, or would but for an N).
+    depth: int = field(default=0, compare=False)
 
 
 def _quality(value: int | None) -> int:
@@ -101,19 +107,20 @@ def call_column(
     scores: Counter[str] = Counter()
     counts: Counter[str] = Counter()
     for vote in votes:
-        if vote.base == "N":
-            continue
+        if vote.base not in _VOTING:
+            continue  # N or a mixed-base call (W, K, R...): no vote
         scores[vote.base] += vote.quality
         counts[vote.base] += 1
+    depth = len(votes)
     if not scores:
-        return ConsensusCall("N", 0, "ambiguous")
+        return ConsensusCall("N", 0, "ambiguous", depth)
     ranked = sorted(scores, key=lambda base: (-scores[base], -counts[base], base))
     top = ranked[0]
     runner_up = scores[ranked[1]] if len(ranked) > 1 else 0
     quality = min(MAX_CONSENSUS_QUALITY, scores[top] - runner_up)
     if quality < min_quality:
         # Not sure enough: no base if a gap leads, otherwise N.
-        return ConsensusCall(GAP if top == GAP else "N", quality, "ambiguous")
+        return ConsensusCall(GAP if top == GAP else "N", quality, "ambiguous", depth)
     resolution: ConflictResolution
     if len(ranked) == 1:
         resolution = "single_read" if counts[top] == 1 else "concordant"
@@ -121,7 +128,7 @@ def call_column(
         resolution = "majority_resolved"
     else:
         resolution = "quality_resolved"
-    return ConsensusCall(top, quality, resolution)
+    return ConsensusCall(top, quality, resolution, depth)
 
 
 def call_consensus(
@@ -131,6 +138,51 @@ def call_consensus(
 ) -> list[ConsensusCall]:
     """One call per column, from the reads' cells (see ``column_votes``)."""
     return [call_column(votes, min_quality=min_quality) for votes in column_votes(rows)]
+
+
+def kept_range(
+    qualities: Sequence[int],
+    depths: Sequence[int] = (),
+    *,
+    run: int,
+    min_quality: int,
+    min_depth: int = 1,
+) -> tuple[int, int] | None:
+    """The consensus kept once its ends are trimmed, as ``[start, end)``.
+
+    Each end is trimmed until ``run`` bases in a row are at least
+    ``min_quality`` (and, with ``min_depth`` 2, covered by two reads or more).
+    Only the ends: a weak stretch inside stays, as Ns where it falls below the
+    N threshold. A consensus shorter than ``run`` needs all its bases good.
+    ``run`` 0 keeps everything. None when no stretch is good enough: then
+    nothing is trimmed, rather than everything.
+    """
+    length = len(qualities)
+    if run <= 0 or length == 0:
+        return 0, length
+    window = min(run, length)
+    good = [
+        quality >= min_quality
+        and (depths[index] if index < len(depths) else min_depth) >= min_depth
+        for index, quality in enumerate(qualities)
+    ]
+    streak = 0
+    start: int | None = None
+    for index, ok in enumerate(good):
+        streak = streak + 1 if ok else 0
+        if streak == window:
+            start = index - window + 1
+            break
+    if start is None:
+        return None
+    streak = 0
+    end = length
+    for index in range(length - 1, -1, -1):
+        streak = streak + 1 if good[index] else 0
+        if streak == window:
+            end = index + window
+            break
+    return start, end
 
 
 __all__ = [
@@ -144,4 +196,5 @@ __all__ = [
     "call_column",
     "call_consensus",
     "column_votes",
+    "kept_range",
 ]

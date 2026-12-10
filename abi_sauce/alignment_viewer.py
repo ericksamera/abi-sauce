@@ -64,7 +64,7 @@ from abi_sauce.trace_coordinates import oriented_trim_interval
 from abi_sauce.trace_viewer import display_trim_windows
 from abi_sauce.trimming import TrimResult
 
-ALIGNMENT_VIEWER_PAYLOAD_VERSION: Final[int] = 6
+ALIGNMENT_VIEWER_PAYLOAD_VERSION: Final[int] = 7
 TRACE_SAMPLES_PER_COLUMN: Final[int] = 10
 LOW_QUALITY: Final[int] = 20
 # One read at this quality (or two at LOW_QUALITY) is enough to count an allele
@@ -136,6 +136,9 @@ class AlignmentGrid:
     rows: tuple[AlignmentGridRow, ...]
     # An assembly's consensus quality per column (abi_sauce.consensus_calling).
     consensus_qualities: tuple[int | None, ...] | None = None
+    # An assembly's kept consensus once its ends are trimmed: first and last
+    # columns. Disagreements outside it are only counted.
+    kept_columns: tuple[int, int] | None = None
 
     @property
     def length(self) -> int:
@@ -373,6 +376,7 @@ def reverse_complement_grid(
             ),
         )
 
+    last_column = grid.length - 1
     return replace(
         grid,
         consensus=grid.consensus.translate(_GRID_COMPLEMENT)[::-1],
@@ -382,6 +386,77 @@ def reverse_complement_grid(
             if grid.consensus_qualities is None
             else tuple(reversed(grid.consensus_qualities))
         ),
+        kept_columns=(
+            None
+            if grid.kept_columns is None
+            else (
+                last_column - grid.kept_columns[1],
+                last_column - grid.kept_columns[0],
+            )
+        ),
+    )
+
+
+def with_kept_consensus(
+    grid: AlignmentGrid, kept: tuple[int, int] | None
+) -> AlignmentGrid:
+    """``grid`` with its kept consensus marked, from ``[start, end)`` in the
+    consensus's bases (as the assembly's consensus sequence counts them)."""
+    if kept is None:
+        return grid
+    columns = [
+        column
+        for column, base in enumerate(grid.consensus)
+        if base not in (_NO_CELL, "-")
+    ]
+    start, end = kept
+    if not 0 <= start < end <= len(columns):
+        return grid
+    return replace(grid, kept_columns=(columns[start], columns[end - 1]))
+
+
+def trimmed_disagreement_count(grid: AlignmentGrid) -> int:
+    """Disagreements wholly outside ``grid``'s kept consensus."""
+    if grid.kept_columns is None:
+        return 0
+    keep_from, keep_to = grid.kept_columns
+    return sum(
+        1
+        for item in find_disagreements(grid)
+        if item.end < keep_from or item.start > keep_to
+    )
+
+
+def crop_to_kept(grid: AlignmentGrid) -> tuple[AlignmentGrid, int]:
+    """``grid`` cut to its kept consensus, and how many consensus bases lie
+    before it (positions count the whole consensus). Nothing is left to mark
+    as trimmed in it."""
+    if grid.kept_columns is None:
+        return grid, 0
+    first, last = grid.kept_columns
+    offset = sum(1 for base in grid.consensus[:first] if base not in (_NO_CELL, "-"))
+
+    def cut(row: AlignmentGridRow) -> AlignmentGridRow:
+        return replace(
+            row,
+            bases=row.bases[first : last + 1],
+            qualities=row.qualities[first : last + 1],
+            query_indices=row.query_indices[first : last + 1],
+        )
+
+    return (
+        replace(
+            grid,
+            consensus=grid.consensus[first : last + 1],
+            rows=tuple(cut(row) for row in grid.rows),
+            consensus_qualities=(
+                None
+                if grid.consensus_qualities is None
+                else grid.consensus_qualities[first : last + 1]
+            ),
+            kept_columns=None,
+        ),
+        offset,
     )
 
 
@@ -1646,6 +1721,8 @@ def build_alignment_viewer_payload(
     reference_record: SequenceRecord | None = None,
     row_reads: Mapping[str, Mapping[str, Any]] | None = None,
     sample_name: str | None = None,
+    position_offset: int = 0,
+    hidden_disagreements: int = 0,
 ) -> dict[str, Any]:
     """Return the JSON-ready payload for the alignment viewer.
 
@@ -1671,6 +1748,16 @@ def build_alignment_viewer_payload(
         features, coding = _feature_payload(grid, reference_record, column_of=column_of)
 
     found = find_disagreements(grid)
+    # Those in trimmed consensus ends are counted, not listed; a view cropped
+    # to the kept consensus passes how many it left out.
+    trimmed_disagreements = hidden_disagreements
+    if grid.kept_columns is not None:
+        keep_from, keep_to = grid.kept_columns
+        kept_found = [
+            item for item in found if item.end >= keep_from and item.start <= keep_to
+        ]
+        trimmed_disagreements += len(found) - len(kept_found)
+        found = kept_found
     samples = (
         [SampleGroup(sample_name, tuple(range(len(grid.rows))))]
         if sample_name is not None
@@ -1756,6 +1843,9 @@ def build_alignment_viewer_payload(
             }
         ),
         "consensus": grid.consensus,
+        "kept": None if grid.kept_columns is None else list(grid.kept_columns),
+        "trimmed_disagreements": trimmed_disagreements,
+        "position_offset": position_offset,
         "consensus_quals": (
             None
             if grid.consensus_qualities is None
@@ -1839,7 +1929,10 @@ __all__ = [
     "grid_for_computed_alignment",
     "grid_for_computed_assembly",
     "grid_from_multi_assembly",
+    "crop_to_kept",
+    "trimmed_disagreement_count",
     "reverse_complement_grid",
+    "with_kept_consensus",
     "grid_from_pairwise",
     "grid_from_reference_multi",
     "grid_from_reference_single",

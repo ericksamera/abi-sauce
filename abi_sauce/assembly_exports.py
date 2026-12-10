@@ -84,6 +84,19 @@ def reverse_complement_consensus(record: SequenceRecord) -> SequenceRecord:
     )
 
 
+def trim_consensus(record: SequenceRecord, start: int, end: int) -> SequenceRecord:
+    """A consensus record cut to ``[start, end)``, its qualities with it."""
+    return replace(
+        record,
+        sequence=record.sequence[start:end],
+        qualities=None if record.qualities is None else record.qualities[start:end],
+        annotations={
+            **record.annotations,
+            "assembly_consensus_trimmed": [start, len(record.sequence) - end],
+        },
+    )
+
+
 def reverse_complement_alignment_fasta(text: str) -> str:
     """Every sequence of a gapped alignment FASTA reverse-complemented."""
     lines = text.splitlines()

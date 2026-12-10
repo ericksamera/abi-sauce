@@ -13,7 +13,10 @@ from abi_sauce.alignment_viewer import (
     build_alignment_viewer_payload,
     grid_for_computed_alignment,
     grid_for_computed_assembly,
+    crop_to_kept,
     reverse_complement_grid,
+    trimmed_disagreement_count,
+    with_kept_consensus,
     read_on_strand,
     reference_record_for,
 )
@@ -263,6 +266,8 @@ def _viewer_payload(
     title: str,
     reference_record: SequenceRecord | None = None,
     sample_name: str | None = None,
+    position_offset: int = 0,
+    hidden_disagreements: int = 0,
 ) -> dict[str, Any]:
     """The viewer payload of ``grid``, with each read's trace and trims."""
     row_sources = {
@@ -294,6 +299,8 @@ def _viewer_payload(
         reference_record=reference_record,
         row_reads=row_reads,
         sample_name=sample_name,
+        position_offset=position_offset,
+        hidden_disagreements=hidden_disagreements,
     )
 
 
@@ -346,15 +353,20 @@ def build_alignment_viewer_payload_for(
 def build_assembly_viewer_payload_for(
     computed_assembly: ComputedAssembly,
     prepared_batch: PreparedBatch,
+    *,
+    show_trimmed_ends: bool = True,
 ) -> dict[str, Any] | None:
     """The alignment viewer's payload for one computed assembly, cached.
 
     An assembly's reads are one template, so they are one sample, named after
-    the assembly; reads disagreeing are conflicts within it.
+    the assembly; reads disagreeing are conflicts within it. Its consensus
+    ends, once trimmed, are greyed, or left out with ``show_trimmed_ends``
+    False; positions count the whole consensus either way.
     """
     grid = grid_for_computed_assembly(computed_assembly)
     if grid is None:
         return None
+    grid = with_kept_consensus(grid, computed_assembly.kept)
     if computed_assembly.flipped:
         grid = reverse_complement_grid(
             grid,
@@ -366,6 +378,10 @@ def build_assembly_viewer_payload_for(
                 if row.source_filename in prepared_batch.trim_results
             },
         )
+    position_offset = hidden_disagreements = 0
+    if not show_trimmed_ends:
+        hidden_disagreements = trimmed_disagreement_count(grid)
+        grid, position_offset = crop_to_kept(grid)
     definition = computed_assembly.definition
     return build_cached_figure(
         figure_key=(
@@ -373,6 +389,7 @@ def build_assembly_viewer_payload_for(
             ALIGNMENT_VIEWER_PAYLOAD_VERSION,
             build_prepared_batch_cache_key(prepared_batch),
             definition,
+            show_trimmed_ends,
         ),
         build=lambda: _viewer_payload(
             grid,
@@ -380,6 +397,8 @@ def build_assembly_viewer_payload_for(
             item_id=definition.assembly_id,
             title=definition.name,
             sample_name=definition.name,
+            position_offset=position_offset,
+            hidden_disagreements=hidden_disagreements,
         ),
     )
 

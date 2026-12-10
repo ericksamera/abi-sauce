@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, Final, Literal
 
 from Bio import Align
 
@@ -138,15 +139,33 @@ def _strands_by_descending_score(
     return tuple(sorted(strands, key=lambda strand: -scores[strand]))
 
 
+# Identity over good columns only needs this many of them; with fewer, every
+# column counts (a short or poor overlap can't be judged on a handful).
+IDENTITY_MIN_GOOD_COLUMNS: Final[int] = 20
+
+
 def alignment_overlap_metrics(
     alignment: Any,
     *,
     target_sequence: str,
     query_sequence: str,
+    target_qualities: Sequence[int] | None = None,
+    query_qualities: Sequence[int] | None = None,
+    min_quality: int = 0,
 ) -> tuple[int, float]:
-    """Return overlap length and percent identity across non-gap aligned columns."""
+    """Return overlap length and percent identity across non-gap aligned columns.
+
+    With ``min_quality`` and both reads' qualities, identity counts only the
+    columns where both bases are at least that good (overlap length still
+    counts every column), unless fewer than ``IDENTITY_MIN_GOOD_COLUMNS`` are.
+    """
     overlap_length = 0
     match_count = 0
+    good_length = 0
+    good_matches = 0
+    judge_quality = (
+        min_quality > 0 and target_qualities is not None and query_qualities is not None
+    )
     for target_index, query_index in zip(
         alignment.indices[0],
         alignment.indices[1],
@@ -157,11 +176,29 @@ def alignment_overlap_metrics(
         if resolved_target_index < 0 or resolved_query_index < 0:
             continue
         overlap_length += 1
-        if (
+        matched = (
             target_sequence[resolved_target_index]
             == query_sequence[resolved_query_index]
-        ):
+        )
+        if matched:
             match_count += 1
+        if (
+            judge_quality
+            and target_qualities[resolved_target_index] >= min_quality  # type: ignore[index]
+            and query_qualities[resolved_query_index] >= min_quality  # type: ignore[index]
+        ):
+            good_length += 1
+            good_matches += matched
 
-    percent_identity = (match_count / overlap_length) * 100.0 if overlap_length else 0.0
-    return overlap_length, percent_identity
+    return overlap_length, identity_percent(
+        match_count, overlap_length, good_matches=good_matches, good_length=good_length
+    )
+
+
+def identity_percent(
+    matches: int, length: int, *, good_matches: int = 0, good_length: int = 0
+) -> float:
+    """Percent identity: over the good columns when there are enough of them."""
+    if good_length >= IDENTITY_MIN_GOOD_COLUMNS:
+        return good_matches / good_length * 100.0
+    return matches / length * 100.0 if length else 0.0

@@ -236,6 +236,7 @@ def assemble_trimmed_multi(
     gapped_consensus = "".join(column.consensus_base for column in columns)
     consensus_sequence = "".join(base for base in gapped_consensus if base != "-")
     consensus_qualities = tuple(call.quality for call in calls if call.base != "-")
+    consensus_depths = tuple(call.depth for call in calls if call.base != "-")
     ambiguous_column_count = sum(column.ambiguous for column in columns)
     included_member_count = len(included_member_indices)
     rejected_reason = None
@@ -264,6 +265,7 @@ def assemble_trimmed_multi(
         excluded_member_count=len(member_inputs) - included_member_count,
         ambiguous_column_count=ambiguous_column_count,
         consensus_qualities=consensus_qualities,
+        consensus_depths=consensus_depths,
     )
 
 
@@ -396,6 +398,9 @@ def _place_member_against_multi_seed(
         best_member_alignment.alignment,
         target_sequence=seed_member_input.display_sequence,
         query_sequence=best_member_alignment.sequence,
+        target_qualities=seed_member_input.display_qualities,
+        query_qualities=best_member_alignment.qualities,
+        min_quality=config.identity_min_quality,
     )
     rejection_reason = _multi_member_rejection_reason(
         overlap_length=overlap_length,
