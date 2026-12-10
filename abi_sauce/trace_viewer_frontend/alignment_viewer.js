@@ -8,8 +8,15 @@
 // frame, or, when the reads make different proteins, each read gets its own
 // frame strip; "Protein by read" lists what each read makes. Mounted with
 // st.components.v2 (isolate_styles=False). Columns are 0-based; reference
-// positions 1-based. Sends "open_read" ({source}) when the user asks to open a
-// read in the Sequence Viewer.
+// positions 1-based.
+//
+// Right-click a base (or press Shift+F10, or the ⋯ button) for the base menu:
+// open a read in the Sequence Viewer at that base, open another read there,
+// trim the read before or after the base, or copy. It sends "open_read"
+// ({source, strand, index, column, position, where, call}) and "trim_read"
+// ({source, strand, index, side}); index is a 0-based base index of the whole
+// read on the alignment's strand (row.read.kept[0] + the row's query index).
+// data.focus ({column, position, nonce}) selects and centres a column once.
 
 const PREFS_KEY = "abi-sauce.alignment-viewer.v1";
 const GUTTER = 176;
@@ -75,6 +82,8 @@ const PROTEIN_PILL = Object.freeze({
 
 const viewers = new WeakMap();
 const viewStates = new Map();
+const appliedFocus = new Set();
+const AROUND = 25; // "Copy consensus around here": this many columns either side
 const prefs = loadPrefs();
 
 function loadPrefs() {
@@ -120,11 +129,46 @@ function el(tag, className, text) {
   return node;
 }
 
+// A quick 32-bit hash (FNV-1a) of a string, to notice changed rows.
+function hashText(text) {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < text.length; i += 1) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return hash >>> 0;
+}
+
 function decodeBytes(b64) {
   const binary = atob(b64 || "");
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
   return bytes;
+}
+
+async function copyText(text) {
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch (_error) {
+    // Fall through to the selection-based copy.
+  }
+  const area = document.createElement("textarea");
+  area.value = text;
+  area.setAttribute("readonly", "");
+  area.style.cssText = "position:fixed;top:0;left:0;opacity:0";
+  document.body.appendChild(area);
+  area.select();
+  let copied = false;
+  try {
+    copied = document.execCommand("copy");
+  } catch (_error) {
+    copied = false;
+  }
+  area.remove();
+  return copied;
 }
 
 function parseColor(value) {
@@ -178,7 +222,9 @@ const TEMPLATE = `
     <span class="abi-av-where"></span>
     <span class="abi-av-detail"></span>
     <span class="abi-tv-spacer"></span>
+    <span class="abi-av-feedback" role="status"></span>
     <button type="button" class="abi-tv-btn abi-av-open" hidden>Open in Sequence Viewer</button>
+    <button type="button" class="abi-tv-btn abi-av-more" aria-haspopup="menu" aria-label="Base menu for this column" title="Base menu (Shift+F10)" hidden>⋯</button>
   </div>
   <div class="abi-av-tablewrap">
     <table class="abi-av-table abi-av-disagreements">
@@ -195,6 +241,7 @@ const TEMPLATE = `
       </table>
     </div>
   </div>
+  <div class="abi-tv-menu abi-av-menu" role="menu" hidden></div>
   <span class="abi-tv-probe"></span>
 `;
 
@@ -208,6 +255,10 @@ class AlignmentViewer {
     this.overviewCtx = this.overview.getContext("2d");
     this.mainEl = $(".abi-av-main");
     this.canvas = $(".abi-av-canvas");
+    this.canvas.setAttribute(
+      "aria-label",
+      "Alignment: click a column for its details, drag to move, arrow keys to step, Shift+F10 for the base menu",
+    );
     this.ctx = this.canvas.getContext("2d");
     this.counterEl = $(".abi-av-counter");
     this.prevBtn = $(".abi-av-prev");
@@ -222,6 +273,9 @@ class AlignmentViewer {
     this.whereEl = $(".abi-av-where");
     this.detailEl = $(".abi-av-detail");
     this.openBtn = $(".abi-av-open");
+    this.moreBtn = $(".abi-av-more");
+    this.feedbackEl = $(".abi-av-feedback");
+    this.menu = $(".abi-av-menu");
     this.tableWrap = $(".abi-av-tablewrap");
     this.tableBody = $(".abi-av-disagreements tbody");
     this.proteinsEl = $(".abi-av-proteins");
@@ -252,6 +306,7 @@ class AlignmentViewer {
   }
 
   destroy() {
+    clearTimeout(this.feedbackTimer);
     this.saveView();
     this.resizeObserver?.disconnect();
     if (this.frame) cancelAnimationFrame(this.frame);
@@ -262,11 +317,21 @@ class AlignmentViewer {
 
   saveView() {
     if (!this.data) return;
+    const centre = clamp(
+      Math.round(this.offset + this.visibleColumns() / 2),
+      0,
+      this.data.length - 1,
+    );
     viewStates.set(this.data.id, {
       offset: this.offset,
       selected: this.selected,
       current: this.current,
       signature: this.signature,
+      // Positions survive a recompute (a trim, say) that moves the columns.
+      centrePosition:
+        this.positions[centre] ?? this.neighbourPosition(centre, -1),
+      selectedPosition:
+        this.selected === null ? null : this.positions[this.selected],
     });
   }
 
@@ -279,15 +344,48 @@ class AlignmentViewer {
       data.id,
       data.length,
       data.consensus,
-      data.rows.map((row) => `${row.source}:${row.bases.length}`).join(","),
+      // Spans, kept windows and a hash of the bases: a trim can change a read
+      // without changing any length.
+      data.rows
+        .map(
+          (row) =>
+            `${row.source}:${row.bases.length}:${row.span}:${row.read ? row.read.kept : ""}:${hashText(row.bases)}`,
+        )
+        .join(","),
       data.disagreements.length,
       data.frames ? data.frames.mode : "",
       (data.proteins || []).length,
     ].join("\u0000");
-    if (signature === this.signature) return;
-    this.saveView();
-    this.signature = signature;
-    this.load(data);
+    if (signature !== this.signature) {
+      this.saveView();
+      this.signature = signature;
+      this.load(data);
+    }
+    this.applyFocus(data.focus);
+  }
+
+  // Back from the Sequence Viewer: select and centre the column a read was
+  // opened at, once per request. The reference (or consensus) position wins
+  // over the column, which may have moved if the alignment was recomputed.
+  applyFocus(focus) {
+    if (!focus || !this.data) return;
+    const key = `${this.data.id}\u0000${focus.nonce}`;
+    if (appliedFocus.has(key)) return;
+    appliedFocus.add(key);
+    let column = Number.isInteger(focus.position)
+      ? this.positions.indexOf(focus.position)
+      : -1;
+    if (column < 0 && Number.isInteger(focus.column)) column = focus.column;
+    if (column < 0 || column >= this.data.length) return;
+    if (prefs.zoom === "whole") {
+      prefs.zoom = "bases";
+      savePrefs();
+      this.applyZoom();
+    }
+    this.selectColumn(column);
+    this.centreOn(column);
+    // On a first mount the canvas may not have its width yet.
+    requestAnimationFrame(() => this.centreOn(column));
   }
 
   load(data) {
@@ -334,10 +432,28 @@ class AlignmentViewer {
     this.root.classList.toggle("abi-av-no-coding", !this.codingLanes.length);
 
     const saved = viewStates.get(data.id);
+    const centreColumn =
+      saved && saved.centrePosition != null
+        ? this.positions.indexOf(saved.centrePosition)
+        : -1;
     if (saved && saved.signature === this.signature) {
       this.offset = saved.offset;
       this.selected = saved.selected;
       this.current = saved.current;
+    } else if (centreColumn >= 0) {
+      // The same alignment, recomputed: stay where the user was.
+      const selected =
+        saved.selectedPosition == null
+          ? -1
+          : this.positions.indexOf(saved.selectedPosition);
+      this.selected = selected >= 0 ? selected : null;
+      this.current = this.disagreements.findIndex(
+        (entry) =>
+          this.selected !== null &&
+          entry.start <= this.selected &&
+          entry.end >= this.selected,
+      );
+      this.centreOn(centreColumn);
     } else if (this.disagreements.length) {
       this.current = 0;
       this.selected = null;
@@ -347,6 +463,7 @@ class AlignmentViewer {
       this.selected = null;
       this.offset = data.covered ? data.covered[0] : 0;
     }
+    this.closeMenu();
     this.renderTable();
     this.renderProteins();
     this.applyZoom();
@@ -365,7 +482,22 @@ class AlignmentViewer {
         values: decodeBytes(row.trace.b64),
       };
     }
-    return { ...row, qual: quals, traceData: trace };
+    // Query index of each column (-1 where the read has no base).
+    let queryIndex;
+    if (row.query && row.query.index) {
+      const bytes = decodeBytes(row.query.index);
+      queryIndex = new Int32Array(bytes.buffer, 0, bytes.length >> 2);
+    } else {
+      queryIndex = new Int32Array(row.bases.length).fill(-1);
+      if (row.query) {
+        let next = row.query.first;
+        for (let column = 0; column < row.bases.length; column += 1) {
+          const base = row.bases[column];
+          if (base !== " " && base !== "-") queryIndex[column] = next++;
+        }
+      }
+    }
+    return { ...row, qual: quals, traceData: trace, queryIndex };
   }
 
   // 1-based reference positions (reference kinds) or consensus positions
@@ -1500,7 +1632,8 @@ class AlignmentViewer {
     const data = this.data;
     this.badgeEl.replaceChildren();
     this.openBtn.hidden = true;
-    this.openSource = null;
+    this.moreBtn.hidden = true;
+    this.openTarget = null;
     let start = null;
     let end = null;
     let item = null;
@@ -1562,10 +1695,15 @@ class AlignmentViewer {
     this.detailEl.textContent = parts.join(" · ");
     const target = item?.rows?.length ? item.rows[0] : covering[0];
     if (target !== undefined && this.setTrigger) {
-      this.openSource = this.rows[target].source;
-      this.openBtn.textContent = `Open ${this.rows[target].label} in Sequence Viewer`;
+      const info = this.readAt(target, start);
+      this.openTarget = { row: target, column: start };
+      this.openBtn.textContent =
+        info && info.number !== null
+          ? `Open ${this.rows[target].label} at base ${fmt(info.number)}`
+          : `Open ${this.rows[target].label} in Sequence Viewer`;
       this.openBtn.hidden = false;
     }
+    this.moreBtn.hidden = !this.setTrigger;
   }
 
   runText(run) {
@@ -1607,6 +1745,7 @@ class AlignmentViewer {
       const tr = el("tr");
       tr.tabIndex = 0;
       tr.dataset.index = String(index);
+      tr.title = "Click to show the bases; right-click to open a read here";
       const kind = KIND[item.kind];
       const reference = this.reference
         ? this.reference.slice(item.start, item.end + 1).replaceAll("-", "–")
@@ -1749,6 +1888,515 @@ class AlignmentViewer {
       );
   }
 
+  // ---- base menu --------------------------------------------------------------
+
+  // What read ``index`` has at ``column``: its call and quality, and the base
+  // the Sequence Viewer would open (number is 1-based, as it shows them). A gap
+  // opens at the base after it in the alignment's direction. Null outside the
+  // read.
+  readAt(index, column) {
+    const row = this.rows[index];
+    const cell = row?.bases[column];
+    if (cell === undefined || cell === " ") return null;
+    const gap = cell === "-";
+    let query = row.queryIndex[column];
+    if (query < 0) {
+      for (let k = column + 1; k < row.queryIndex.length && query < 0; k += 1)
+        query = row.queryIndex[k];
+      for (let k = column - 1; k >= 0 && query < 0; k -= 1)
+        query = row.queryIndex[k];
+    }
+    const strandIndex =
+      row.read && query >= 0 ? row.read.kept[0] + query : null;
+    const quality = row.qual[column] === 255 ? null : row.qual[column];
+    return {
+      row,
+      index,
+      gap,
+      base: gap ? null : cell,
+      quality,
+      strandIndex,
+      number: strandIndex === null ? null : strandIndex + 1,
+    };
+  }
+
+  callText(info) {
+    if (!info) return null;
+    if (info.gap) return "a gap";
+    return `${info.base}${info.quality === null ? "" : ` (Q${info.quality})`}`;
+  }
+
+  whereText(start, end = start) {
+    const where = this.positionText(start, end);
+    return /^\d/.test(where)
+      ? `Reference ${where}`
+      : where.charAt(0).toUpperCase() + where.slice(1);
+  }
+
+  strandOf(row) {
+    return row.strand === "reverse_complement"
+      ? "reverse_complement"
+      : "forward";
+  }
+
+  requestOpen(index, column) {
+    if (!this.setTrigger) return;
+    const row = this.rows[index];
+    const info = this.readAt(index, column);
+    this.setTrigger("open_read", {
+      source: row.source,
+      strand: this.strandOf(row),
+      index: info ? info.strandIndex : null,
+      column,
+      position: this.positions[column],
+      where: this.whereText(column),
+      call: this.callText(info),
+    });
+  }
+
+  requestTrim(index, column, side) {
+    const info = this.readAt(index, column);
+    if (!this.setTrigger || !info || info.gap || info.strandIndex === null)
+      return;
+    this.setTrigger("trim_read", {
+      source: info.row.source,
+      strand: this.strandOf(info.row),
+      index: info.strandIndex,
+      side,
+    });
+    this.feedback(`Trimming ${info.row.label}…`);
+  }
+
+  feedback(text) {
+    clearTimeout(this.feedbackTimer);
+    this.feedbackEl.textContent = text;
+    this.feedbackTimer = setTimeout(() => {
+      this.feedbackEl.textContent = "";
+    }, 2500);
+  }
+
+  async copy(text, what) {
+    const copied = await copyText(text);
+    this.feedback(copied ? `Copied ${what}` : "Copy failed");
+  }
+
+  // The consensus AROUND columns either side, without gaps, and its span.
+  consensusAround(column) {
+    const first = Math.max(0, column - AROUND);
+    const last = Math.min(this.data.length - 1, column + AROUND);
+    const bases = this.data.consensus
+      .slice(first, last + 1)
+      .replace(/[\s-]/g, "");
+    return { bases, span: this.positionText(first, last) };
+  }
+
+  // The reads at a column, for "open another read": each with the base it
+  // would open, or disabled where the read does not reach.
+  readChoices(column, skip = -1) {
+    return this.rows
+      .map((row, index) => ({ row, index, info: this.readAt(index, column) }))
+      .filter(({ index }) => index !== skip)
+      .map(({ row, index, info }) => ({
+        label: row.label,
+        index,
+        note:
+          info === null
+            ? "doesn't reach here"
+            : info.number === null
+              ? (this.callText(info) ?? "")
+              : `base ${fmt(info.number)} · ${info.gap ? "gap" : `${info.base}${info.quality === null ? "" : ` Q${info.quality}`}`}`,
+        disabled: info === null,
+      }));
+  }
+
+  // target: {kind: "read", row, column} | {kind: "column", column} |
+  // {kind: "item", item, index}; plus showBases to offer a jump to the bases.
+  openMenu(target, clientX, clientY, options = {}) {
+    if (!this.data || !this.setTrigger) return;
+    this.menuTarget = { target, clientX, clientY, options };
+    const items = [];
+    const head = el("div", "abi-tv-menu-head");
+    const title = el("div", "abi-av-menu-title");
+    const sub = el("div", "abi-av-menu-sub");
+    head.append(title, sub);
+    items.push(head);
+    const close = () => {
+      this.closeMenu();
+      this.canvas.focus({ preventScroll: true });
+    };
+    const add = (label, note, action, flags = {}) => {
+      const item = el("button", "abi-tv-menu-item");
+      item.type = "button";
+      item.setAttribute("role", "menuitem");
+      item.disabled = Boolean(flags.disabled);
+      if (flags.strong) item.classList.add("abi-av-strong");
+      if (flags.indent) item.classList.add("abi-av-indent");
+      if (flags.expanded !== undefined)
+        item.setAttribute("aria-expanded", String(flags.expanded));
+      item.append(el("span", "", label), el("span", "abi-tv-menu-note", note));
+      item.addEventListener("click", () => {
+        if (flags.keepOpen) {
+          action();
+          return;
+        }
+        close();
+        action();
+      });
+      (flags.list || items).push(item);
+      return item;
+    };
+    const rule = () => items.push(el("div", "abi-tv-menu-rule"));
+    const heading = (text) =>
+      items.push(el("div", "abi-av-menu-heading", text));
+    const list = () => {
+      const box = el("div", "abi-av-menu-list");
+      items.push(box);
+      return box;
+    };
+    const fill = (box, choices, column, indent) => {
+      const nodes = [];
+      for (const choice of choices)
+        add(
+          choice.label,
+          choice.note,
+          () => this.requestOpen(choice.index, column),
+          { disabled: choice.disabled, indent, list: nodes },
+        );
+      box.replaceChildren(...nodes);
+    };
+
+    let column;
+    if (target.kind === "item") {
+      const item = target.item;
+      column = item.start;
+      const kind = KIND[item.kind];
+      title.append(
+        el(
+          "span",
+          "",
+          `${kind.label} · ${this.whereText(item.start, item.end)}`,
+        ),
+      );
+      const reference = this.reference
+        ? this.reference.slice(item.start, item.end + 1).replaceAll("-", "–")
+        : "";
+      const consensus = this.data.consensus
+        .slice(item.start, item.end + 1)
+        .replaceAll("-", "–")
+        .trim();
+      if (reference || consensus)
+        title.append(
+          el(
+            "span",
+            "abi-av-menu-call",
+            reference ? `${reference} → ${consensus || "–"}` : consensus,
+          ),
+        );
+      sub.textContent = this.cellsText(item.start, item.end, item.rows)
+        .map(
+          ({ row, bases, quality }) =>
+            `${row.label} ${bases.replaceAll("-", "–")}${quality === null ? "" : ` (Q${quality})`}`,
+        )
+        .join(" · ");
+      add("Show the bases", "Enter", () => this.goTo(target.index));
+      rule();
+      heading("Open in Sequence Viewer");
+      const order = [
+        ...item.rows,
+        ...this.rows
+          .map((_row, index) => index)
+          .filter((i) => !item.rows.includes(i)),
+      ];
+      const byIndex = new Map(
+        this.readChoices(column).map((choice) => [choice.index, choice]),
+      );
+      const choices = order.map((index) => byIndex.get(index));
+      fill(list(), choices, column, false);
+    } else if (target.kind === "read") {
+      column = target.column;
+      const info = this.readAt(target.row, column);
+      const row = this.rows[target.row];
+      const entry = this.disagreements.find(
+        (candidate) => candidate.start <= column && candidate.end >= column,
+      );
+      title.append(
+        el(
+          "span",
+          "",
+          info.gap
+            ? `${row.label} · gap`
+            : info.number === null
+              ? row.label
+              : `${row.label} · base ${fmt(info.number)}`,
+        ),
+      );
+      const call = el(
+        "span",
+        "abi-av-menu-call",
+        info.gap
+          ? "no base"
+          : `${info.base}${info.quality === null ? "" : ` · Q${info.quality}`}`,
+      );
+      if (info.quality !== null && info.quality < this.lowQuality)
+        call.classList.add("abi-av-menu-low");
+      title.append(call);
+      const referenceBase = this.reference ? this.reference[column] : null;
+      sub.textContent = [
+        this.whereText(column),
+        referenceBase === null
+          ? null
+          : referenceBase === "-"
+            ? "insertion"
+            : referenceBase,
+        entry ? KIND[entry.kind].label : null,
+      ]
+        .filter(Boolean)
+        .join(" · ");
+      if (options.showBases) {
+        add("Show the bases", "Enter", () => {
+          prefs.zoom = "bases";
+          savePrefs();
+          this.applyZoom();
+          this.selectColumn(column);
+          this.centreOn(column);
+        });
+        rule();
+      }
+      add(
+        "Open in Sequence Viewer",
+        info.number === null
+          ? "O"
+          : `${info.gap ? "near " : ""}base ${fmt(info.number)} · O`,
+        () => this.requestOpen(target.row, column),
+        { strong: true },
+      );
+      const others = this.readChoices(column, target.row);
+      if (others.length) {
+        const reach = others.filter((choice) => !choice.disabled).length;
+        const expanded = Boolean(options.others);
+        add(
+          "Open another read here",
+          `${reach} of ${others.length} ${expanded ? "▴" : "▾"}`,
+          () =>
+            this.openMenu(target, clientX, clientY, {
+              ...options,
+              others: !expanded,
+              refocus: "others",
+            }),
+          { keepOpen: true, expanded },
+        ).dataset.role = "others";
+        if (expanded) fill(list(), others, column, true);
+      }
+      const read = row.read;
+      if (read && info.strandIndex !== null) {
+        rule();
+        const k = info.strandIndex;
+        const [keptStart, keptEnd] = read.kept;
+        add(
+          "Trim before this base",
+          info.gap ? "no base here" : `keeps ${fmt(k + 1)}–${fmt(keptEnd)}`,
+          () => this.requestTrim(target.row, column, "before"),
+          { disabled: info.gap || k <= keptStart },
+        );
+        add(
+          "Trim after this base",
+          info.gap
+            ? "no base here"
+            : `keeps ${fmt(keptStart + 1)}–${fmt(k + 1)}`,
+          () => this.requestTrim(target.row, column, "after"),
+          { disabled: info.gap || k >= keptEnd - 1 },
+        );
+      }
+    } else {
+      column = target.column;
+      const entry = this.disagreements.find(
+        (candidate) => candidate.start <= column && candidate.end >= column,
+      );
+      title.append(el("span", "", this.whereText(column)));
+      const referenceBase = this.reference ? this.reference[column] : null;
+      const consensusBase = this.data.consensus[column];
+      const call =
+        referenceBase === null
+          ? consensusBase.trim()
+          : referenceBase === consensusBase
+            ? referenceBase
+            : `${referenceBase.replace("-", "–")} → ${consensusBase.replace("-", "–").trim() || "–"}`;
+      if (call) title.append(el("span", "abi-av-menu-call", call));
+      const choices = this.readChoices(column);
+      const reach = choices.filter((choice) => !choice.disabled).length;
+      sub.textContent = [
+        `${reach} of ${choices.length} read${choices.length === 1 ? "" : "s"} cover this column`,
+        entry ? KIND[entry.kind].label : null,
+      ]
+        .filter(Boolean)
+        .join(" · ");
+      if (options.showBases) {
+        add("Show the bases", "Enter", () => {
+          prefs.zoom = "bases";
+          savePrefs();
+          this.applyZoom();
+          this.selectColumn(column);
+          this.centreOn(column);
+        });
+        rule();
+      }
+      heading("Open in Sequence Viewer");
+      fill(list(), choices, column, false);
+    }
+
+    rule();
+    const position = this.positions[column];
+    add(
+      "Copy position",
+      position === null ? this.positionText(column, column) : fmt(position),
+      () =>
+        this.copy(
+          position === null
+            ? this.positionText(column, column)
+            : String(position),
+          position === null ? "the position" : fmt(position),
+        ),
+    );
+    const around = this.consensusAround(column);
+    add(
+      "Copy consensus around here",
+      around.span,
+      () => this.copy(around.bases, `${around.bases.length} bp`),
+      { disabled: !around.bases },
+    );
+
+    this.menu.replaceChildren(...items);
+    this.menu.hidden = false;
+    this.menuOpen = true;
+    const rootBox = this.root.getBoundingClientRect();
+    const menuBox = this.menu.getBoundingClientRect();
+    const left = clamp(
+      clientX - rootBox.left + 6,
+      4,
+      Math.max(4, rootBox.width - menuBox.width - 4),
+    );
+    let top = clientY - rootBox.top + 6;
+    if (top + menuBox.height > rootBox.height - 4)
+      top = Math.max(4, clientY - rootBox.top - menuBox.height - 6);
+    this.menu.style.left = `${left}px`;
+    this.menu.style.top = `${top}px`;
+    const focusTarget =
+      (options.refocus &&
+        this.menu.querySelector(`[data-role="${options.refocus}"]`)) ||
+      this.menu.querySelector("button:not(:disabled)");
+    focusTarget?.focus({ preventScroll: true });
+  }
+
+  closeMenu() {
+    if (!this.menu || this.menu.hidden) return;
+    this.menu.hidden = true;
+    this.menu.replaceChildren();
+    this.menuOpen = false;
+  }
+
+  // The target a click at (clientX, clientY) on the canvas points at.
+  targetAt(clientX, clientY) {
+    const box = this.canvas.getBoundingClientRect();
+    const x = clientX - box.left;
+    const y = clientY - box.top;
+    if (x < GUTTER) return null;
+    if (prefs.zoom === "whole") {
+      if (!this.wholeScale) return null;
+      const column = clamp(
+        Math.floor((x - GUTTER) / this.wholeScale),
+        0,
+        this.data.length - 1,
+      );
+      const tops = this.wholeLayout();
+      const index = tops.rows.findIndex(
+        (top) => y >= top && y < top + WHOLE.read,
+      );
+      if (index < 0) return { kind: "column", column, whole: true };
+      // A mark within a few pixels wins: marks are hard to hit at this zoom.
+      const slack = 5 / this.wholeScale;
+      const mark = this.disagreements.findIndex(
+        (item) =>
+          item.rows.includes(index) &&
+          column >= item.start - slack &&
+          column <= item.end + slack,
+      );
+      if (mark >= 0)
+        return { kind: "item", item: this.disagreements[mark], index: mark };
+      return this.rows[index].bases[column] === " "
+        ? { kind: "column", column, whole: true }
+        : { kind: "read", row: index, column, whole: true };
+    }
+    const column = this.columnAt(clientX);
+    if (column === null || column < 0 || column >= this.data.length)
+      return null;
+    const tops = this.layout();
+    const index = tops.rows.findIndex(
+      (top, i) => y >= top && y < (tops.rows[i + 1] ?? tops.height),
+    );
+    if (index >= 0 && this.rows[index].bases[column] !== " ")
+      return { kind: "read", row: index, column };
+    return { kind: "column", column };
+  }
+
+  // Shift+F10, the menu key or the ⋯ button: the menu for the selected column
+  // (or the current disagreement), on the read that disagrees there.
+  openMenuHere(anchor) {
+    if (!this.data) return;
+    const item = this.activeItem();
+    const column = this.selected ?? item?.start ?? null;
+    if (column === null) return;
+    const covering = this.rows
+      .map((_row, index) => index)
+      .filter((index) => this.rows[index].bases[column] !== " ");
+    const rowIndex =
+      item?.rows?.find((index) => covering.includes(index)) ?? covering[0];
+    if (prefs.zoom === "whole") {
+      prefs.zoom = "bases";
+      savePrefs();
+      this.applyZoom();
+    }
+    const visible = this.visibleColumns();
+    if (column < this.offset || column > this.offset + visible - 1)
+      this.centreOn(column);
+    let clientX;
+    let clientY;
+    if (anchor) {
+      const box = anchor.getBoundingClientRect();
+      clientX = box.left;
+      clientY = box.bottom;
+    } else {
+      const box = this.canvas.getBoundingClientRect();
+      const tops = this.layout();
+      clientX = box.left + this.x(column) + this.colWidth();
+      clientY =
+        box.top +
+        (rowIndex === undefined
+          ? (tops.reference ?? tops.consensus) + ROW.reference
+          : (tops.rows[rowIndex + 1] ?? tops.height));
+    }
+    this.openMenu(
+      rowIndex === undefined
+        ? { kind: "column", column }
+        : { kind: "read", row: rowIndex, column },
+      clientX,
+      clientY,
+    );
+  }
+
+  // O: open the read that disagrees (or the first that covers) at the
+  // selected column.
+  openHere() {
+    const item = this.activeItem();
+    const column = this.selected ?? item?.start ?? null;
+    if (column === null) return;
+    const covering = this.rows
+      .map((_row, index) => index)
+      .filter((index) => this.rows[index].bases[column] !== " ");
+    const rowIndex =
+      item?.rows?.find((index) => covering.includes(index)) ?? covering[0];
+    if (rowIndex !== undefined) this.requestOpen(rowIndex, column);
+  }
+
   // ---- navigation -----------------------------------------------------------
 
   goTo(index) {
@@ -1839,8 +2487,60 @@ class AlignmentViewer {
     this.listen(this.prevBtn, "click", () => this.step(-1));
     this.listen(this.nextBtn, "click", () => this.step(1));
     this.listen(this.openBtn, "click", () => {
-      if (this.openSource && this.setTrigger)
-        this.setTrigger("open_read", { source: this.openSource });
+      if (this.openTarget)
+        this.requestOpen(this.openTarget.row, this.openTarget.column);
+    });
+    this.listen(this.moreBtn, "click", () => {
+      if (this.menuOpen) this.closeMenu();
+      else this.openMenuHere(this.moreBtn);
+    });
+
+    // Base menu: right-click a base, a column, a whole-view mark or a table row.
+    this.listen(this.canvas, "contextmenu", (event) => {
+      if (!this.data || !this.setTrigger) return;
+      const target = this.targetAt(event.clientX, event.clientY);
+      if (!target) return;
+      event.preventDefault();
+      if (target.kind !== "item" && prefs.zoom !== "whole")
+        this.selectColumn(target.column);
+      this.openMenu(target, event.clientX, event.clientY, {
+        showBases: Boolean(target.whole),
+      });
+    });
+    this.listen(this.tableBody, "contextmenu", (event) => {
+      const tr = event.target.closest?.("tr[data-index]");
+      if (!tr || !this.setTrigger) return;
+      event.preventDefault();
+      const index = Number(tr.dataset.index);
+      this.openMenu(
+        { kind: "item", item: this.disagreements[index], index },
+        event.clientX,
+        event.clientY,
+      );
+    });
+    this.listen(this.menu, "keydown", (event) => {
+      const buttons = [...this.menu.querySelectorAll("button:not(:disabled)")];
+      const at = buttons.indexOf(document.activeElement);
+      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+        event.preventDefault();
+        const step = event.key === "ArrowDown" ? 1 : -1;
+        buttons[(at + step + buttons.length) % buttons.length]?.focus();
+      } else if (event.key === "Home" || event.key === "End") {
+        event.preventDefault();
+        buttons[event.key === "Home" ? 0 : buttons.length - 1]?.focus();
+      } else if (event.key === "Escape" || event.key === "Tab") {
+        event.preventDefault();
+        this.closeMenu();
+        this.canvas.focus({ preventScroll: true });
+      }
+    });
+    this.listen(document, "pointerdown", (event) => {
+      if (
+        this.menuOpen &&
+        !this.menu.contains(event.target) &&
+        event.target !== this.moreBtn
+      )
+        this.closeMenu();
     });
 
     this.listen(this.tableBody, "click", (event) => {
@@ -1858,6 +2558,7 @@ class AlignmentViewer {
     // Main canvas: drag to move, click to pick a column (bases), click to jump (whole).
     this.listen(this.canvas, "pointerdown", (event) => {
       if (!this.data || event.button !== 0) return;
+      this.closeMenu();
       this.drag = { x: event.clientX, offset: this.offset, moved: false };
       this.canvas.setPointerCapture(event.pointerId);
     });
@@ -1902,6 +2603,7 @@ class AlignmentViewer {
               : 0;
         if (!dx) return;
         event.preventDefault();
+        this.closeMenu();
         this.offset += dx / this.colWidth();
         this.clampOffset();
         this.requestDraw();
@@ -1910,6 +2612,24 @@ class AlignmentViewer {
     );
     this.listen(this.canvas, "keydown", (event) => {
       if (!this.data) return;
+      if (
+        event.key === "ContextMenu" ||
+        (event.key === "F10" && event.shiftKey)
+      ) {
+        event.preventDefault();
+        this.openMenuHere(null);
+        return;
+      }
+      if (event.key === "Escape" && this.menuOpen) {
+        event.preventDefault();
+        this.closeMenu();
+        return;
+      }
+      if ((event.key === "o" || event.key === "O") && this.setTrigger) {
+        event.preventDefault();
+        this.openHere();
+        return;
+      }
       const keys = {
         ArrowLeft: () =>
           this.selectColumn((this.selected ?? Math.round(this.offset)) - 1),

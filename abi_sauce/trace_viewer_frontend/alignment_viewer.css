@@ -178,3 +178,76 @@
 .abi-av-proteins .abi-av-tablewrap {
   margin-top: 0;
 }
+
+/* Base menu (right-click a base). Built on the trace viewer's .abi-tv-menu. */
+
+.abi-av-menu {
+  min-width: 320px;
+  max-width: 420px;
+}
+
+.abi-av-menu .abi-tv-menu-head {
+  opacity: 1;
+}
+
+.abi-av-menu-title {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 16px;
+  font-weight: 600;
+}
+
+.abi-av-menu-call {
+  font-family: var(--st-code-font, monospace);
+  font-size: 13px;
+  font-weight: 400;
+  white-space: nowrap;
+}
+
+.abi-av-menu-low {
+  color: var(--abi-tv-flag);
+}
+
+.abi-av-menu-sub {
+  margin-top: 2px;
+  font-size: 13px;
+  opacity: 0.75;
+}
+
+.abi-av-menu-heading {
+  padding: 6px 10px 2px;
+  font-size: 12px;
+  font-weight: 600;
+  opacity: 0.7;
+}
+
+.abi-av-menu-list {
+  max-height: 248px;
+  overflow-y: auto;
+}
+
+.abi-av-menu .abi-tv-menu-item.abi-av-strong > span:first-child {
+  font-weight: 600;
+}
+
+.abi-av-menu .abi-tv-menu-item.abi-av-indent > span:first-child {
+  padding-left: 16px;
+}
+
+.abi-av-feedback {
+  font-size: 13px;
+  opacity: 0.8;
+}
+
+.abi-av-feedback:empty {
+  display: none;
+}
+
+.abi-av-more {
+  min-width: 34px;
+}
+
+.abi-av-more[hidden] {
+  display: none;
+}

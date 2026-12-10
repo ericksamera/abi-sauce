@@ -341,7 +341,9 @@ def test_payload_from_a_multi_read_alignment_has_traces_and_calls() -> None:
 
 
 def test_open_read_requests_need_a_source() -> None:
-    assert parse_open_read_request({"source": "a.ab1"}) == "a.ab1"
+    request = parse_open_read_request({"source": "a.ab1"})
+    assert request is not None
+    assert (request.source, request.index, request.strand) == ("a.ab1", None, "forward")
     for value in (None, "a.ab1", {"source": ""}, {"source": 3}):
         assert parse_open_read_request(value) is None
 

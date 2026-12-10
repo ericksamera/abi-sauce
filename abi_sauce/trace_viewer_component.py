@@ -42,17 +42,26 @@ def render_trace_viewer(
     on_navigate: Callable[[], None],
     can_undo: bool = False,
     can_redo: bool = False,
+    focus: Mapping[str, Any] | None = None,
 ) -> None:
     """Mount the trace viewer.
 
     ``on_trim`` runs when a trim drag or trim menu action ends, ``on_history``
     on undo/redo and ``on_navigate`` on previous/next sample. Inside them, read
     the request with ``read_trim_request``, ``read_history_request`` or
-    ``read_navigation_request``.
+    ``read_navigation_request``. ``focus`` (``{"record", "base", "nonce"}``)
+    selects and centres one base of that record, once per nonce; ``base`` is a
+    display base index.
     """
+    data: dict[str, Any] = {
+        **payload,
+        "ui": {"can_undo": can_undo, "can_redo": can_redo},
+    }
+    if focus is not None:
+        data["focus"] = dict(focus)
     _trace_viewer(
         key=key,
-        data={**payload, "ui": {"can_undo": can_undo, "can_redo": can_redo}},
+        data=data,
         on_trim_change=on_trim,
         on_history_change=on_history,
         on_navigate_change=on_navigate,

@@ -132,6 +132,9 @@ function defaultHeight() {
 
 const prefs = loadPrefs();
 const viewByRead = new Map();
+// Focus requests already applied (a read opened from an alignment), so that a
+// later rerun or remount does not move the view back.
+const appliedFocus = new Set();
 const viewers = new WeakMap();
 
 function loadPrefs() {
@@ -620,6 +623,7 @@ class Viewer {
       if (this.pending) this.resetKeep();
       this.updateStatus();
       this.requestDraw();
+      this.applyFocus(data.focus, data.record);
       return;
     }
     this.signature = signature;
@@ -654,6 +658,28 @@ class Viewer {
     this.updateStatus();
     this.requestDraw();
     if (sameRead && announce) this.showToast(announce);
+    this.applyFocus(data.focus, data.record);
+  }
+
+  // Select and centre one base, once per request: a read opened at a base
+  // from the alignment viewer. focus.base is a display base index.
+  applyFocus(focus, record) {
+    const read = this.read;
+    if (!focus || !read || focus.record !== record) return;
+    const key = `${record}\u0000${focus.nonce}`;
+    const base = Number(focus.base);
+    if (appliedFocus.has(key) || !Number.isInteger(base)) return;
+    appliedFocus.add(key);
+    const col = clamp(columnForIndex(read, base), 0, read.n - 1);
+    const place = () => {
+      if (this.read !== read) return;
+      const width = this.canvas.clientWidth || 600;
+      this.scrollX = Math.max(0, (col + 0.5) * prefs.cellWidth - width / 2);
+      this.selectColumns(col, col, false);
+    };
+    place();
+    // On a first mount the canvas may not have its width yet.
+    requestAnimationFrame(place);
   }
 
   resetKeep() {

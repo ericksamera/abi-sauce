@@ -11,6 +11,7 @@ import streamlit as st
 
 from abi_sauce.alignment_viewer_component import (
     read_open_read_request,
+    read_trim_read_request,
     render_alignment_viewer,
 )
 from abi_sauce.alignment_state import (
@@ -32,6 +33,13 @@ from abi_sauce.assembly_trace_figure import build_assembly_trace_figure
 from abi_sauce.assembly_types import AssemblyConfig, AssemblyResult
 from abi_sauce.export import to_fasta
 from abi_sauce.models import is_sequence_only
+from abi_sauce.read_navigation import (
+    clear_alignment_focus,
+    keep_window_for_trim,
+    read_alignment_focus,
+    store_read_arrival,
+    strand_window,
+)
 from abi_sauce.reference_alignment import normalize_reference
 from abi_sauce.reference_alignment_exports import format_reference_alignment_fasta
 from abi_sauce.reference_alignment_multi_exports import (
@@ -65,10 +73,21 @@ from abi_sauce.streamlit_cache import (
     compute_saved_alignment_for_definition,
     prepare_batch_for_trim_state,
 )
-from abi_sauce.trim_state import build_record_annotations
+from abi_sauce.trace_viewer import (
+    display_trim_windows,
+    trim_config_for_display_window,
+)
+from abi_sauce.trim_history import record_trim_change
+from abi_sauce.trim_state import (
+    build_record_annotations,
+    resolve_active_trim_config,
+    with_record_trim_config,
+)
+from abi_sauce.trimming import trim_sequence_record
 from abi_sauce.upload_state import get_active_parsed_batch
 from abi_sauce.viewer_state import (
     get_batch_trim_state,
+    set_batch_trim_state,
     set_selected_record_name,
     sync_viewer_session_state,
 )
@@ -76,6 +95,7 @@ from abi_sauce.viewer_state import (
 _ALIGNMENT_SELECT_WIDGET_KEY = "alignments.selected_alignment_widget"
 _CLASSIC_CHART_KEY = "alignments.classic_chart"
 _OPEN_READ_REQUEST_KEY = "alignments.open_read_request"
+_TRIM_NOTICE_KEY = "alignments.trim_notice"
 _VIEWER_KEY_PREFIX = "alignments.viewer"
 _SELECTED_EVENT_WIDGET_KEY = "alignments.selected_event_widget"
 
@@ -121,11 +141,16 @@ _ALIGNED_TRACE_VISIBLE_COLUMNS = 150
 
 st.set_page_config(page_title="Alignments", layout="wide")
 
-# "Open in Sequence Viewer" from the alignment viewer: show that read there.
+# "Open in Sequence Viewer" from the alignment viewer: show that read there. The
+# viewer's callback has stored where it came from (abi_sauce.read_navigation).
 _open_read = st.session_state.pop(_OPEN_READ_REQUEST_KEY, None)
 if isinstance(_open_read, str):
     set_selected_record_name(st.session_state, _open_read)
     st.switch_page("pages/01_sequence_viewer.py")
+
+_trim_notice = st.session_state.pop(_TRIM_NOTICE_KEY, None)
+if isinstance(_trim_notice, str):
+    st.toast(_trim_notice, icon=":material/content_cut:")
 
 st.title("Alignments")
 st.caption(
@@ -564,10 +589,79 @@ def _render_reference_selection(
     )
 
 
-def _apply_open_read(viewer_key: str) -> None:
-    source_filename = read_open_read_request(viewer_key)
-    if source_filename is not None:
-        st.session_state[_OPEN_READ_REQUEST_KEY] = source_filename
+def _apply_open_read(viewer_key: str, definition: AlignmentDefinition) -> None:
+    request = read_open_read_request(viewer_key)
+    if request is None:
+        return
+    parsed_batch = get_active_parsed_batch(st.session_state)
+    record = (
+        None
+        if parsed_batch is None
+        else parsed_batch.parsed_records.get(request.source)
+    )
+    if record is None:
+        return
+    store_read_arrival(
+        st.session_state,
+        request,
+        record_orientation=record.orientation,
+        alignment_id=definition.alignment_id,
+        alignment_name=definition.name,
+    )
+    st.session_state[_OPEN_READ_REQUEST_KEY] = request.source
+
+
+def _apply_trim_read(viewer_key: str) -> None:
+    """Trim a read before or after a base, from the alignment viewer's base menu."""
+    request = read_trim_read_request(viewer_key)
+    parsed_batch = get_active_parsed_batch(st.session_state)
+    if request is None or parsed_batch is None:
+        return
+    record = parsed_batch.parsed_records.get(request.source)
+    if record is None:
+        return
+    trim_state = get_batch_trim_state(st.session_state)
+    current_config = resolve_active_trim_config(
+        trim_state, selected_record_name=request.source
+    )
+    current_result = trim_sequence_record(record, current_config)
+    windows = display_trim_windows(current_result, orientation=record.orientation)
+    window = keep_window_for_trim(
+        request,
+        length=current_result.original_length,
+        keep_start=windows.keep_start,
+        keep_end=windows.keep_end,
+    )
+    if window is None:
+        return
+    submitted_config = trim_config_for_display_window(
+        current_config,
+        current_result,
+        orientation=record.orientation,
+        keep_start=window[0],
+        keep_end=window[1],
+    )
+    if submitted_config == current_config:
+        return
+    updated_state = with_record_trim_config(
+        trim_state, record_name=request.source, trim_config=submitted_config
+    )
+    # Recorded like a trim made in the Sequence Viewer, so it can be undone there.
+    record_trim_change(st.session_state, before=trim_state, after=updated_state)
+    set_batch_trim_state(st.session_state, updated_state)
+
+    trimmed = trim_sequence_record(record, submitted_config)
+    kept = display_trim_windows(trimmed, orientation=record.orientation)
+    start, end = strand_window(
+        kept.keep_start,
+        kept.keep_end,
+        strand=request.strand,
+        length=trimmed.original_length,
+    )
+    st.session_state[_TRIM_NOTICE_KEY] = (
+        f"{request.source} now keeps bases {start + 1:,}–{end:,} "
+        f"({trimmed.trimmed_length:,} bp). Undo it in the Sequence Viewer."
+    )
 
 
 def _render_alignment_section(
@@ -577,6 +671,7 @@ def _render_alignment_section(
     render_classic: Callable[[], None],
 ) -> None:
     """The alignment viewer, or the previous Plotly chart behind a toggle."""
+    definition = computed_alignment.definition
     heading_col, toggle_col = st.columns([6, 1.4], vertical_alignment="bottom")
     with heading_col:
         st.subheader("Aligned reads")
@@ -593,12 +688,21 @@ def _render_alignment_section(
     if payload is None:
         st.warning("The alignment viewer is unavailable for this alignment.")
         return
-    viewer_key = f"{_VIEWER_KEY_PREFIX}.{computed_alignment.definition.alignment_id}"
+    viewer_key = f"{_VIEWER_KEY_PREFIX}.{definition.alignment_id}"
+    # Back from the Sequence Viewer: select and centre the column the read was
+    # opened at (once; the viewer ignores a focus it has already applied).
+    focus = read_alignment_focus(st.session_state)
+    if focus is not None and focus["alignment_id"] != definition.alignment_id:
+        focus = None
     render_alignment_viewer(
         payload,
         key=viewer_key,
-        on_open_read=partial(_apply_open_read, viewer_key),
+        on_open_read=partial(_apply_open_read, viewer_key, definition),
+        on_trim_read=partial(_apply_trim_read, viewer_key),
+        focus=focus,
     )
+    if focus is not None:
+        clear_alignment_focus(st.session_state)
 
 
 def _render_pairwise_result(
@@ -1474,6 +1578,14 @@ prepared_batch = prepare_batch_for_trim_state(
 )
 
 selected_alignment_id = alignment_state.selected_alignment_id
+_focus = read_alignment_focus(st.session_state)
+if _focus is not None and _focus["alignment_id"] in alignment_definitions_by_id:
+    # Back from the Sequence Viewer: show the alignment the read was opened from.
+    selected_alignment_id = _focus["alignment_id"]
+    set_selected_alignment_id(st.session_state, selected_alignment_id)
+    st.session_state.pop(_ALIGNMENT_SELECT_WIDGET_KEY, None)
+elif _focus is not None:
+    clear_alignment_focus(st.session_state)
 select_options: list[str] = list(alignment_definitions_by_id)
 select_index = (
     select_options.index(selected_alignment_id)

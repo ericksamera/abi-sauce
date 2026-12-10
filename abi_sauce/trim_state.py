@@ -88,6 +88,29 @@ def apply_submitted_trim_config(
     )
 
 
+def with_record_trim_config(
+    trim_state: BatchTrimState,
+    *,
+    record_name: str,
+    trim_config: TrimConfig,
+) -> BatchTrimState:
+    """Return trim state in which one record keeps its own trim config.
+
+    Used when a trim is set on one read (a drag or a menu action in the
+    Sequence Viewer, or the base menu in the alignment viewer): the scope
+    becomes "selected" so that the other reads keep the batch config.
+    """
+    return apply_submitted_trim_config(
+        BatchTrimState(
+            trim_scope="selected",
+            global_trim_config=trim_state.global_trim_config,
+            trim_configs_by_record=dict(trim_state.trim_configs_by_record),
+        ),
+        selected_record_name=record_name,
+        submitted_trim_config=trim_config,
+    )
+
+
 def build_record_annotations(
     record_names: Iterable[str],
     trim_configs_by_record: Mapping[str, TrimConfig],

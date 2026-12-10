@@ -29,7 +29,7 @@ from __future__ import annotations
 import base64
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Final, Literal
+from typing import Any, Final, Literal, cast
 
 import numpy as np
 
@@ -45,14 +45,18 @@ from abi_sauce.alignment_frames import (
 from abi_sauce.assembly_trace import AssemblyTraceRowSource
 from abi_sauce.assembly_types import AssemblyResult
 from abi_sauce.models import SequenceRecord, is_sequence_only
+from abi_sauce.read_navigation import ReadStrand, strand_window
 from abi_sauce.reference_alignment_types import (
     AlignmentResult,
     ReferenceMultiAlignmentResult,
 )
 from abi_sauce.sequence_viewer import feature_colour
 from abi_sauce.services.alignment_compute import ComputedAlignment
+from abi_sauce.trace_coordinates import oriented_trim_interval
+from abi_sauce.trace_viewer import display_trim_windows
+from abi_sauce.trimming import TrimResult
 
-ALIGNMENT_VIEWER_PAYLOAD_VERSION: Final[int] = 2
+ALIGNMENT_VIEWER_PAYLOAD_VERSION: Final[int] = 3
 TRACE_SAMPLES_PER_COLUMN: Final[int] = 10
 LOW_QUALITY: Final[int] = 20
 # One read at this quality (or two at LOW_QUALITY) is enough to count an allele
@@ -75,6 +79,7 @@ DisagreementKind = Literal[
 FrameMode = Literal["none", "consensus", "reads"]
 
 _NO_CELL: Final[str] = " "
+_READ_STRANDS: Final[tuple[str, ...]] = ("forward", "reverse_complement")
 _STATE_CODES: Final[dict[str, str]] = {
     "in": "i",
     "shift": "s",
@@ -514,6 +519,51 @@ def _row_trace(
         "samples": samples,
         "b64": base64.b64encode(data.tobytes()).decode("ascii"),
     }
+
+
+# ---- where read bases sit in the read ------------------------------------------------
+
+
+def read_on_strand(
+    record: SequenceRecord,
+    trim_result: TrimResult,
+    *,
+    strand: str,
+) -> dict[str, Any]:
+    """The whole read on the alignment's strand: its length, kept window and the
+    window quality trimming allows, both half-open and 0-based.
+
+    A row's query index ``i`` is base ``kept[0] + i`` of the read on that strand
+    (see ``abi_sauce.read_navigation``).
+    """
+    length = trim_result.original_length
+    read_strand = cast(ReadStrand, strand if strand in _READ_STRANDS else "forward")
+    kept = oriented_trim_interval(
+        raw_record=record, trim_result=trim_result, strand=read_strand
+    )
+    windows = display_trim_windows(trim_result, orientation=record.orientation)
+    window = strand_window(
+        windows.quality_start,
+        windows.quality_end,
+        strand=read_strand,
+        length=length,
+    )
+    return {"length": length, "kept": list(kept), "window": list(window)}
+
+
+def _row_query(row: AlignmentGridRow) -> dict[str, Any] | None:
+    """Query indices of a row's columns: the first, when they run on one by one
+    as columns with bases go by, otherwise one int32 per column (-1 for none)."""
+    indices = [index for index in row.query_indices if index is not None]
+    if not indices:
+        return None
+    if all(b - a == 1 for a, b in zip(indices, indices[1:], strict=False)):
+        return {"first": indices[0]}
+    array = np.array(
+        [-1 if index is None else index for index in row.query_indices],
+        dtype="<i4",
+    )
+    return {"index": base64.b64encode(array.tobytes()).decode("ascii")}
 
 
 # ---- payload ---------------------------------------------------------------------
@@ -1028,9 +1078,16 @@ def build_alignment_viewer_payload(
     title: str,
     row_sources: Mapping[str, AssemblyTraceRowSource | None] | None = None,
     reference_record: SequenceRecord | None = None,
+    row_reads: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Return the JSON-ready payload for the alignment viewer."""
+    """Return the JSON-ready payload for the alignment viewer.
+
+    ``row_reads`` gives, per source filename, where each read's bases sit in
+    the whole read on the alignment's strand (see ``read_on_strand``), so that
+    the browser can name base numbers and trims.
+    """
     row_sources = row_sources or {}
+    row_reads = row_reads or {}
     positions = grid.reference_positions() if grid.reference is not None else []
     column_of = {
         position: column
@@ -1126,6 +1183,12 @@ def build_alignment_viewer_payload(
                 ).decode("ascii"),
                 "span": list(row.span) if row.span is not None else None,
                 "trace": _row_trace(row, row_sources.get(row.source_filename)),
+                "query": _row_query(row),
+                "read": (
+                    dict(row_reads[row.source_filename])
+                    if row.source_filename in row_reads
+                    else None
+                ),
             }
             for row in grid.rows
         ],
@@ -1151,5 +1214,6 @@ __all__ = [
     "grid_from_pairwise",
     "grid_from_reference_multi",
     "grid_from_reference_single",
+    "read_on_strand",
     "reference_record_for",
 ]

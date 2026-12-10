@@ -10,6 +10,7 @@ from abi_sauce.alignment_state import AlignmentDefinition
 from abi_sauce.alignment_viewer import (
     build_alignment_viewer_payload,
     grid_for_computed_alignment,
+    read_on_strand,
     reference_record_for,
 )
 from abi_sauce.assembly_types import AssemblyStrand, MultiAssemblyResult
@@ -287,12 +288,23 @@ def build_alignment_viewer_payload_for(
             and prepared_batch.parsed_records[row.source_filename].trace_data
             is not None
         }
+        row_reads = {
+            row.source_filename: read_on_strand(
+                prepared_batch.parsed_records[row.source_filename],
+                prepared_batch.trim_results[row.source_filename],
+                strand=row.strand,
+            )
+            for row in grid.rows
+            if row.source_filename in prepared_batch.parsed_records
+            and row.source_filename in prepared_batch.trim_results
+        }
         return build_alignment_viewer_payload(
             grid,
             alignment_id=definition.alignment_id,
             title=definition.name,
             row_sources=row_sources,
             reference_record=reference_record,
+            row_reads=row_reads,
         )
 
     return build_cached_figure(

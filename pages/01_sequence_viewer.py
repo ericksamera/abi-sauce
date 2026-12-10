@@ -16,19 +16,28 @@ from typing import Any, cast
 import plotly.graph_objects as go
 import streamlit as st
 
+from abi_sauce.alignment_state import set_selected_alignment_id
 from abi_sauce.chromatogram_figure import build_chromatogram_column_figure
 from abi_sauce.export import to_fasta
-from abi_sauce.models import SequenceOrientation, is_sequence_only
+from abi_sauce.models import SequenceOrientation, SequenceRecord, is_sequence_only
 from abi_sauce.orientation import (
     orient_left_right_values,
     orient_trim_config_for_display,
     raw_trim_config_from_display,
 )
+from abi_sauce.read_navigation import (
+    ReadArrival,
+    clear_read_arrival,
+    keep_arrival_orientation_only,
+    read_read_arrival,
+    shown_orientation,
+    store_alignment_focus,
+)
 from abi_sauce.trim_state import (
     BatchTrimState,
-    apply_submitted_trim_config,
     build_record_annotations,
     resolve_active_trim_config,
+    with_record_trim_config,
 )
 from abi_sauce.streamlit_cache import (
     build_cached_figure,
@@ -165,15 +174,20 @@ def _selected_trim_state_with(
     selected_record_name: str,
     submitted_trim_config: TrimConfig,
 ) -> BatchTrimState:
-    current_trim_state = get_batch_trim_state(st.session_state)
-    return apply_submitted_trim_config(
-        BatchTrimState(
-            trim_scope="selected",
-            global_trim_config=current_trim_state.global_trim_config,
-            trim_configs_by_record=dict(current_trim_state.trim_configs_by_record),
-        ),
-        selected_record_name=selected_record_name,
-        submitted_trim_config=submitted_trim_config,
+    return with_record_trim_config(
+        get_batch_trim_state(st.session_state),
+        record_name=selected_record_name,
+        trim_config=submitted_trim_config,
+    )
+
+
+def _shown_orientation(record_name: str, record: SequenceRecord) -> SequenceOrientation:
+    """The way round the page shows a record: as the alignment it was opened
+    from has it, if it was opened from one, otherwise as the record is displayed."""
+    return shown_orientation(
+        st.session_state,
+        record_name=record_name,
+        record_orientation=record.orientation,
     )
 
 
@@ -190,7 +204,9 @@ def _apply_trim_form() -> None:
     _commit_trim_state(
         _selected_trim_state_with(
             selected_record_name,
-            _trim_config_from_form(orientation=record.orientation),
+            _trim_config_from_form(
+                orientation=_shown_orientation(selected_record_name, record)
+            ),
         )
     )
 
@@ -206,7 +222,10 @@ def _apply_trace_viewer_trim() -> None:
         return
 
     record = parsed_batch.parsed_records.get(selected_record_name)
-    if record is None or record.orientation != request.orientation:
+    if record is None:
+        return
+    orientation = _shown_orientation(selected_record_name, record)
+    if orientation != request.orientation:
         return
 
     current_config = resolve_active_trim_config(
@@ -216,7 +235,7 @@ def _apply_trace_viewer_trim() -> None:
     submitted_config = trim_config_for_display_window(
         current_config,
         trim_sequence_record(record, current_config),
-        orientation=record.orientation,
+        orientation=orientation,
         keep_start=request.keep_start,
         keep_end=request.keep_end,
     )
@@ -274,6 +293,9 @@ def _apply_orientation_toggle() -> None:
     record = parsed_batch.parsed_records.get(selected_record_name)
     if record is None:
         return
+    # A read opened from an alignment may be shown the other way round; the
+    # switch then says how to show it from now on.
+    keep_arrival_orientation_only(st.session_state)
 
     next_orientation: SequenceOrientation = (
         "reverse_complement"
@@ -288,6 +310,45 @@ def _apply_orientation_toggle() -> None:
         source_filename=selected_record_name,
         record=replace(record, orientation=next_orientation),
     )
+
+
+def _markdown_text(text: str) -> str:
+    """Text for st.markdown, with Markdown's special characters escaped."""
+    return "".join(
+        f"\\{character}" if character in "\\`*_{}[]()#+-.!|<>~$" else character
+        for character in text
+    )
+
+
+def _render_arrival_bar(arrival: ReadArrival, *, flipped: bool) -> None:
+    """Where a read opened from an alignment came from, with the way back."""
+    with st.container(border=True):
+        back_col, text_col = st.columns([3, 17], vertical_alignment="center")
+        with back_col:
+            back_clicked = st.button(
+                "Back to alignment",
+                icon=":material/arrow_back:",
+                key="sample_viewer.arrival_back",
+                width="stretch",
+            )
+        with text_col:
+            where = arrival.where or ""
+            text = f"From **{_markdown_text(arrival.alignment_name)}**"
+            if where:
+                text += f", {_markdown_text(where[0].lower() + where[1:])}"
+            details = []
+            if arrival.call:
+                details.append(f"this read: {_markdown_text(arrival.call)}")
+            if flipped:
+                details.append("shown reverse-complemented, as in the alignment")
+            if details:
+                text += " · " + " · ".join(details)
+            st.markdown(text)
+    if back_clicked:
+        store_alignment_focus(st.session_state, arrival)
+        set_selected_alignment_id(st.session_state, arrival.alignment_id)
+        clear_read_arrival(st.session_state)
+        st.switch_page("pages/04_alignments.py")
 
 
 def _render_trim_popover(*, orientation: SequenceOrientation) -> None:
@@ -523,6 +584,9 @@ sample_selectbox_key = (
 )
 st.session_state[_SAMPLE_SELECTBOX_KEY_NAME] = sample_selectbox_key
 
+# Filled once the sample is known: the bar for a read opened from an alignment.
+arrival_slot = st.container()
+
 sample_col, previous_col, next_col, position_col = st.columns(
     [30, 1.4, 1.4, 2.4],
     vertical_alignment="bottom",
@@ -563,6 +627,25 @@ with position_col:
     st.caption(f"{selected_record_index + 1} of {len(record_names)}")
 set_selected_record_name(st.session_state, selected_record_name)
 record = parsed_records[selected_record_name]
+
+# A read opened from an alignment is shown the way round the alignment has it,
+# with its base selected, until another sample is picked.
+arrival = read_read_arrival(st.session_state)
+if arrival is not None and arrival.record != selected_record_name:
+    clear_read_arrival(st.session_state)
+    arrival = None
+shown = _shown_orientation(selected_record_name, record)
+flipped_for_alignment = shown != record.orientation
+if flipped_for_alignment:
+    record = replace(record, orientation=shown)
+if arrival is not None and not is_sequence_only(record):
+    with arrival_slot:
+        _render_arrival_bar(arrival, flipped=flipped_for_alignment)
+trace_focus = (
+    {"record": selected_record_name, "base": arrival.base, "nonce": arrival.nonce}
+    if arrival is not None and arrival.base is not None
+    else None
+)
 
 orientation_is_reverse_complement = record.orientation == "reverse_complement"
 should_refresh_orientation_widget = (
@@ -654,6 +737,7 @@ if not use_classic_chart:
             on_navigate=_apply_trace_viewer_navigation,
             can_undo=can_undo(st.session_state, trim_state),
             can_redo=can_redo(st.session_state, trim_state),
+            focus=trace_focus,
         )
 else:
     # Views and figure depend only on the record, its trim and the theme; cache them
