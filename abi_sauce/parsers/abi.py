@@ -83,13 +83,15 @@ def _extract_qualities(bio_record: BioSeqRecord) -> list[int] | None:
     raw_qualities = bio_record.letter_annotations.get("phred_quality")
     if raw_qualities is None:
         return None
-    return [int(value) for value in raw_qualities]
+    return list(map(int, raw_qualities))
 
 
 def _extract_trace_data(raw_annotations: dict[str, Any]) -> TraceData | None:
     """Extract ABI trace channels and peak locations from ABIF raw annotations."""
+    # ``map(int, ...)`` keeps the explicit int coercion but runs in C: each trace
+    # has ~4 x 16k samples, so a per-element comprehension dominates parsing.
     channels = {
-        key: [int(value) for value in raw_annotations.get(key, [])]
+        key: list(map(int, raw_annotations.get(key, [])))
         for key in _TRACE_KEYS
         if key in raw_annotations
     }
@@ -103,7 +105,7 @@ def _extract_trace_data(raw_annotations: dict[str, Any]) -> TraceData | None:
 
     return TraceData(
         channels=channels,
-        base_positions=[int(value) for value in base_positions_raw],
+        base_positions=list(map(int, base_positions_raw)),
         channel_order=channel_order,
     )
 

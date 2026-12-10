@@ -7,7 +7,7 @@ import numpy as np
 import plotly.graph_objects as go
 import plotly.io as pio
 
-from abi_sauce.plotly_payload import trace_dict
+from abi_sauce.plotly_payload import background_bar_trace, trace_dict
 
 
 def test_trace_dict_converts_arrays_by_content() -> None:
@@ -77,4 +77,66 @@ def test_trace_dict_figure_serializes_to_the_same_values_as_plain_lists() -> Non
 
     assert _decoded(json.loads(pio.to_json(fast))) == _decoded(
         json.loads(pio.to_json(plain))
+    )
+
+
+def _expand(trace, unit):
+    """Expand merged bars back into unit-width cells: (center, colour)."""
+    cells = []
+    for center, width, color in zip(
+        trace["x"].tolist(),
+        trace["width"].tolist(),
+        trace["marker"]["color"].tolist(),
+        strict=True,
+    ):
+        count = round(width / unit)
+        left = center - width / 2.0
+        cells += [(left + unit * (index + 0.5), color) for index in range(count)]
+    return cells
+
+
+def test_background_bar_trace_merges_touching_cells_of_one_colour() -> None:
+    x_values = [0.5, 1.5, 2.5, 3.5, 4.5, 7.5, 8.5, 9.5]
+    colors = ["a", "a", "b", "b", "a", "a", "a", "c"]
+
+    trace = background_bar_trace(
+        x_values=x_values,
+        y_base=2.0,
+        height=0.9,
+        width=1.0,
+        colors=colors,
+        name="row background",
+    )
+
+    # runs: a[0-2) b[2-4) a[4-5) | gap | a[7-9) c[9-10)
+    assert trace["x"].tolist() == [1.0, 3.0, 4.5, 8.0, 9.5]
+    assert trace["width"].tolist() == [2.0, 2.0, 1.0, 2.0, 1.0]
+    assert trace["marker"]["color"].tolist() == ["a", "b", "a", "a", "c"]
+    assert trace["base"].tolist() == [2.0] * 5
+    assert trace["y"].tolist() == [0.9] * 5
+    assert _expand(trace, 1.0) == list(zip(x_values, colors, strict=True))
+    assert trace["hoverinfo"] == "skip"
+    assert trace["name"] == "row background"
+
+
+def test_background_bar_trace_handles_fractional_cell_widths() -> None:
+    width = 0.7
+    x_values = [width * (index + 0.5) for index in range(6)]
+    colors = ["a", "a", "a", "b", "b", "a"]
+
+    trace = background_bar_trace(
+        x_values=x_values,
+        y_base=0.0,
+        height=1.0,
+        width=width,
+        colors=colors,
+        name="band",
+    )
+
+    assert trace["marker"]["color"].tolist() == ["a", "b", "a"]
+    expanded = _expand(trace, width)
+    assert [color for _, color in expanded] == colors
+    assert all(
+        abs(center - expected) < 1e-9
+        for (center, _), expected in zip(expanded, x_values, strict=True)
     )

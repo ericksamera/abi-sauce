@@ -35,6 +35,79 @@ def trace_dict(trace_type: str, **properties: Any) -> dict[str, Any]:
     return {"type": trace_type, **_convert_mapping(properties)}
 
 
+def background_bar_trace(
+    *,
+    x_values: Sequence[float],
+    y_base: float,
+    height: float,
+    width: float,
+    colors: Sequence[str],
+    name: str,
+) -> dict[str, Any]:
+    """Return one hover-less bar trace that shades equal-width cells by colour.
+
+    Adjacent cells that share a colour are drawn as one bar covering the same
+    span. That draws the same shading with far fewer bars: an alignment view has
+    one cell per column, mostly in long same-coloured runs. It also avoids a
+    per-cell colour check in Plotly and a per-cell SVG rect in the browser.
+    """
+    centers, widths, run_colors = _merge_adjacent_cells(
+        x_values,
+        width=width,
+        colors=colors,
+    )
+    return trace_dict(
+        "bar",
+        x=centers,
+        y=[height] * len(centers),
+        base=[y_base] * len(centers),
+        width=widths,
+        name=name,
+        showlegend=False,
+        marker={"color": run_colors, "line": {"width": 0}},
+        hoverinfo="skip",
+        hovertemplate=None,
+    )
+
+
+def _merge_adjacent_cells(
+    x_values: Sequence[float],
+    *,
+    width: float,
+    colors: Sequence[str],
+) -> tuple[list[float], list[float], list[str]]:
+    """Merge runs of touching, same-coloured cells centred at ``x_values``."""
+    half_width = width / 2.0
+    tolerance = 1e-9 * max(1.0, abs(width))
+    centers: list[float] = []
+    widths: list[float] = []
+    run_colors: list[str] = []
+    run_left = run_right = 0.0
+    run_color: str | None = None
+
+    for center, color in zip(x_values, colors, strict=True):
+        left = center - half_width
+        right = center + half_width
+        if (
+            run_color is not None
+            and color == run_color
+            and abs(left - run_right) <= tolerance
+        ):
+            run_right = right
+            continue
+        if run_color is not None:
+            centers.append((run_left + run_right) / 2.0)
+            widths.append(run_right - run_left)
+            run_colors.append(run_color)
+        run_left, run_right, run_color = left, right, color
+
+    if run_color is not None:
+        centers.append((run_left + run_right) / 2.0)
+        widths.append(run_right - run_left)
+        run_colors.append(run_color)
+    return centers, widths, run_colors
+
+
 def _convert_mapping(properties: Mapping[str, Any]) -> dict[str, Any]:
     return {key: _convert_value(value) for key, value in properties.items()}
 
@@ -115,4 +188,4 @@ def _is_real_type(element_type: type) -> bool:
     return issubclass(element_type, Real) and not issubclass(element_type, bool)
 
 
-__all__ = ["trace_dict"]
+__all__ = ["background_bar_trace", "trace_dict"]

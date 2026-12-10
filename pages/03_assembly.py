@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import cast
 from urllib.parse import quote
 
+import plotly.graph_objects as go
 import streamlit as st
 
 from abi_sauce.assembly_exports import format_assembly_alignment_fasta
@@ -35,6 +36,8 @@ from abi_sauce.models import SequenceRecord
 from abi_sauce.services.assembly_compute import ComputedAssembly
 from abi_sauce.services.assembly_export import prepare_assembly_download
 from abi_sauce.streamlit_cache import (
+    build_cached_figure,
+    build_prepared_batch_cache_key,
     build_selected_assembly_trace_view,
     compute_saved_assemblies_for_definitions,
     prepare_batch_for_trim_state,
@@ -920,34 +923,53 @@ if selected_result is None:
 
 consensus_record = selected_computed_assembly.consensus_record
 theme_type = str(getattr(getattr(st.context, "theme", None), "type", "light"))
-assembly_trace_view = build_selected_assembly_trace_view(
-    prepared_batch,
-    selected_computed_assembly,
+
+
+def _build_selected_assembly_figure() -> go.Figure | None:
+    assembly_trace_view = build_selected_assembly_trace_view(
+        prepared_batch,
+        selected_computed_assembly,
+    )
+    if assembly_trace_view is None:
+        return None
+    figure = build_assembly_trace_figure(
+        assembly_trace_view,
+        theme_type=theme_type,
+    )
+    figure.update_xaxes(
+        range=_centered_alignment_x_range(
+            alignment_length=assembly_trace_view.alignment_length,
+            cell_width=assembly_trace_view.cell_width,
+            center_column_index=None,
+        )
+    )
+    figure.update_layout(
+        height=max(
+            _ALIGNED_TRACE_MIN_HEIGHT_PX,
+            _ALIGNED_TRACE_BASE_HEIGHT_PX
+            + (len(assembly_trace_view.rows) * _ALIGNED_TRACE_ROW_HEIGHT_PX),
+        ),
+        margin={"l": 24, "r": 24, "t": 24, "b": 56},
+    )
+    return figure
+
+
+# The trace view and figure are a pure function of (batch, definition, theme);
+# reuse them across reruns instead of rebuilding every column on each click.
+aligned_trace_figure = build_cached_figure(
+    figure_key=(
+        "assembly",
+        build_prepared_batch_cache_key(prepared_batch),
+        selected_computed_assembly.definition,
+        theme_type,
+    ),
+    build=_build_selected_assembly_figure,
 )
-if assembly_trace_view is None:
+if aligned_trace_figure is None:
     st.error("Aligned trace view could not be built for the selected assembly.")
     st.stop()
 
 st.subheader("Aligned electropherogram view")
-aligned_trace_figure = build_assembly_trace_figure(
-    assembly_trace_view,
-    theme_type=theme_type,
-)
-aligned_trace_figure.update_xaxes(
-    range=_centered_alignment_x_range(
-        alignment_length=assembly_trace_view.alignment_length,
-        cell_width=assembly_trace_view.cell_width,
-        center_column_index=None,
-    )
-)
-aligned_trace_figure.update_layout(
-    height=max(
-        _ALIGNED_TRACE_MIN_HEIGHT_PX,
-        _ALIGNED_TRACE_BASE_HEIGHT_PX
-        + (len(assembly_trace_view.rows) * _ALIGNED_TRACE_ROW_HEIGHT_PX),
-    ),
-    margin={"l": 24, "r": 24, "t": 24, "b": 56},
-)
 st.plotly_chart(
     aligned_trace_figure,
     width="stretch",

@@ -175,14 +175,20 @@ def build_chromatogram_column_view(
     *,
     cell_width: float = 1.0,
     samples_per_base: int = 16,
+    raw_view: ChromatogramView | None = None,
 ) -> ChromatogramColumnView:
-    """Project one chromatogram onto a fixed-width base-column grid."""
+    """Project one chromatogram onto a fixed-width base-column grid.
+
+    Pass ``raw_view`` (``build_chromatogram_view(record, trim_result)``) when it is
+    already built, to avoid building it twice.
+    """
     if cell_width <= 0:
         raise ValueError("cell_width must be > 0")
     if samples_per_base < 2:
         raise ValueError("samples_per_base must be >= 2")
 
-    raw_view = build_chromatogram_view(record, trim_result)
+    if raw_view is None:
+        raw_view = build_chromatogram_view(record, trim_result)
     if not raw_view.is_renderable:
         return ChromatogramColumnView(
             is_renderable=False,

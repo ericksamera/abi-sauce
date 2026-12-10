@@ -3,12 +3,9 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import cast
 
+import plotly.graph_objects as go
 import streamlit as st
 
-from abi_sauce.chromatogram import (
-    build_chromatogram_column_view,
-    build_chromatogram_view,
-)
 from abi_sauce.chromatogram_figure import build_chromatogram_column_figure
 from abi_sauce.export import to_fasta
 from abi_sauce.models import SequenceOrientation
@@ -23,7 +20,12 @@ from abi_sauce.trim_state import (
     build_record_annotations,
     resolve_active_trim_config,
 )
-from abi_sauce.streamlit_cache import prepare_batch_for_trim_state
+from abi_sauce.streamlit_cache import (
+    build_cached_figure,
+    build_chromatogram_cache_key,
+    build_chromatogram_views,
+    prepare_batch_for_trim_state,
+)
 from abi_sauce.trimming import TrimConfig
 from abi_sauce.upload_state import get_active_parsed_batch, update_active_parsed_record
 from abi_sauce.viewer_state import (
@@ -230,8 +232,12 @@ display_bases_removed_left, display_bases_removed_right = orient_left_right_valu
     trim_result.bases_removed_right,
     record.orientation,
 )
-raw_chromatogram_view = build_chromatogram_view(record, trim_result)
-column_chromatogram_view = build_chromatogram_column_view(record, trim_result)
+# Views and figure depend only on the record, its trim and the theme; cache them so
+# clicks elsewhere on the page do not resample every base of the trace again.
+raw_chromatogram_view, column_chromatogram_view = build_chromatogram_views(
+    record,
+    trim_result,
+)
 
 st.toggle(
     "Reverse-complement",
@@ -252,13 +258,25 @@ if not column_chromatogram_view.is_renderable:
     )
 else:
     theme_type = str(getattr(getattr(st.context, "theme", None), "type", "light"))
-    figure = build_chromatogram_column_figure(
-        column_chromatogram_view,
-        theme_type=theme_type,
-    )
-    figure.update_layout(
-        height=500,
-        margin={"l": 24, "r": 24, "t": 24, "b": 24},
+
+    def _build_sample_figure() -> go.Figure:
+        sample_figure = build_chromatogram_column_figure(
+            column_chromatogram_view,
+            theme_type=theme_type,
+        )
+        sample_figure.update_layout(
+            height=500,
+            margin={"l": 24, "r": 24, "t": 24, "b": 24},
+        )
+        return sample_figure
+
+    figure = build_cached_figure(
+        figure_key=(
+            "chromatogram_columns",
+            build_chromatogram_cache_key(record, trim_result),
+            theme_type,
+        ),
+        build=_build_sample_figure,
     )
     st.plotly_chart(
         figure,

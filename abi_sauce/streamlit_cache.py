@@ -2,9 +2,8 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable
 import hashlib
-from typing import TypeAlias
+from typing import TypeAlias, TypeVar, cast
 
-import plotly.graph_objects as go
 import streamlit as st
 
 from abi_sauce.alignment_state import AlignmentDefinition
@@ -16,6 +15,12 @@ from abi_sauce.assembly_trace import (
     build_assembly_trace_row_source,
     build_multi_assembly_trace_view,
     build_pairwise_assembly_trace_view,
+)
+from abi_sauce.chromatogram import (
+    ChromatogramColumnView,
+    ChromatogramView,
+    build_chromatogram_column_view,
+    build_chromatogram_view,
 )
 from abi_sauce.models import SequenceRecord, encode_int_sequence
 from abi_sauce.services.alignment_compute import (
@@ -53,6 +58,10 @@ from abi_sauce.trimming import TrimConfig, TrimResult, trim_sequence_record
 #   these results as immutable.
 # * Per-record trimming is not cached: trimming a 96-read plate takes a few
 #   milliseconds, which is cheaper than any cache lookup for it.
+# * Views and figures that pages rebuild on every rerun (chromatogram views,
+#   alignment/assembly figures) are cached per input key via
+#   ``build_chromatogram_views`` and ``build_cached_figure``, so a click elsewhere
+#   on a page does not resample traces or rebuild Plotly figures.
 
 ParsedBatchCacheKey: TypeAlias = tuple[
     BatchSignature,
@@ -77,11 +86,14 @@ ComputedAssemblyCacheKey: TypeAlias = tuple[
 ]
 AssemblyTraceRowSourceCacheKey: TypeAlias = tuple[str, str, AssemblyStrand]
 FigureCacheKey: TypeAlias = tuple[object, ...]
+ChromatogramCacheKey: TypeAlias = tuple[str, str]
+_Built = TypeVar("_Built")
 
 _PREPARED_BATCH_CACHE_VERSION = 4
 _COMPUTED_ASSEMBLIES_CACHE_VERSION = 2
 _COMPUTED_ALIGNMENT_CACHE_VERSION = 1
 _FIGURE_CACHE_VERSION = 1
+_CHROMATOGRAM_VIEWS_CACHE_VERSION = 1
 _ASSEMBLY_TRACE_ROW_SOURCE_CACHE_VERSION = 1
 _ASSEMBLY_TRACE_VIEW_CACHE_VERSION = 2
 
@@ -194,8 +206,8 @@ def _build_figure_cached(
     *,
     cache_version: int,
     figure_key: FigureCacheKey,
-    _build: Callable[[], go.Figure],
-) -> go.Figure:
+    _build: Callable[[], object],
+) -> object:
     """Build one figure per key (see ``build_cached_figure``)."""
     return _build()
 
@@ -203,22 +215,66 @@ def _build_figure_cached(
 def build_cached_figure(
     *,
     figure_key: FigureCacheKey,
-    build: Callable[[], go.Figure],
-) -> go.Figure:
+    build: Callable[[], _Built],
+) -> _Built:
     """Build a Plotly figure once per key and reuse it on later reruns.
 
     ``figure_key`` must capture every input ``build`` depends on. The figure is
     shared across reruns and sessions, so apply all layout changes inside
-    ``build`` and never mutate the returned figure.
+    ``build`` and never mutate the returned figure. ``build`` may return
+    ``None`` (e.g. when its view cannot be built); that result is cached too.
     """
-    return _build_figure_cached(
-        cache_version=_FIGURE_CACHE_VERSION,
-        figure_key=figure_key,
-        _build=build,
+    return cast(
+        _Built,
+        _build_figure_cached(
+            cache_version=_FIGURE_CACHE_VERSION,
+            figure_key=figure_key,
+            _build=build,
+        ),
     )
 
 
-@st.cache_data(show_spinner=False, max_entries=256)
+def build_chromatogram_cache_key(
+    record: SequenceRecord,
+    trim_result: TrimResult,
+) -> ChromatogramCacheKey:
+    """Return a stable cache key for one record's chromatogram views."""
+    return (
+        _sequence_record_cache_digest(record),
+        _trim_result_cache_digest(trim_result),
+    )
+
+
+@st.cache_resource(show_spinner=False, max_entries=32)
+def _build_chromatogram_views_cached(
+    *,
+    cache_version: int,
+    chromatogram_key: ChromatogramCacheKey,
+    _record: SequenceRecord,
+    _trim_result: TrimResult,
+) -> tuple[ChromatogramView, ChromatogramColumnView]:
+    """Return the raw and column chromatogram views for one record and trim."""
+    raw_view = build_chromatogram_view(_record, _trim_result)
+    return (
+        raw_view,
+        build_chromatogram_column_view(_record, _trim_result, raw_view=raw_view),
+    )
+
+
+def build_chromatogram_views(
+    record: SequenceRecord,
+    trim_result: TrimResult,
+) -> tuple[ChromatogramView, ChromatogramColumnView]:
+    """Return cached raw and column chromatogram views (treat as read-only)."""
+    return _build_chromatogram_views_cached(
+        cache_version=_CHROMATOGRAM_VIEWS_CACHE_VERSION,
+        chromatogram_key=build_chromatogram_cache_key(record, trim_result),
+        _record=record,
+        _trim_result=trim_result,
+    )
+
+
+@st.cache_resource(show_spinner=False, max_entries=64)
 def _build_assembly_trace_row_source_cached(
     *,
     cache_version: int,
@@ -310,7 +366,7 @@ def prepare_batch_for_trim_state(
     )
 
 
-@st.cache_data(show_spinner=False, max_entries=64)
+@st.cache_resource(show_spinner=False, max_entries=16)
 def _compute_saved_assemblies_cached(
     *,
     cache_version: int,
@@ -367,7 +423,7 @@ def compute_saved_alignment_for_definition(
     )
 
 
-@st.cache_data(show_spinner=False, max_entries=64)
+@st.cache_resource(show_spinner=False, max_entries=16)
 def _build_selected_assembly_trace_view_cached(
     *,
     cache_version: int,

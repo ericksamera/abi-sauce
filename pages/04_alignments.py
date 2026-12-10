@@ -576,24 +576,25 @@ def _render_pairwise_result(
     with metric_col_5:
         st.metric("Conflict columns", result.conflict_count)
 
-    assembly_trace_view = build_selected_assembly_trace_view(
-        prepared_batch,
-        computed_assembly,
-    )
-    if assembly_trace_view is not None:
-        st.subheader("Aligned electropherogram view")
-        aligned_trace_figure = build_assembly_trace_figure(
+    def _build_pairwise_figure() -> go.Figure | None:
+        assembly_trace_view = build_selected_assembly_trace_view(
+            prepared_batch,
+            computed_assembly,
+        )
+        if assembly_trace_view is None:
+            return None
+        figure = build_assembly_trace_figure(
             assembly_trace_view,
             theme_type=theme_type,
         )
-        aligned_trace_figure.update_xaxes(
+        figure.update_xaxes(
             range=_centered_alignment_x_range(
                 alignment_length=assembly_trace_view.alignment_length,
                 cell_width=assembly_trace_view.cell_width,
                 center_column_index=None,
             )
         )
-        aligned_trace_figure.update_layout(
+        figure.update_layout(
             height=max(
                 _ALIGNED_TRACE_MIN_HEIGHT_PX,
                 _ALIGNED_TRACE_BASE_HEIGHT_PX
@@ -601,6 +602,20 @@ def _render_pairwise_result(
             ),
             margin={"l": 24, "r": 24, "t": 24, "b": 56},
         )
+        return figure
+
+    # Pure function of (batch, definition, theme): reuse across reruns.
+    aligned_trace_figure = build_cached_figure(
+        figure_key=(
+            "pairwise",
+            build_prepared_batch_cache_key(prepared_batch),
+            computed_alignment.definition,
+            theme_type,
+        ),
+        build=_build_pairwise_figure,
+    )
+    if aligned_trace_figure is not None:
+        st.subheader("Aligned electropherogram view")
         st.plotly_chart(
             aligned_trace_figure,
             width="stretch",

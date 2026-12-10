@@ -17,6 +17,10 @@ from abi_sauce.assembly_trace import (
     build_multi_assembly_trace_view,
     build_pairwise_assembly_trace_view,
 )
+from abi_sauce.chromatogram import (
+    build_chromatogram_column_view,
+    build_chromatogram_view,
+)
 from abi_sauce.models import SequenceRecord, SequenceUpload, TraceData
 from abi_sauce.services.alignment_compute import compute_saved_alignment
 from abi_sauce.services.assembly_compute import compute_saved_assemblies
@@ -26,6 +30,7 @@ import abi_sauce.streamlit_cache as streamlit_cache
 from abi_sauce.streamlit_cache import (
     build_assembly_trace_row_source_for_member,
     build_cached_figure,
+    build_chromatogram_views,
     build_parsed_batch_cache_key,
     build_selected_assembly_trace_view,
     build_trim_inputs_cache_key,
@@ -465,3 +470,31 @@ def test_build_cached_figure_builds_once_per_key() -> None:
     assert again is first
     assert other is not first
     assert build_calls == ["one", "two"]
+
+
+def test_build_chromatogram_views_matches_direct_builders_and_reuses_result() -> None:
+    streamlit_cache.clear_streamlit_caches()
+    prepared_batch = apply_trim_configs(make_parsed_batch())
+    record = prepared_batch.parsed_records["left.ab1"]
+    trim_result = prepared_batch.trim_results["left.ab1"]
+
+    raw_view, column_view = build_chromatogram_views(record, trim_result)
+    again = build_chromatogram_views(record, trim_result)
+
+    assert raw_view == build_chromatogram_view(record, trim_result)
+    assert column_view == build_chromatogram_column_view(record, trim_result)
+    assert again[0] is raw_view and again[1] is column_view
+
+
+def test_build_chromatogram_views_tracks_orientation() -> None:
+    streamlit_cache.clear_streamlit_caches()
+    prepared_batch = apply_trim_configs(make_parsed_batch())
+    record = prepared_batch.parsed_records["left.ab1"]
+    trim_result = prepared_batch.trim_results["left.ab1"]
+    flipped = replace(record, orientation="reverse_complement")
+
+    forward_views = build_chromatogram_views(record, trim_result)
+    flipped_views = build_chromatogram_views(flipped, trim_result)
+
+    assert flipped_views[1] == build_chromatogram_column_view(flipped, trim_result)
+    assert flipped_views[1] != forward_views[1]

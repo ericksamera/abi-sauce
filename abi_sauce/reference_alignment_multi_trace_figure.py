@@ -5,7 +5,7 @@ from typing import Final
 
 import plotly.graph_objects as go
 
-from abi_sauce.plotly_payload import trace_dict
+from abi_sauce.plotly_payload import background_bar_trace, trace_dict
 from abi_sauce.reference_alignment_multi_trace import (
     ReferenceMultiAlignmentTraceCell,
     ReferenceMultiAlignmentTraceChannelSegment,
@@ -407,18 +407,15 @@ def _add_background_bars(
 ) -> None:
     if not x_values:
         return
+
     figure.add_trace(
-        trace_dict(
-            "bar",
-            x=x_values,
-            y=[height] * len(x_values),
-            base=[y_base] * len(x_values),
-            width=[width] * len(x_values),
+        background_bar_trace(
+            x_values=x_values,
+            y_base=y_base,
+            height=height,
+            width=width,
+            colors=colors,
             name=name,
-            showlegend=False,
-            marker={"color": colors, "line": {"width": 0}},
-            hoverinfo="skip",
-            hovertemplate=None,
         )
     )
 
