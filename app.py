@@ -9,19 +9,13 @@ from abi_sauce.batch_download_ui import render_batch_download_controls
 from abi_sauce.streamlit_cache import prepare_batch_for_trim_state
 from abi_sauce.viewer_state import get_batch_trim_state
 from abi_sauce.services.batch_export import prepare_batch_download
-from abi_sauce.services.batch_parse import (
-    UploadedFileLike,
-    build_batch_signature,
-    normalize_uploaded_files,
-    parse_uploads,
-)
+from abi_sauce.parsers.sequence_files import SEQUENCE_FILE_SUFFIXES
+from abi_sauce.services.batch_parse import TRACE_FILE_SUFFIXES, UploadedFileLike
+from abi_sauce.upload_notices import queue_upload_notices, show_upload_notices
 from abi_sauce.upload_state import (
+    add_uploaded_files_to_active_batch,
     clear_active_batch,
-    get_active_batch_signature,
     get_active_parsed_batch,
-    get_active_uploads,
-    merge_uploads,
-    set_active_parsed_batch,
 )
 from abi_sauce.viewer_state import clear_viewer_session_state
 from abi_sauce.assembly_state import clear_assembly_session_state
@@ -100,32 +94,24 @@ def _restart_session_dialog() -> None:
 
 
 def _activate_uploaded_files(uploaded_files: Sequence[UploadedFileLike]) -> None:
-    uploads = merge_uploads(
-        get_active_uploads(st.session_state),
-        normalize_uploaded_files(uploaded_files),
-    )
-    next_signature = build_batch_signature(uploads)
-    if next_signature == get_active_batch_signature(st.session_state):
-        _bump_uploader_nonce()
-        return
-
-    with st.spinner("Parsing uploaded ABI files..."):
-        set_active_parsed_batch(st.session_state, parse_uploads(uploads))
+    with st.spinner("Reading uploaded files..."):
+        outcome = add_uploaded_files_to_active_batch(st.session_state, uploaded_files)
+    queue_upload_notices(st.session_state, outcome)
     _bump_uploader_nonce()
 
 
 @st.dialog(
-    "Load ABI trace files",
+    "Load trace and sequence files",
     width="small",
     on_dismiss="rerun",
 )
 def _upload_batch_dialog() -> None:
     st.caption(
-        "Load ABI trace files into the shared session batch. New filenames are appended; reloading the same filename replaces that entry."
+        "Load ABI traces (.ab1) and reference sequences (FASTA, GenBank or ApE) into the shared session batch. New filenames are appended; reloading the same filename replaces that entry."
     )
     uploaded_files = st.file_uploader(
-        "Choose one or more ABI trace files",
-        type=["ab1", "abi"],
+        "Choose trace or sequence files",
+        type=[*TRACE_FILE_SUFFIXES, *SEQUENCE_FILE_SUFFIXES],
         accept_multiple_files=True,
         key=_active_uploader_key(),
     )
@@ -154,7 +140,7 @@ def _upload_batch_dialog() -> None:
 
     if load_clicked:
         if not uploaded_files:
-            st.warning("Choose one or more .ab1 files to load.")
+            st.warning("Choose one or more files to load.")
             return
         _activate_uploaded_files(uploaded_files)
         st.rerun()
@@ -222,6 +208,13 @@ active_parsed_batch = get_active_parsed_batch(st.session_state)
 pages = [
     st.Page("pages/00_home.py", title="Home", icon=":material/home:"),
 ]
+# Always listed, so there is an obvious place to open a FASTA, GenBank or ApE
+# file even before any trace is loaded; the page has its own file picker.
+sequence_viewer_page = st.Page(
+    "pages/05_sequence_viewer.py",
+    title="Sequence Viewer",
+    icon=":material/genetics:",
+)
 
 if active_parsed_batch is not None and active_parsed_batch.parsed_records:
     pages.extend(
@@ -231,6 +224,7 @@ if active_parsed_batch is not None and active_parsed_batch.parsed_records:
                 title="Sample Viewer",
                 icon=":material/biotech:",
             ),
+            sequence_viewer_page,
             st.Page(
                 "pages/04_alignments.py",
                 title="Alignments",
@@ -243,6 +237,8 @@ if active_parsed_batch is not None and active_parsed_batch.parsed_records:
             ),
         ]
     )
+else:
+    pages.append(sequence_viewer_page)
 
 current_page = st.navigation(
     pages,
@@ -251,7 +247,8 @@ current_page = st.navigation(
 
 st.sidebar.title(":apple: abi-sauce")
 st.sidebar.caption(
-    "Use the shared active batch across Home, Sample Viewer, Alignments, and Assembly."
+    "Traces and sequences loaded here are shared across Home, Sample Viewer, "
+    "Sequence Viewer, Alignments, and Assembly."
 )
 
 load_button_label = "Upload Files" if active_parsed_batch is None else "Upload Files"
@@ -300,4 +297,5 @@ with st.sidebar:
                 icon=":material/rocket_launch:",
             )
 
+show_upload_notices(st.session_state)
 current_page.run()

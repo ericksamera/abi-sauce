@@ -360,6 +360,16 @@ def reverse_complement_chromatogram_view(
     return orient_chromatogram_view(view, "reverse_complement")
 
 
+def trace_channel_bases(trace_data: TraceData) -> dict[str, str]:
+    """Return ``{data key: base}`` for the non-empty trace channels, in file order."""
+    channel_order = _normalize_channel_order(trace_data.channel_order)
+    return {
+        data_key: base
+        for data_key, base in zip(_TRACE_CHANNEL_KEYS, channel_order, strict=True)
+        if trace_data.channels.get(data_key)
+    }
+
+
 def _build_channels(trace_data: TraceData) -> tuple[ChromatogramChannel, ...]:
     channel_order = _normalize_channel_order(trace_data.channel_order)
     base_by_data_key = dict(zip(_TRACE_CHANNEL_KEYS, channel_order, strict=True))

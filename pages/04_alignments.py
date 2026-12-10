@@ -25,6 +25,7 @@ from abi_sauce.assembly_presenters import (
 from abi_sauce.assembly_trace_figure import build_assembly_trace_figure
 from abi_sauce.assembly_types import AssemblyConfig, AssemblyResult
 from abi_sauce.export import to_fasta
+from abi_sauce.models import is_sequence_only
 from abi_sauce.reference_alignment import normalize_reference
 from abi_sauce.reference_alignment_exports import format_reference_alignment_fasta
 from abi_sauce.reference_alignment_multi_exports import (
@@ -1337,9 +1338,22 @@ if parsed_batch is None:
     st.info("Load one or more .ab1 files from the workspace sidebar to begin.")
     st.stop()
 
-parsed_records = parsed_batch.parsed_records
+# Plain sequences (FASTA/GenBank) are references, not reads to align: they are
+# offered under existing references instead of in the read lists.
+parsed_records = {
+    name: record
+    for name, record in parsed_batch.parsed_records.items()
+    if not is_sequence_only(record)
+}
+for sequence_record in parsed_batch.parsed_records.values():
+    if is_sequence_only(sequence_record):
+        store_reference(
+            st.session_state,
+            name=sequence_record.name,
+            reference_text=f">{sequence_record.name}\n{sequence_record.sequence}",
+        )
 if not parsed_records:
-    st.error("No ABI files could be parsed from this batch.")
+    st.error("No trace reads could be parsed from this batch.")
     st.stop()
 
 viewer_state = sync_viewer_session_state(

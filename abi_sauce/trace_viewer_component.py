@@ -1,0 +1,93 @@
+"""Streamlit mount for the sample viewer's trace component (st.components.v2).
+
+The frontend lives in ``trace_viewer_frontend/`` and is passed to Streamlit as
+inline CSS/JS, so no build step or package manifest is needed. Styles are not
+isolated in a shadow root (``isolate_styles=False``) because the sequence panel
+relies on the page's native text selection; every selector is prefixed with
+``abi-tv``.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping
+from pathlib import Path
+from typing import Any, Final
+
+import streamlit as st
+
+from abi_sauce.trace_viewer import (
+    TrimWindowRequest,
+    parse_history_request,
+    parse_navigation_request,
+    parse_trim_window_request,
+)
+
+_FRONTEND_DIR: Final[Path] = Path(__file__).with_name("trace_viewer_frontend")
+_COMPONENT_NAME: Final[str] = "abi_sauce_trace_viewer"
+
+_trace_viewer = st.components.v2.component(
+    _COMPONENT_NAME,
+    css=(_FRONTEND_DIR / "trace_viewer.css").read_text(encoding="utf-8"),
+    js=(_FRONTEND_DIR / "trace_viewer.js").read_text(encoding="utf-8"),
+    isolate_styles=False,
+)
+
+
+def render_trace_viewer(
+    payload: Mapping[str, Any],
+    *,
+    key: str,
+    on_trim: Callable[[], None],
+    on_history: Callable[[], None],
+    on_navigate: Callable[[], None],
+    can_undo: bool = False,
+    can_redo: bool = False,
+) -> None:
+    """Mount the trace viewer.
+
+    ``on_trim`` runs when a trim drag or trim menu action ends, ``on_history``
+    on undo/redo and ``on_navigate`` on previous/next sample. Inside them, read
+    the request with ``read_trim_request``, ``read_history_request`` or
+    ``read_navigation_request``.
+    """
+    _trace_viewer(
+        key=key,
+        data={**payload, "ui": {"can_undo": can_undo, "can_redo": can_redo}},
+        on_trim_change=on_trim,
+        on_history_change=on_history,
+        on_navigate_change=on_navigate,
+        width="stretch",
+        height="content",
+    )
+
+
+def _read_trigger(key: str, name: str) -> object:
+    component_state = st.session_state.get(key)
+    if component_state is None:
+        return None
+    if isinstance(component_state, Mapping):
+        return component_state.get(name)
+    return getattr(component_state, name, None)
+
+
+def read_history_request(key: str) -> str | None:
+    """Return "undo" or "redo" if that triggered the current rerun."""
+    return parse_history_request(_read_trigger(key, "history"))
+
+
+def read_navigation_request(key: str) -> int | None:
+    """Return -1 or +1 if previous/next sample triggered the current rerun."""
+    return parse_navigation_request(_read_trigger(key, "navigate"))
+
+
+def read_trim_request(key: str) -> TrimWindowRequest | None:
+    """Return the trim change that triggered the current rerun, if any."""
+    return parse_trim_window_request(_read_trigger(key, "trim"))
+
+
+__all__ = [
+    "read_history_request",
+    "read_navigation_request",
+    "read_trim_request",
+    "render_trace_viewer",
+]

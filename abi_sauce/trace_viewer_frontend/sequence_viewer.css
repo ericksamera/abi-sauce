@@ -1,0 +1,358 @@
+.abi-sv-layout {
+  display: grid;
+  gap: 16px 24px;
+  align-items: start;
+}
+
+.abi-sv-circular {
+  grid-template-columns: minmax(300px, 520px) minmax(0, 1fr);
+  grid-template-areas:
+    "map table"
+    "seq seq";
+}
+
+.abi-sv-linear {
+  grid-template-columns: minmax(280px, 440px) minmax(0, 1fr);
+  grid-template-areas:
+    "map map"
+    "table seq";
+}
+
+.abi-sv-plain {
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-areas:
+    "map"
+    "seq";
+}
+
+.abi-sv-plain .abi-sv-table-wrap,
+.abi-sv-plain .abi-sv-if-features {
+  display: none;
+}
+
+@media (max-width: 900px) {
+  .abi-sv-circular,
+  .abi-sv-linear {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-areas:
+      "map"
+      "table"
+      "seq";
+  }
+}
+
+.abi-sv-map {
+  grid-area: map;
+  border: 1px solid var(--st-border-color);
+  border-radius: var(--st-base-radius, 0.5rem);
+  background: var(--st-background-color);
+  overflow: hidden;
+  cursor: crosshair;
+}
+
+.abi-sv-map svg {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+.abi-sv-backbone {
+  fill: none;
+  stroke: var(--st-text-color);
+  stroke-opacity: 0.35;
+  stroke-width: 2;
+}
+
+.abi-sv-tickline {
+  stroke: var(--st-text-color);
+  stroke-opacity: 0.4;
+  stroke-width: 1;
+}
+
+.abi-sv-ticktext {
+  fill: var(--st-text-color);
+  fill-opacity: 0.55;
+  font-size: 11px;
+}
+
+.abi-sv-maplabel {
+  fill: var(--st-text-color);
+  font-size: 12px;
+}
+
+.abi-sv-barlabel {
+  font-size: 11px;
+  font-weight: 600;
+  pointer-events: none;
+}
+
+.abi-sv-mapname {
+  fill: var(--st-text-color);
+  font-size: 20px;
+  font-weight: 600;
+}
+
+.abi-sv-mapsize {
+  fill: var(--st-text-color);
+  fill-opacity: 0.6;
+  font-size: 13px;
+}
+
+.abi-sv-view {
+  fill: var(--st-text-color);
+  fill-opacity: 0.08;
+  stroke: var(--st-text-color);
+  stroke-opacity: 0.55;
+  stroke-width: 1.2;
+  pointer-events: none;
+}
+
+.abi-sv-mapfeat,
+.abi-sv-maplabel[data-feature] {
+  cursor: pointer;
+}
+
+.abi-sv-mapfeat.abi-sv-selected .abi-sv-arc,
+.abi-sv-mapfeat.abi-sv-selected .abi-sv-bar {
+  filter: drop-shadow(0 0 2px var(--st-text-color))
+    drop-shadow(0 0 1px var(--st-text-color));
+}
+
+.abi-sv-table-wrap {
+  grid-area: table;
+  max-height: 480px;
+  overflow: auto;
+  border: 1px solid var(--st-border-color);
+  border-radius: var(--st-base-radius, 0.5rem);
+}
+
+.abi-sv-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+
+.abi-sv-table th {
+  position: sticky;
+  top: 0;
+  text-align: left;
+  font-weight: 600;
+  padding: 8px 12px;
+  background: var(--st-secondary-background-color);
+  white-space: nowrap;
+}
+
+.abi-sv-table td {
+  padding: 7px 12px;
+  border-top: 1px solid var(--st-border-color);
+}
+
+.abi-sv-table tbody tr {
+  cursor: pointer;
+}
+
+.abi-sv-table tbody tr:hover,
+.abi-sv-table tbody tr:focus-visible {
+  background: color-mix(in srgb, var(--st-text-color) 6%, transparent);
+  outline: none;
+}
+
+.abi-sv-table tbody tr.abi-sv-selected {
+  background: color-mix(in srgb, var(--st-text-color) 12%, transparent);
+}
+
+.abi-sv-table .abi-sv-center,
+.abi-sv-center {
+  text-align: center;
+}
+
+.abi-sv-table .abi-sv-right,
+.abi-sv-right {
+  text-align: right;
+}
+
+.abi-sv-num {
+  font-variant-numeric: tabular-nums;
+}
+
+.abi-sv-swatch {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+  margin-right: 8px;
+  vertical-align: -1px;
+}
+
+.abi-sv-seqpanel {
+  grid-area: seq;
+  min-width: 0;
+}
+
+.abi-sv-seq {
+  position: relative;
+  max-height: 620px;
+  overflow: auto;
+  padding: 10px 14px;
+  border: 1px solid var(--st-border-color);
+  border-radius: var(--st-base-radius, 0.5rem);
+  font-family: var(--st-code-font);
+  font-size: 13px;
+  outline: none;
+}
+
+.abi-sv-seq:focus-visible {
+  border-color: var(--st-primary-color);
+}
+
+.abi-sv-line {
+  display: flex;
+  content-visibility: auto;
+}
+
+.abi-sv-ln {
+  flex: none;
+  box-sizing: content-box;
+  padding: 16px 1.5ch 0 0;
+  text-align: right;
+  line-height: 20px;
+  opacity: 0.5;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.abi-sv-body {
+  position: relative;
+  flex: none;
+}
+
+.abi-sv-body > * {
+  position: absolute;
+}
+
+.abi-sv-tick {
+  top: 0;
+  width: var(--abi-sv-ch);
+  display: flex;
+  justify-content: center;
+  font-family: var(--st-font);
+  font-size: 11px;
+  line-height: 14px;
+  opacity: 0.5;
+  white-space: nowrap;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.abi-sv-bases,
+.abi-sv-complement {
+  left: 0;
+  line-height: 20px;
+  white-space: pre;
+}
+
+.abi-sv-complement {
+  opacity: 0.5;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.abi-sv-hit {
+  height: 20px;
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--abi-tv-hit) 28%, transparent);
+  box-shadow: inset 0 -2px 0 var(--abi-tv-hit);
+}
+
+.abi-sv-hit-current {
+  background: color-mix(in srgb, var(--abi-tv-hit) 50%, transparent);
+}
+
+.abi-sv-codon {
+  height: 18px;
+}
+
+.abi-sv-codon-0 {
+  background: color-mix(in srgb, #e8c15a 38%, transparent);
+}
+
+.abi-sv-codon-1 {
+  background: color-mix(in srgb, #e8c15a 18%, transparent);
+}
+
+.abi-sv-aa {
+  width: var(--abi-sv-ch);
+  font-size: 12px;
+  line-height: 18px;
+  text-align: center;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.abi-sv-link {
+  height: 2px;
+  opacity: 0.6;
+}
+
+.abi-sv-feat,
+.abi-sv-feat-label {
+  height: 18px;
+  font-family: var(--st-font);
+  font-size: 12px;
+  line-height: 18px;
+  white-space: nowrap;
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.abi-sv-feat {
+  box-sizing: border-box;
+  padding-left: 6px;
+  border-radius: 2px;
+  font-weight: 600;
+  overflow: hidden;
+}
+
+.abi-sv-feat-right {
+  clip-path: polygon(
+    0 0,
+    calc(100% - 7px) 0,
+    100% 50%,
+    calc(100% - 7px) 100%,
+    0 100%
+  );
+}
+
+.abi-sv-feat-left {
+  clip-path: polygon(7px 0, 100% 0, 100% 100%, 7px 100%, 0 50%);
+  padding-left: 12px;
+}
+
+.abi-sv-feat-selected {
+  box-shadow: inset 0 0 0 2px var(--st-text-color);
+}
+
+.abi-sv-feat-label {
+  padding-left: 6px;
+  opacity: 0.85;
+}
+
+.abi-sv-truncated {
+  padding: 8px 0;
+  font-family: var(--st-font);
+  opacity: 0.7;
+}
+
+.abi-sv-status .abi-sv-detail {
+  font-variant-numeric: tabular-nums;
+}
+
+.abi-tv-badge-info {
+  color: var(--st-blue-text-color, #1d4ed8);
+  background: var(--st-blue-background-color, rgba(59, 130, 246, 0.16));
+}
+
+.abi-sv-linear .abi-sv-table-wrap {
+  max-height: 668px;
+}

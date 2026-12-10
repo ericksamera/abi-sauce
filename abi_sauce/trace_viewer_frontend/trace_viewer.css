@@ -1,0 +1,578 @@
+.abi-tv {
+  position: relative;
+  font-family: var(--st-font);
+  color: var(--st-text-color);
+  font-size: 14px;
+  --abi-tv-q-lo: var(--st-red-color, #ff4b4b);
+  --abi-tv-q-mid: var(--st-yellow-color, #faca2b);
+  --abi-tv-flag: #f59e0b;
+  --abi-tv-hit: var(--st-violet-color, #803df5);
+  --abi-tv-q-lo-bg: color-mix(in srgb, var(--abi-tv-q-lo) 24%, transparent);
+  --abi-tv-q-mid-bg: color-mix(in srgb, var(--abi-tv-q-mid) 30%, transparent);
+  --abi-tv-flag-bg: color-mix(in srgb, var(--abi-tv-flag) 32%, transparent);
+  --abi-tv-panel: color-mix(
+    in srgb,
+    var(--st-secondary-background-color) 55%,
+    var(--st-background-color)
+  );
+}
+
+.abi-tv [hidden] {
+  display: none !important;
+}
+
+.abi-tv-toolbar,
+.abi-tv-overview-row,
+.abi-tv-status,
+.abi-tv-seqhead {
+  display: flex;
+  align-items: center;
+  gap: 8px 14px;
+  flex-wrap: wrap;
+  font-size: 13px;
+}
+
+.abi-tv-toolbar {
+  margin: 0 0 8px;
+}
+
+.abi-tv-spacer {
+  flex: 1;
+}
+
+.abi-tv-ctl {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.abi-tv-ctl input {
+  accent-color: var(--st-primary-color);
+  margin: 0;
+}
+
+.abi-tv-find {
+  font: inherit;
+  font-size: 13px;
+  color: inherit;
+  width: 260px;
+  max-width: 100%;
+  height: 30px;
+  box-sizing: border-box;
+  padding: 0 10px;
+  background: var(--st-secondary-background-color);
+  border: 1px solid var(--st-border-color);
+  border-radius: var(--st-base-radius, 0.5rem);
+}
+
+.abi-tv-find:focus-visible {
+  outline: 2px solid var(--st-primary-color);
+  outline-offset: -1px;
+}
+
+.abi-tv-find-count,
+.abi-tv-legend {
+  opacity: 0.75;
+}
+
+.abi-tv-btn {
+  font: inherit;
+  font-size: 13px;
+  color: inherit;
+  background: transparent;
+  border: 1px solid var(--st-border-color);
+  border-radius: var(--st-button-radius, 0.5rem);
+  padding: 1px 10px;
+  line-height: 1.7;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.abi-tv-btn:hover:not(:disabled) {
+  border-color: var(--st-primary-color);
+  color: var(--st-primary-color);
+}
+
+.abi-tv-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.abi-tv-shortcuts {
+  position: absolute;
+  z-index: 5;
+  right: 0;
+  top: 36px;
+  width: min(520px, 100%);
+  box-sizing: border-box;
+  padding: 12px 16px;
+  background: var(--st-secondary-background-color);
+  border: 1px solid var(--st-border-color);
+  border-radius: 10px;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.3);
+}
+
+.abi-tv-shortcuts dl {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 6px 18px;
+  margin: 0;
+  font-size: 13px;
+}
+
+.abi-tv-shortcuts dt {
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.abi-tv-shortcuts dd {
+  margin: 0;
+  opacity: 0.85;
+}
+
+.abi-tv-trace {
+  display: flex;
+  border: 1px solid var(--st-border-color);
+  border-radius: var(--st-base-radius, 0.5rem);
+  overflow: hidden;
+  background: var(--st-background-color);
+}
+
+.abi-tv-stage {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.abi-tv-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  cursor: grab;
+  outline: none;
+}
+
+.abi-tv-canvas:focus-visible {
+  box-shadow: inset 0 0 0 2px var(--st-primary-color);
+}
+
+.abi-tv-rail {
+  flex: none;
+  width: 52px;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 0;
+  border-left: 1px solid var(--st-border-color);
+  background: var(--abi-tv-panel);
+}
+
+.abi-tv-auto {
+  font: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  color: inherit;
+  background: transparent;
+  border: 1px solid var(--st-border-color);
+  border-radius: 6px;
+  padding: 2px 6px;
+  cursor: pointer;
+}
+
+.abi-tv-auto[aria-pressed="true"] {
+  color: #ffffff;
+  background: var(--st-primary-color);
+  border-color: var(--st-primary-color);
+}
+
+.abi-tv-gain {
+  flex: 1;
+  min-height: 0;
+  width: 22px;
+  margin: 0;
+  writing-mode: vertical-lr;
+  direction: rtl;
+  accent-color: var(--st-primary-color);
+  cursor: ns-resize;
+}
+
+.abi-tv-gain-out {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.85;
+}
+
+.abi-tv-grip {
+  position: absolute;
+  right: 1px;
+  bottom: 1px;
+  width: 16px;
+  height: 16px;
+  cursor: nwse-resize;
+  opacity: 0.55;
+  background: linear-gradient(
+    135deg,
+    transparent 0 52%,
+    currentColor 52% 58%,
+    transparent 58% 70%,
+    currentColor 70% 76%,
+    transparent 76% 88%,
+    currentColor 88% 94%,
+    transparent 94%
+  );
+}
+
+.abi-tv-grip:hover {
+  opacity: 0.9;
+}
+
+.abi-tv-tip {
+  position: absolute;
+  top: 70px;
+  left: 0;
+  z-index: 1;
+  visibility: hidden;
+  pointer-events: none;
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: nowrap;
+  background: var(--st-secondary-background-color);
+  border: 1px solid var(--st-border-color);
+  border-radius: 4px;
+  padding: 2px 8px;
+}
+
+.abi-tv-toast {
+  position: absolute;
+  left: 12px;
+  bottom: 34px;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 10px 8px 14px;
+  font-size: 13px;
+  background: var(--st-secondary-background-color);
+  border: 1px solid var(--st-border-color);
+  border-radius: 10px;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.3);
+}
+
+.abi-tv-toast-undo {
+  font: inherit;
+  font-weight: 600;
+  color: var(--st-primary-color);
+  background: transparent;
+  border: 0;
+  padding: 2px 4px;
+  cursor: pointer;
+}
+
+.abi-tv-toast kbd {
+  font: inherit;
+  font-size: 11px;
+  opacity: 0.7;
+  border: 1px solid var(--st-border-color);
+  border-radius: 4px;
+  padding: 0 5px;
+}
+
+.abi-tv-overview-row {
+  flex-wrap: nowrap;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.abi-tv-overview {
+  flex: 1;
+  min-width: 0;
+  height: 56px;
+  border: 1px solid var(--st-border-color);
+  border-radius: 6px;
+  overflow: hidden;
+  background: var(--abi-tv-panel);
+  touch-action: none;
+}
+
+.abi-tv-overview-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  cursor: grab;
+}
+
+.abi-tv-status {
+  margin-top: 8px;
+  padding: 7px 12px;
+  border: 1px solid var(--st-border-color);
+  border-radius: var(--st-base-radius, 0.5rem);
+  background: var(--abi-tv-panel);
+}
+
+.abi-tv-flags {
+  display: inline-flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.abi-tv-badge {
+  font-size: 12px;
+  font-weight: 600;
+  border-radius: 999px;
+  padding: 1px 9px;
+  white-space: nowrap;
+}
+
+.abi-tv-badge-warning {
+  color: var(--st-orange-text-color, #b45309);
+  background: var(--st-orange-background-color, rgba(245, 158, 11, 0.16));
+}
+
+.abi-tv-badge-error {
+  color: var(--st-red-text-color, #b91c1c);
+  background: var(--st-red-background-color, rgba(239, 68, 68, 0.16));
+}
+
+.abi-tv-badge-ok {
+  color: var(--st-green-text-color, #15803d);
+  background: var(--st-green-background-color, rgba(34, 197, 94, 0.14));
+}
+
+.abi-tv-keep,
+.abi-tv-sel {
+  font-variant-numeric: tabular-nums;
+}
+
+.abi-tv-seqhead {
+  margin: 18px 0 6px;
+}
+
+.abi-tv-seqtitle {
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.abi-tv-seg {
+  display: inline-flex;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--st-border-color);
+  border-radius: var(--st-button-radius, 0.5rem);
+}
+
+.abi-tv-seg button {
+  font: inherit;
+  font-size: 13px;
+  color: inherit;
+  background: transparent;
+  border: 0;
+  border-radius: 6px;
+  padding: 2px 10px;
+  cursor: pointer;
+  opacity: 0.75;
+}
+
+.abi-tv-seg button[aria-pressed="true"] {
+  background: var(--st-secondary-background-color);
+  opacity: 1;
+  font-weight: 600;
+}
+
+.abi-tv-seq {
+  font-family: var(--st-code-font);
+  font-size: 13px;
+  line-height: 2;
+  overflow: hidden;
+}
+
+.abi-tv-line {
+  white-space: nowrap;
+}
+
+.abi-tv-ln {
+  display: inline-block;
+  text-align: right;
+  padding-right: 1.2ch;
+  opacity: 0.5;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.abi-tv-grp {
+  margin-right: 1ch;
+}
+
+.abi-tv-seq span[data-col],
+.abi-tv-sample {
+  border-radius: 2px;
+  text-underline-offset: 4px;
+}
+
+/* Plain: one colour. Quality: underline what is under Q30. Bases: colour
+   every base and tint by quality. Trimmed bases are always dimmed. */
+.abi-tv-text-quality .abi-tv-q-lo {
+  text-decoration: underline 2px var(--abi-tv-q-lo);
+}
+
+.abi-tv-text-quality .abi-tv-q-mid {
+  text-decoration: underline dotted 2px var(--abi-tv-q-mid);
+}
+
+.abi-tv-text-bases .abi-tv-b-A {
+  color: var(--abi-tv-A);
+}
+
+.abi-tv-text-bases .abi-tv-b-C {
+  color: var(--abi-tv-C);
+}
+
+.abi-tv-text-bases .abi-tv-b-G {
+  color: var(--abi-tv-G);
+}
+
+.abi-tv-text-bases .abi-tv-b-T {
+  color: var(--abi-tv-T);
+}
+
+.abi-tv-text-bases .abi-tv-b-N {
+  color: var(--abi-tv-N);
+}
+
+.abi-tv-text-bases .abi-tv-q-lo {
+  background: var(--abi-tv-q-lo-bg);
+}
+
+.abi-tv-text-bases .abi-tv-q-mid {
+  background: var(--abi-tv-q-mid-bg);
+}
+
+.abi-tv .abi-tv-seq .abi-tv-cut,
+.abi-tv .abi-tv-sample.abi-tv-cut {
+  color: var(--abi-tv-muted);
+  text-decoration: none;
+  background: transparent;
+}
+
+.abi-tv-text-bases .abi-tv-seq .abi-tv-cut,
+.abi-tv-text-bases .abi-tv-sample.abi-tv-cut {
+  text-decoration: line-through;
+  text-decoration-color: var(--abi-tv-muted);
+}
+
+.abi-tv .abi-tv-mixed {
+  background: var(--abi-tv-flag-bg);
+}
+
+.abi-tv .abi-tv-hit {
+  box-shadow: inset 0 -2px 0 var(--abi-tv-hit);
+  background-color: color-mix(in srgb, var(--abi-tv-hit) 22%, transparent);
+}
+
+.abi-tv-legend {
+  display: flex;
+  gap: 6px 18px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  margin-top: 8px;
+}
+
+.abi-tv-text-plain .abi-tv-legend-quality {
+  display: none;
+}
+
+.abi-tv-sample {
+  font-family: var(--st-code-font);
+  margin-right: 6px;
+  padding: 0 2px;
+}
+
+.abi-tv-sw {
+  display: inline-block;
+  width: 12px;
+  height: 12px;
+  border-radius: 2px;
+  vertical-align: -2px;
+  margin-right: 6px;
+}
+
+.abi-tv-sw-hatch {
+  border: 1px solid var(--st-border-color);
+  background: repeating-linear-gradient(
+    -45deg,
+    transparent 0 3px,
+    var(--abi-tv-muted) 3px 4px
+  );
+}
+
+.abi-tv-menu {
+  position: absolute;
+  z-index: 6;
+  min-width: 300px;
+  box-sizing: border-box;
+  padding: 6px;
+  background: var(--st-secondary-background-color);
+  border: 1px solid var(--st-border-color);
+  border-radius: 10px;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.35);
+}
+
+.abi-tv-menu-head {
+  padding: 6px 10px 8px;
+  font-size: 13px;
+  opacity: 0.8;
+  border-bottom: 1px solid var(--st-border-color);
+  margin-bottom: 4px;
+}
+
+.abi-tv-menu-item {
+  display: flex;
+  justify-content: space-between;
+  gap: 24px;
+  width: 100%;
+  font: inherit;
+  font-size: 14px;
+  color: inherit;
+  background: transparent;
+  border: 0;
+  border-radius: 6px;
+  padding: 7px 10px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.abi-tv-menu-item:hover:not(:disabled),
+.abi-tv-menu-item:focus-visible {
+  background: color-mix(in srgb, var(--st-text-color) 10%, transparent);
+  outline: none;
+}
+
+.abi-tv-menu-item:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.abi-tv-menu-note {
+  opacity: 0.65;
+  font-variant-numeric: tabular-nums;
+}
+
+.abi-tv-menu-rule {
+  height: 1px;
+  background: var(--st-border-color);
+  margin: 4px 0;
+}
+
+.abi-tv-probe {
+  position: absolute;
+  visibility: hidden;
+  pointer-events: none;
+  white-space: pre;
+}

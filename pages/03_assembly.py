@@ -32,7 +32,7 @@ from abi_sauce.chromatogram import ChromatogramView, build_chromatogram_view
 from abi_sauce.chromatogram_figure import build_chromatogram_figure
 from abi_sauce.export import to_fasta
 from abi_sauce.exceptions import ExportError
-from abi_sauce.models import SequenceRecord
+from abi_sauce.models import SequenceRecord, is_sequence_only
 from abi_sauce.services.assembly_compute import ComputedAssembly
 from abi_sauce.services.assembly_export import prepare_assembly_download
 from abi_sauce.streamlit_cache import (
@@ -716,9 +716,14 @@ if parsed_batch is None:
     st.info("Load one or more .ab1 files from the workspace sidebar to begin.")
     st.stop()
 
-parsed_records = parsed_batch.parsed_records
+# Plain sequences (FASTA/GenBank) are references, not reads to assemble.
+parsed_records = {
+    name: record
+    for name, record in parsed_batch.parsed_records.items()
+    if not is_sequence_only(record)
+}
 if len(parsed_records) < 2:
-    st.warning("Assembly needs at least two parsed records in the active batch.")
+    st.warning("Assembly needs at least two parsed trace reads in the active batch.")
     st.stop()
 
 viewer_state = sync_viewer_session_state(

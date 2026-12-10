@@ -13,5 +13,9 @@ class AbiParseError(ParseError):
     """Raised when an ABI file cannot be parsed."""
 
 
+class SequenceFileParseError(ParseError):
+    """Raised when a FASTA or GenBank file cannot be parsed."""
+
+
 class ExportError(AbiSauceError):
     """Raised when a sequence record cannot be exported."""

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import hashlib
 from typing import cast
 
 import plotly.graph_objects as go
@@ -8,7 +9,7 @@ import streamlit as st
 
 from abi_sauce.chromatogram_figure import build_chromatogram_column_figure
 from abi_sauce.export import to_fasta
-from abi_sauce.models import SequenceOrientation
+from abi_sauce.models import SequenceOrientation, is_sequence_only
 from abi_sauce.orientation import (
     orient_left_right_values,
     orient_trim_config_for_display,
@@ -24,9 +25,31 @@ from abi_sauce.streamlit_cache import (
     build_cached_figure,
     build_chromatogram_cache_key,
     build_chromatogram_views,
+    build_trace_viewer_payload_for_record,
+    read_qc_by_record,
     prepare_batch_for_trim_state,
 )
-from abi_sauce.trimming import TrimConfig
+from abi_sauce.read_qc import format_sample_label
+from abi_sauce.sequence_viewer import (
+    build_sequence_viewer_payload,
+    format_sequence_label,
+)
+from abi_sauce.sequence_viewer_component import render_sequence_viewer
+from abi_sauce.trace_viewer import trim_config_for_display_window
+from abi_sauce.trace_viewer_component import (
+    read_history_request,
+    read_navigation_request,
+    read_trim_request,
+    render_trace_viewer,
+)
+from abi_sauce.trim_history import (
+    can_redo,
+    can_undo,
+    record_trim_change,
+    redo_trim_change,
+    undo_trim_change,
+)
+from abi_sauce.trimming import TrimConfig, trim_sequence_record
 from abi_sauce.upload_state import get_active_parsed_batch, update_active_parsed_record
 from abi_sauce.viewer_state import (
     get_batch_trim_state,
@@ -42,14 +65,24 @@ _SAMPLE_TRIM_MIN_LENGTH_KEY = "sample_viewer.trim_min_length"
 _SAMPLE_TRIM_QUALITY_ENABLED_KEY = "sample_viewer.trim_quality_enabled"
 _SAMPLE_TRIM_ERROR_CUTOFF_KEY = "sample_viewer.trim_error_probability_cutoff"
 _SAMPLE_SELECTED_RECORD_WIDGET_KEY = "sample_viewer.selected_record_widget"
+_SAMPLE_SELECTBOX_KEY_NAME = "sample_viewer.selected_record_widget_key"
 _SAMPLE_TRIM_FORM_SCOPE_KEY = "sample_viewer.trim_form_scope"
 _SAMPLE_TRIM_FORM_RECORD_NAME_KEY = "sample_viewer.trim_form_record_name"
 _SAMPLE_TRIM_FORM_CONFIG_KEY = "sample_viewer.trim_form_config"
 _SAMPLE_TRIM_FORM_ORIENTATION_KEY = "sample_viewer.trim_form_orientation"
 _SAMPLE_ORIENTATION_WIDGET_KEY = "sample_viewer.orientation_is_reverse_complement"
 _SAMPLE_ORIENTATION_RECORD_NAME_KEY = "sample_viewer.orientation_record_name"
+_SAMPLE_TRACE_VIEWER_KEY = "sample_viewer.trace_viewer"
+_SAMPLE_CLASSIC_CHART_KEY = "sample_viewer.classic_chart"
+_SAMPLE_SEQUENCE_VIEWER_KEY = "sample_viewer.sequence_viewer"
 
-st.set_page_config(page_title="Sample Viewer", layout="wide")
+# The viewer wants the full window width, so the workspace sidebar starts collapsed
+# here; the arrow at the top left opens it.
+st.set_page_config(
+    page_title="Sample Viewer",
+    layout="wide",
+    initial_sidebar_state="collapsed",
+)
 
 
 def _load_trim_config_into_form(
@@ -90,6 +123,33 @@ def _resolve_sample_form_trim_config(
     )
 
 
+def _commit_trim_state(updated_trim_state: BatchTrimState) -> None:
+    """Store a trim change made on this page so that it can be undone."""
+    current_trim_state = get_batch_trim_state(st.session_state)
+    record_trim_change(
+        st.session_state,
+        before=current_trim_state,
+        after=updated_trim_state,
+    )
+    set_batch_trim_state(st.session_state, updated_trim_state)
+
+
+def _selected_trim_state_with(
+    selected_record_name: str,
+    submitted_trim_config: TrimConfig,
+) -> BatchTrimState:
+    current_trim_state = get_batch_trim_state(st.session_state)
+    return apply_submitted_trim_config(
+        BatchTrimState(
+            trim_scope="selected",
+            global_trim_config=current_trim_state.global_trim_config,
+            trim_configs_by_record=dict(current_trim_state.trim_configs_by_record),
+        ),
+        selected_record_name=selected_record_name,
+        submitted_trim_config=submitted_trim_config,
+    )
+
+
 def _apply_trim_form() -> None:
     parsed_batch = get_active_parsed_batch(st.session_state)
     selected_record_name = cast(str, get_selected_record_name(st.session_state))
@@ -100,17 +160,82 @@ def _apply_trim_form() -> None:
     if record is None:
         return
 
-    current_trim_state = get_batch_trim_state(st.session_state)
-    updated_trim_state = apply_submitted_trim_config(
-        BatchTrimState(
-            trim_scope="selected",
-            global_trim_config=current_trim_state.global_trim_config,
-            trim_configs_by_record=dict(current_trim_state.trim_configs_by_record),
-        ),
-        selected_record_name=selected_record_name,
-        submitted_trim_config=_trim_config_from_form(orientation=record.orientation),
+    _commit_trim_state(
+        _selected_trim_state_with(
+            selected_record_name,
+            _trim_config_from_form(orientation=record.orientation),
+        )
     )
-    set_batch_trim_state(st.session_state, updated_trim_state)
+
+
+def _apply_trace_viewer_trim() -> None:
+    """Store the trim window chosen in the trace viewer (drag or base menu)."""
+    request = read_trim_request(_SAMPLE_TRACE_VIEWER_KEY)
+    parsed_batch = get_active_parsed_batch(st.session_state)
+    selected_record_name = get_selected_record_name(st.session_state)
+    if request is None or parsed_batch is None or selected_record_name is None:
+        return
+    if request.record != selected_record_name:
+        return
+
+    record = parsed_batch.parsed_records.get(selected_record_name)
+    if record is None or record.orientation != request.orientation:
+        return
+
+    current_config = resolve_active_trim_config(
+        get_batch_trim_state(st.session_state),
+        selected_record_name=selected_record_name,
+    )
+    submitted_config = trim_config_for_display_window(
+        current_config,
+        trim_sequence_record(record, current_config),
+        orientation=record.orientation,
+        keep_start=request.keep_start,
+        keep_end=request.keep_end,
+    )
+    if submitted_config == current_config:
+        return
+
+    _commit_trim_state(
+        _selected_trim_state_with(selected_record_name, submitted_config)
+    )
+
+
+def _apply_trace_viewer_history() -> None:
+    """Undo or redo the last trim change made on this page."""
+    action = read_history_request(_SAMPLE_TRACE_VIEWER_KEY)
+    current_trim_state = get_batch_trim_state(st.session_state)
+    if action == "undo":
+        restored_trim_state = undo_trim_change(st.session_state, current_trim_state)
+    elif action == "redo":
+        restored_trim_state = redo_trim_change(st.session_state, current_trim_state)
+    else:
+        return
+    if restored_trim_state is not None:
+        set_batch_trim_state(st.session_state, restored_trim_state)
+
+
+def _step_selected_sample(delta: int) -> None:
+    """Select the previous (-1) or next (+1) sample."""
+    parsed_batch = get_active_parsed_batch(st.session_state)
+    if parsed_batch is None or not parsed_batch.parsed_records:
+        return
+    record_names = list(parsed_batch.parsed_records)
+    current_name = get_selected_record_name(st.session_state)
+    current_index = (
+        record_names.index(current_name) if current_name in record_names else 0
+    )
+    next_index = min(max(current_index + delta, 0), len(record_names) - 1)
+    selectbox_key = st.session_state.get(_SAMPLE_SELECTBOX_KEY_NAME)
+    if isinstance(selectbox_key, str):
+        st.session_state[selectbox_key] = record_names[next_index]
+    set_selected_record_name(st.session_state, record_names[next_index])
+
+
+def _apply_trace_viewer_navigation() -> None:
+    delta = read_navigation_request(_SAMPLE_TRACE_VIEWER_KEY)
+    if delta is not None:
+        _step_selected_sample(delta)
 
 
 def _apply_orientation_toggle() -> None:
@@ -138,171 +263,14 @@ def _apply_orientation_toggle() -> None:
     )
 
 
-parsed_batch = get_active_parsed_batch(st.session_state)
-if parsed_batch is None:
-    st.info(
-        "Load one or more .ab1 files from the workspace sidebar to "
-        "inspect individual samples."
-    )
-    st.stop()
-
-parsed_records = parsed_batch.parsed_records
-parse_errors = parsed_batch.parse_errors
-
-
-if not parsed_records:
-    st.error("No ABI files could be parsed from this batch.")
-    st.stop()
-
-viewer_state = sync_viewer_session_state(
-    st.session_state,
-    batch_signature=parsed_batch.signature,
-    parsed_record_names=tuple(parsed_records),
-)
-trim_state = viewer_state.trim_state
-record_names = list(parsed_records.keys())
-selected_record_name = viewer_state.selected_record_name or record_names[0]
-
-record_annotations = build_record_annotations(
-    parsed_records.keys(),
-    trim_state.trim_configs_by_record,
-)
-sample_col, orientation_col = st.columns([4, 2])
-with sample_col:
-    selected_record_name = cast(
-        str,
-        st.selectbox(
-            "Sample",
-            options=record_names,
-            index=record_names.index(selected_record_name),
-            format_func=lambda filename: record_annotations.display_labels_by_record[
-                filename
-            ],
-            key=_SAMPLE_SELECTED_RECORD_WIDGET_KEY,
-        ),
-    )
-set_selected_record_name(st.session_state, selected_record_name)
-record = parsed_records[selected_record_name]
-
-orientation_is_reverse_complement = record.orientation == "reverse_complement"
-should_refresh_orientation_widget = (
-    st.session_state.get(_SAMPLE_ORIENTATION_RECORD_NAME_KEY) != selected_record_name
-    or st.session_state.get(_SAMPLE_ORIENTATION_WIDGET_KEY)
-    != orientation_is_reverse_complement
-)
-if should_refresh_orientation_widget:
-    st.session_state[_SAMPLE_ORIENTATION_WIDGET_KEY] = orientation_is_reverse_complement
-    st.session_state[_SAMPLE_ORIENTATION_RECORD_NAME_KEY] = selected_record_name
-
-record_annotations = build_record_annotations(
-    parsed_records.keys(),
-    trim_state.trim_configs_by_record,
-)
-active_form_trim_config = _resolve_sample_form_trim_config(
-    trim_state,
-    selected_record_name=selected_record_name,
-)
-should_refresh_trim_form = (
-    st.session_state.get(_SAMPLE_TRIM_FORM_SCOPE_KEY) != trim_state.trim_scope
-    or st.session_state.get(_SAMPLE_TRIM_FORM_RECORD_NAME_KEY) != selected_record_name
-    or st.session_state.get(_SAMPLE_TRIM_FORM_CONFIG_KEY) != active_form_trim_config
-    or st.session_state.get(_SAMPLE_TRIM_FORM_ORIENTATION_KEY) != record.orientation
-)
-if should_refresh_trim_form:
-    _load_trim_config_into_form(
-        active_form_trim_config,
-        orientation=record.orientation,
-    )
-    st.session_state[_SAMPLE_TRIM_FORM_SCOPE_KEY] = trim_state.trim_scope
-    st.session_state[_SAMPLE_TRIM_FORM_RECORD_NAME_KEY] = selected_record_name
-    st.session_state[_SAMPLE_TRIM_FORM_CONFIG_KEY] = active_form_trim_config
-    st.session_state[_SAMPLE_TRIM_FORM_ORIENTATION_KEY] = record.orientation
-trim_state = get_batch_trim_state(st.session_state)
-prepared_batch = prepare_batch_for_trim_state(
-    parsed_batch,
-    trim_state,
-)
-trim_result = prepared_batch.trim_results[selected_record_name]
-effective_trim_config = resolve_active_trim_config(
-    trim_state,
-    selected_record_name=selected_record_name,
-)
-display_bases_removed_left, display_bases_removed_right = orient_left_right_values(
-    trim_result.bases_removed_left,
-    trim_result.bases_removed_right,
-    record.orientation,
-)
-# Views and figure depend only on the record, its trim and the theme; cache them so
-# clicks elsewhere on the page do not resample every base of the trace again.
-raw_chromatogram_view, column_chromatogram_view = build_chromatogram_views(
-    record,
-    trim_result,
-)
-
-st.toggle(
-    "Reverse-complement",
-    key=_SAMPLE_ORIENTATION_WIDGET_KEY,
-    help=(
-        "Persist this sample in reverse-complement orientation for "
-        "sequence preview, export output, and chromatogram display."
-    ),
-    on_change=_apply_orientation_toggle,
-)
-
-if not column_chromatogram_view.is_renderable:
-    st.warning("Selected record does not have enough trace data to render a chart.")
-    st.write(
-        {
-            "render_failure_reason": column_chromatogram_view.render_failure_reason,
-        }
-    )
-else:
-    theme_type = str(getattr(getattr(st.context, "theme", None), "type", "light"))
-
-    def _build_sample_figure() -> go.Figure:
-        sample_figure = build_chromatogram_column_figure(
-            column_chromatogram_view,
-            theme_type=theme_type,
-        )
-        sample_figure.update_layout(
-            height=500,
-            margin={"l": 24, "r": 24, "t": 24, "b": 24},
-        )
-        return sample_figure
-
-    figure = build_cached_figure(
-        figure_key=(
-            "chromatogram_columns",
-            build_chromatogram_cache_key(record, trim_result),
-            theme_type,
-        ),
-        build=_build_sample_figure,
-    )
-    st.plotly_chart(
-        figure,
-        width="stretch",
-        config={"scrollZoom": False},
-    )
-
-metric_col_1, metric_col_2, metric_col_3, metric_col_4, change_trim_col = st.columns(
-    [3, 3, 3, 3, 2]
-)
-with metric_col_1:
-    st.metric("Original length", trim_result.original_length)
-with metric_col_2:
-    st.metric("Trimmed length", trim_result.trimmed_length)
-with metric_col_3:
-    st.metric("Bases removed left", display_bases_removed_left)
-with metric_col_4:
-    st.metric("Bases removed right", display_bases_removed_right)
-with change_trim_col:
+def _render_trim_popover(*, orientation: SequenceOrientation) -> None:
     with st.popover(
         "Modify trimming",
         key="modify_trim",
         width="stretch",
         icon=":material/discover_tune:",
     ):
-        if record.orientation == "reverse_complement":
+        if orientation == "reverse_complement":
             st.caption(
                 "Trim inputs are interpreted relative to the displayed reverse-complement view."
             )
@@ -353,8 +321,261 @@ with change_trim_col:
             on_change=_apply_trim_form,
         )
 
-trimmed_fasta = to_fasta(trim_result.record, line_width=None)
-st.code(trimmed_fasta, wrap_lines=True)
+
+parsed_batch = get_active_parsed_batch(st.session_state)
+if parsed_batch is None:
+    st.info(
+        "Load .ab1 traces or FASTA/GenBank sequences from the workspace sidebar "
+        "to inspect individual samples."
+    )
+    st.stop()
+
+parsed_records = parsed_batch.parsed_records
+parse_errors = parsed_batch.parse_errors
+
+
+if not parsed_records:
+    st.error("No files could be parsed from this batch.")
+    st.stop()
+
+viewer_state = sync_viewer_session_state(
+    st.session_state,
+    batch_signature=parsed_batch.signature,
+    parsed_record_names=tuple(parsed_records),
+)
+trim_state = viewer_state.trim_state
+record_names = list(parsed_records.keys())
+selected_record_name = viewer_state.selected_record_name or record_names[0]
+
+record_annotations = build_record_annotations(
+    parsed_records.keys(),
+    trim_state.trim_configs_by_record,
+)
+prepared_batch = prepare_batch_for_trim_state(parsed_batch, trim_state)
+# Flags and kept lengths for every sample, so problem reads show in the list.
+qc_by_record = read_qc_by_record(prepared_batch)
+
+sample_labels = {
+    filename: (
+        format_sequence_label(filename, parsed_records[filename])
+        if is_sequence_only(parsed_records[filename])
+        else format_sample_label(
+            record_annotations.display_labels_by_record[filename],
+            qc_by_record[filename],
+        )
+    )
+    for filename in record_names
+}
+# Streamlit keeps showing the old label of the selected option when only the
+# label text changes (for example after a trim), so the widget key follows the
+# labels: new labels give a fresh widget, initialised from the stored selection.
+sample_selectbox_key = (
+    f"{_SAMPLE_SELECTED_RECORD_WIDGET_KEY}."
+    + hashlib.blake2b(
+        "\n".join(sample_labels.values()).encode("utf-8"),
+        digest_size=6,
+    ).hexdigest()
+)
+st.session_state[_SAMPLE_SELECTBOX_KEY_NAME] = sample_selectbox_key
+
+sample_col, previous_col, next_col, position_col = st.columns(
+    [30, 1.4, 1.4, 2.4],
+    vertical_alignment="bottom",
+)
+with sample_col:
+    selected_record_name = cast(
+        str,
+        st.selectbox(
+            "Sample",
+            options=record_names,
+            index=record_names.index(selected_record_name),
+            format_func=sample_labels.__getitem__,
+            key=sample_selectbox_key,
+        ),
+    )
+selected_record_index = record_names.index(selected_record_name)
+with previous_col:
+    st.button(
+        "‹",
+        key="sample_viewer.previous_sample",
+        help="Previous sample ( [ )",
+        on_click=_step_selected_sample,
+        args=(-1,),
+        disabled=selected_record_index <= 0,
+        width="stretch",
+    )
+with next_col:
+    st.button(
+        "›",
+        key="sample_viewer.next_sample",
+        help="Next sample ( ] )",
+        on_click=_step_selected_sample,
+        args=(1,),
+        disabled=selected_record_index >= len(record_names) - 1,
+        width="stretch",
+    )
+with position_col:
+    st.caption(f"{selected_record_index + 1} of {len(record_names)}")
+set_selected_record_name(st.session_state, selected_record_name)
+record = parsed_records[selected_record_name]
+
+orientation_is_reverse_complement = record.orientation == "reverse_complement"
+should_refresh_orientation_widget = (
+    st.session_state.get(_SAMPLE_ORIENTATION_RECORD_NAME_KEY) != selected_record_name
+    or st.session_state.get(_SAMPLE_ORIENTATION_WIDGET_KEY)
+    != orientation_is_reverse_complement
+)
+if should_refresh_orientation_widget:
+    st.session_state[_SAMPLE_ORIENTATION_WIDGET_KEY] = orientation_is_reverse_complement
+    st.session_state[_SAMPLE_ORIENTATION_RECORD_NAME_KEY] = selected_record_name
+
+active_form_trim_config = _resolve_sample_form_trim_config(
+    trim_state,
+    selected_record_name=selected_record_name,
+)
+should_refresh_trim_form = (
+    st.session_state.get(_SAMPLE_TRIM_FORM_SCOPE_KEY) != trim_state.trim_scope
+    or st.session_state.get(_SAMPLE_TRIM_FORM_RECORD_NAME_KEY) != selected_record_name
+    or st.session_state.get(_SAMPLE_TRIM_FORM_CONFIG_KEY) != active_form_trim_config
+    or st.session_state.get(_SAMPLE_TRIM_FORM_ORIENTATION_KEY) != record.orientation
+)
+if should_refresh_trim_form:
+    _load_trim_config_into_form(
+        active_form_trim_config,
+        orientation=record.orientation,
+    )
+    st.session_state[_SAMPLE_TRIM_FORM_SCOPE_KEY] = trim_state.trim_scope
+    st.session_state[_SAMPLE_TRIM_FORM_RECORD_NAME_KEY] = selected_record_name
+    st.session_state[_SAMPLE_TRIM_FORM_CONFIG_KEY] = active_form_trim_config
+    st.session_state[_SAMPLE_TRIM_FORM_ORIENTATION_KEY] = record.orientation
+trim_result = prepared_batch.trim_results[selected_record_name]
+effective_trim_config = resolve_active_trim_config(
+    trim_state,
+    selected_record_name=selected_record_name,
+)
+display_bases_removed_left, display_bases_removed_right = orient_left_right_values(
+    trim_result.bases_removed_left,
+    trim_result.bases_removed_right,
+    record.orientation,
+)
+
+if is_sequence_only(record):
+    # A plain sequence: no trace, no trimming. Show its map, features and text.
+    st.toggle(
+        "Reverse-complement",
+        key=_SAMPLE_ORIENTATION_WIDGET_KEY,
+        help="Show and export this sequence as its reverse complement.",
+        on_change=_apply_orientation_toggle,
+    )
+    render_sequence_viewer(
+        build_sequence_viewer_payload(record, record_name=selected_record_name),
+        key=_SAMPLE_SEQUENCE_VIEWER_KEY,
+    )
+    st.caption(
+        "Sequences also open on their own in the Sequence Viewer, and are listed "
+        "under existing references on the Alignments page."
+    )
+    st.stop()
+
+orientation_col, classic_col, _spacer_col, trim_col = st.columns(
+    [5, 4, 15, 5],
+    vertical_alignment="center",
+)
+with orientation_col:
+    st.toggle(
+        "Reverse-complement",
+        key=_SAMPLE_ORIENTATION_WIDGET_KEY,
+        help=(
+            "Persist this sample in reverse-complement orientation for "
+            "sequence preview, export output, and chromatogram display."
+        ),
+        on_change=_apply_orientation_toggle,
+    )
+with classic_col:
+    use_classic_chart = st.toggle(
+        "Classic chart",
+        key=_SAMPLE_CLASSIC_CHART_KEY,
+        help="Show the previous Plotly chart instead of the interactive trace viewer.",
+    )
+with trim_col:
+    _render_trim_popover(orientation=record.orientation)
+
+if not use_classic_chart:
+    # The payload depends only on the record and its trim; it is cached, and the
+    # browser handles zoom, resize, selection, search and colouring without reruns.
+    trace_viewer_payload, trace_viewer_failure_reason = (
+        build_trace_viewer_payload_for_record(
+            record,
+            trim_result,
+            record_name=selected_record_name,
+            min_length=effective_trim_config.min_length,
+        )
+    )
+    if trace_viewer_payload is None:
+        st.warning("Selected record does not have enough trace data to render a chart.")
+        st.write({"render_failure_reason": trace_viewer_failure_reason})
+    else:
+        render_trace_viewer(
+            trace_viewer_payload,
+            key=_SAMPLE_TRACE_VIEWER_KEY,
+            on_trim=_apply_trace_viewer_trim,
+            on_history=_apply_trace_viewer_history,
+            on_navigate=_apply_trace_viewer_navigation,
+            can_undo=can_undo(st.session_state, trim_state),
+            can_redo=can_redo(st.session_state, trim_state),
+        )
+else:
+    # Views and figure depend only on the record, its trim and the theme; cache them
+    # so clicks elsewhere on the page do not resample every base of the trace again.
+    _raw_view, column_chromatogram_view = build_chromatogram_views(record, trim_result)
+    if not column_chromatogram_view.is_renderable:
+        st.warning("Selected record does not have enough trace data to render a chart.")
+        st.write(
+            {
+                "render_failure_reason": column_chromatogram_view.render_failure_reason,
+            }
+        )
+    else:
+        theme_type = str(getattr(getattr(st.context, "theme", None), "type", "light"))
+
+        def _build_sample_figure() -> go.Figure:
+            sample_figure = build_chromatogram_column_figure(
+                column_chromatogram_view,
+                theme_type=theme_type,
+            )
+            sample_figure.update_layout(
+                height=500,
+                margin={"l": 24, "r": 24, "t": 24, "b": 24},
+            )
+            return sample_figure
+
+        figure = build_cached_figure(
+            figure_key=(
+                "chromatogram_columns",
+                build_chromatogram_cache_key(record, trim_result),
+                theme_type,
+            ),
+            build=_build_sample_figure,
+        )
+        st.plotly_chart(
+            figure,
+            width="stretch",
+            config={"scrollZoom": False},
+        )
+
+    # The interactive viewer shows these in its own status bar and copy buttons.
+    metric_col_1, metric_col_2, metric_col_3, metric_col_4 = st.columns(4)
+    with metric_col_1:
+        st.metric("Original length", trim_result.original_length)
+    with metric_col_2:
+        st.metric("Trimmed length", trim_result.trimmed_length)
+    with metric_col_3:
+        st.metric("Bases removed left", display_bases_removed_left)
+    with metric_col_4:
+        st.metric("Bases removed right", display_bases_removed_right)
+
+    trimmed_fasta = to_fasta(trim_result.record, line_width=None)
+    st.code(trimmed_fasta, wrap_lines=True)
 
 debug = False
 if debug:
@@ -379,6 +600,10 @@ if debug:
     if not trim_result.passed_min_length:
         st.warning("Trimmed sequence did not meet the minimum length.")
 
+    raw_chromatogram_view, column_chromatogram_view = build_chromatogram_views(
+        record,
+        trim_result,
+    )
     with st.expander("Chromatogram debug info"):
         st.write(
             {

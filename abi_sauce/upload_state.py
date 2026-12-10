@@ -1,14 +1,17 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Final, TypeAlias
 
 from abi_sauce.models import SequenceRecord, SequenceUpload
 from abi_sauce.services.batch_parse import (
     BatchSignature,
     ParsedBatch,
+    UploadedFileLike,
     build_batch_signature,
+    normalize_uploaded_files,
+    parse_uploads,
     replace_parsed_batch_record,
 )
 
@@ -133,6 +136,71 @@ def merge_uploads(
 
     return tuple(
         uploads_by_filename[filename] for filename in sorted(uploads_by_filename)
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class UploadOutcome:
+    """What adding one set of files to the session batch did."""
+
+    changed: bool = False
+    added_record_names: tuple[str, ...] = ()
+    errors_by_filename: tuple[tuple[str, str], ...] = ()
+
+
+def add_uploaded_files_to_active_batch(
+    session_state: SessionStateWriter,
+    uploaded_files: Iterable[UploadedFileLike],
+) -> UploadOutcome:
+    """Merge uploaded files into the session batch, parse it and say what happened.
+
+    New filenames are appended and a repeated filename replaces its entry.
+    """
+    incoming = normalize_uploaded_files(uploaded_files)
+    uploads = merge_uploads(get_active_uploads(session_state), incoming)
+    if build_batch_signature(uploads) == get_active_batch_signature(session_state):
+        return UploadOutcome()
+
+    previous_batch = get_active_parsed_batch(session_state)
+    previous_records = {} if previous_batch is None else previous_batch.parsed_records
+    incoming_filenames = tuple(upload.filename for upload in incoming)
+
+    def is_incoming(record_name: str) -> bool:
+        return any(
+            record_name == filename or record_name.startswith(f"{filename} › ")
+            for filename in incoming_filenames
+        )
+
+    parsed_batch = parse_uploads(uploads)
+    # The whole batch is parsed again, so carry over the orientation already
+    # chosen for the records that were not part of this upload.
+    parsed_batch = replace(
+        parsed_batch,
+        parsed_records={
+            record_name: (
+                replace(record, orientation=previous.orientation)
+                if not is_incoming(record_name)
+                and (previous := previous_records.get(record_name)) is not None
+                and previous.orientation != record.orientation
+                else record
+            )
+            for record_name, record in parsed_batch.parsed_records.items()
+        },
+    )
+    set_active_parsed_batch(session_state, parsed_batch)
+
+    return UploadOutcome(
+        changed=True,
+        added_record_names=tuple(
+            record_name
+            for record_name in parsed_batch.parsed_records
+            if is_incoming(record_name)
+        ),
+        errors_by_filename=tuple(
+            (filename, message)
+            for filename, message in parsed_batch.parse_errors.items()
+            if filename in incoming_filenames
+        ),
     )
 
 

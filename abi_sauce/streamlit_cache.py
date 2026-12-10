@@ -40,6 +40,13 @@ from abi_sauce.services.batch_trim import (
     build_prepared_batch,
     resolve_effective_trim_configs,
 )
+from abi_sauce.read_qc import (
+    ReadQc,
+    SecondaryPeaks,
+    measure_secondary_peaks,
+    summarize_read_qc,
+)
+from abi_sauce.trace_viewer import build_trace_viewer_payload
 from abi_sauce.trim_state import (
     BatchTrimState,
     ResolvedBatchTrimInputs,
@@ -94,6 +101,9 @@ _COMPUTED_ASSEMBLIES_CACHE_VERSION = 2
 _COMPUTED_ALIGNMENT_CACHE_VERSION = 1
 _FIGURE_CACHE_VERSION = 1
 _CHROMATOGRAM_VIEWS_CACHE_VERSION = 1
+_TRACE_VIEWER_PAYLOAD_CACHE_VERSION = 2
+_SECONDARY_PEAKS_CACHE_VERSION = 1
+_READ_QC_CACHE_VERSION = 1
 _ASSEMBLY_TRACE_ROW_SOURCE_CACHE_VERSION = 1
 _ASSEMBLY_TRACE_VIEW_CACHE_VERSION = 2
 
@@ -269,6 +279,108 @@ def build_chromatogram_views(
     return _build_chromatogram_views_cached(
         cache_version=_CHROMATOGRAM_VIEWS_CACHE_VERSION,
         chromatogram_key=build_chromatogram_cache_key(record, trim_result),
+        _record=record,
+        _trim_result=trim_result,
+    )
+
+
+@st.cache_resource(show_spinner=False, max_entries=32)
+def _build_trace_viewer_payload_cached(
+    *,
+    cache_version: int,
+    chromatogram_key: ChromatogramCacheKey,
+    record_name: str,
+    min_length: int,
+    _record: SequenceRecord,
+    _trim_result: TrimResult,
+) -> tuple[dict[str, object] | None, str | None]:
+    """Return the trace viewer payload (or the reason it can't be drawn)."""
+    raw_view = build_chromatogram_view(_record, _trim_result)
+    if not raw_view.is_renderable:
+        return (None, raw_view.render_failure_reason)
+    secondary_peaks = secondary_peaks_for_record(_record)
+    return (
+        build_trace_viewer_payload(
+            raw_view,
+            _trim_result,
+            record_name=record_name,
+            display_name=_record.name,
+            orientation=_record.orientation,
+            qualities=_record.qualities,
+            min_length=min_length,
+            secondary_peaks=secondary_peaks,
+            flags=summarize_read_qc(
+                _record,
+                _trim_result,
+                secondary_peaks=secondary_peaks,
+            ).flags,
+        ),
+        None,
+    )
+
+
+@st.cache_resource(show_spinner=False, max_entries=512)
+def _secondary_peaks_cached(
+    *,
+    cache_version: int,
+    record_digest: str,
+    _record: SequenceRecord,
+) -> SecondaryPeaks:
+    return measure_secondary_peaks(_record)
+
+
+def secondary_peaks_for_record(record: SequenceRecord) -> SecondaryPeaks:
+    """Return cached secondary-peak measurements (independent of the trim)."""
+    return _secondary_peaks_cached(
+        cache_version=_SECONDARY_PEAKS_CACHE_VERSION,
+        record_digest=_sequence_record_cache_digest(record),
+        _record=record,
+    )
+
+
+@st.cache_resource(show_spinner=False, max_entries=8)
+def _read_qc_by_record_cached(
+    *,
+    cache_version: int,
+    prepared_batch_key: PreparedBatchCacheKey,
+    _prepared_batch: PreparedBatch,
+) -> dict[str, ReadQc]:
+    return {
+        name: summarize_read_qc(
+            record,
+            _prepared_batch.trim_results[name],
+            secondary_peaks=secondary_peaks_for_record(record),
+        )
+        for name, record in _prepared_batch.parsed_records.items()
+    }
+
+
+def read_qc_by_record(prepared_batch: PreparedBatch) -> dict[str, ReadQc]:
+    """Return the cached QC summary of every read in a prepared batch."""
+    return _read_qc_by_record_cached(
+        cache_version=_READ_QC_CACHE_VERSION,
+        prepared_batch_key=build_prepared_batch_cache_key(prepared_batch),
+        _prepared_batch=prepared_batch,
+    )
+
+
+def build_trace_viewer_payload_for_record(
+    record: SequenceRecord,
+    trim_result: TrimResult,
+    *,
+    record_name: str,
+    min_length: int,
+) -> tuple[dict[str, object] | None, str | None]:
+    """Return the cached sample-viewer payload (treat as read-only).
+
+    The second item is the render-failure reason when the record has no
+    drawable trace.
+    """
+    return _build_trace_viewer_payload_cached(
+        cache_version=_TRACE_VIEWER_PAYLOAD_CACHE_VERSION,
+        chromatogram_key=build_chromatogram_cache_key(record, trim_result),
+        record_name=record_name,
+        min_length=min_length,
         _record=record,
         _trim_result=trim_result,
     )
@@ -522,6 +634,8 @@ def _sequence_record_cache_digest(record: SequenceRecord) -> str:
                 record.sequence,
                 record.source_format,
                 record.orientation,
+                record.topology,
+                record.features,
             )
         ).encode("utf-8")
     )

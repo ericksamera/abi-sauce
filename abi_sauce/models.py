@@ -8,6 +8,11 @@ from pathlib import Path
 from typing import Any, Literal
 
 SequenceOrientation = Literal["forward", "reverse_complement"]
+SequenceTopology = Literal["linear", "circular"]
+
+# Records loaded from these formats are plain sequences (references, plasmids,
+# expected products): they have no trace and are never trimmed.
+SEQUENCE_ONLY_FORMATS: frozenset[str] = frozenset({"fasta", "genbank"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,6 +77,25 @@ def encode_int_sequence(values: Sequence[int]) -> bytes:
         return b"r" + repr(list(values)).encode("utf-8")
 
 
+@dataclass(frozen=True, slots=True)
+class SequenceFeature:
+    """One annotated feature of a sequence record (for example from GenBank).
+
+    ``parts`` are 0-based half-open ``(start, end)`` intervals on the record's
+    stored (forward) sequence, in biological order: ascending for the forward
+    strand, descending for the reverse strand.
+    """
+
+    name: str
+    kind: str
+    strand: int
+    parts: tuple[tuple[int, int], ...]
+    colour: str | None = None
+    codon_start: int = 1
+    translation_table: int = 1
+    file_translation: str | None = None
+
+
 @dataclass(slots=True)
 class SequenceRecord:
     """Normalized application-level sequence record."""
@@ -85,3 +109,10 @@ class SequenceRecord:
     qualities: list[int] | None = None
     trace_data: TraceData | None = None
     annotations: dict[str, Any] = field(default_factory=dict)
+    features: tuple[SequenceFeature, ...] = ()
+    topology: SequenceTopology | None = None
+
+
+def is_sequence_only(record: SequenceRecord) -> bool:
+    """Return whether a record is a plain sequence rather than a trace read."""
+    return record.source_format in SEQUENCE_ONLY_FORMATS
