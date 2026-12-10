@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 from typing import Literal, Protocol, cast
@@ -124,6 +124,14 @@ _EDIT_REFERENCE_UPLOAD_WIDGET_KEY_PREFIX = "alignments.dialog.edit.reference_upl
 _EDIT_STRAND_POLICY_WIDGET_KEY_PREFIX = "alignments.dialog.edit.strand_policy"
 _EDIT_MIN_OVERLAP_WIDGET_KEY_PREFIX = "alignments.dialog.edit.min_overlap"
 _EDIT_MIN_IDENTITY_WIDGET_KEY_PREFIX = "alignments.dialog.edit.min_identity"
+_EDIT_WORTH_A_LOOK_WIDGET_KEY_PREFIX = "alignments.dialog.edit.disagreement_min_quality"
+_WORTH_A_LOOK_HELP = (
+    "The viewer steps through variants, splits and N, and through any other "
+    "difference when the reads that differ add up to this quality (Q20: one "
+    "Q20 read, or two Q10 reads); a mixed-base call this good is listed as a "
+    "possible mixed base. Weaker calls, and N or mixed-base calls below it, "
+    "are counted: Everything lists them."
+)
 
 ReferenceSourceMode = Literal["existing", "new"]
 NewReferenceInputMode = Literal["upload", "paste"]
@@ -1134,6 +1142,25 @@ def _add_reference_form() -> None:
     st.rerun(scope="fragment")
 
 
+def _worth_a_look_input(key: str, value: int, *, with_reference: bool) -> int:
+    """How much the reads that differ must add up to for the viewer to stop."""
+    return int(
+        st.number_input(
+            (
+                "Worth a look when the reads that differ add up to Q"
+                if with_reference
+                else "Worth a look when the reads against add up to Q"
+            ),
+            min_value=0,
+            max_value=200,
+            step=5,
+            value=value,
+            key=key,
+            help=_WORTH_A_LOOK_HELP,
+        )
+    )
+
+
 @st.dialog(
     "New alignment",
     width="large",
@@ -1349,6 +1376,11 @@ def _create_alignment_dialog(
             "Scoring: match +1, mismatch −1, gap −3 to open and −1 per base, ends "
             "free. When reads disagree, the better-quality base breaks a tie."
         )
+        disagreement_min_quality = _worth_a_look_input(
+            f"{_NEW_PREFIX}disagreement_min_quality",
+            AssemblyConfig().disagreement_min_quality,
+            with_reference=with_reference,
+        )
 
     plan = (
         plan_with_references(
@@ -1407,6 +1439,7 @@ def _create_alignment_dialog(
                 assembly_config=AssemblyConfig(
                     min_overlap_length=min_overlap_length,
                     min_percent_identity=min_percent_identity,
+                    disagreement_min_quality=disagreement_min_quality,
                 ),
                 reference_name=(
                     planned.reference.name if planned.reference is not None else None
@@ -1546,6 +1579,11 @@ def _edit_alignment_dialog(
                 disabled=not with_reference,
             ),
         )
+        disagreement_min_quality = _worth_a_look_input(
+            f"{_EDIT_WORTH_A_LOOK_WIDGET_KEY_PREFIX}.{key_suffix}",
+            config.disagreement_min_quality,
+            with_reference=with_reference,
+        )
 
     reference_valid = (not with_reference) or (
         reference_selection.is_valid
@@ -1607,14 +1645,11 @@ def _edit_alignment_dialog(
             name=alignment_name,
             source_filenames=selected_reads,
             engine_kind=engine_kind,
-            assembly_config=AssemblyConfig(
+            assembly_config=replace(
+                config,
                 min_overlap_length=min_overlap_length,
                 min_percent_identity=min_percent_identity,
-                quality_margin=config.quality_margin,
-                match_score=config.match_score,
-                mismatch_score=config.mismatch_score,
-                open_internal_gap_score=config.open_internal_gap_score,
-                extend_internal_gap_score=config.extend_internal_gap_score,
+                disagreement_min_quality=disagreement_min_quality,
             ),
             reference_name=reference_name,
             reference_text=reference_text,

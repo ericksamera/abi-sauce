@@ -177,7 +177,7 @@ def test_assembly_disagreements_are_judged_by_their_votes() -> None:
     assert by_kind["outvoted"]["why"].startswith("Outvoted")
     assert "Q8" in by_kind["outvoted"]["why"]
     assert "don't vote" in by_kind["no_vote"]["why"]
-    assert SKIPPED_DISAGREEMENT_KINDS == {"outvoted", "no_vote"}
+    assert SKIPPED_DISAGREEMENT_KINDS == {"outvoted", "no_vote", "weak"}
 
     # A higher bar: the two Q12 reads are outvoted too.
     stricter = build_alignment_viewer_payload(
@@ -230,3 +230,142 @@ def test_a_called_mixed_base_is_listed_as_one() -> None:
     )
     [mixed] = [item for item in payload["disagreements"] if item["kind"] == "mixed"]
     assert mixed["why"].endswith(f"the consensus calls {code}")
+
+
+# ---- reference alignments ----------------------------------------------------------
+
+
+def _ref_row(name: str, bases: str, qualities, strand: str = "forward"):
+    from abi_sauce.alignment_viewer import AlignmentGridRow
+
+    return AlignmentGridRow(
+        name=name,
+        source_filename=f"{name}.ab1",
+        strand=strand,
+        bases=bases,
+        qualities=tuple(qualities),
+        query_indices=tuple(None for _ in bases),
+    )
+
+
+def _ref_grid(kind, consensus: str, *rows, judged: int | None = 20):
+    from abi_sauce.alignment_viewer import AlignmentGrid
+
+    return AlignmentGrid(
+        kind=kind,
+        reference_name="ref",
+        reference="ACGTACGTACGTACGTACGT",
+        reference_start=1,
+        consensus=consensus,
+        rows=rows,
+        disagreement_min_quality=judged,
+    )
+
+
+def test_differences_from_a_reference_are_judged_by_their_quality() -> None:
+    from abi_sauce.alignment_viewer import find_disagreements
+
+    #            01234567890123456789
+    reference = "ACGTACGTACGTACGTACGT"
+    q = [40] * 20
+
+    def edit(text: str, changes: dict[int, str]) -> str:
+        out = list(text)
+        for index, base in changes.items():
+            out[index] = base
+        return "".join(out)
+
+    def quals(changes: dict[int, int]) -> list[int]:
+        out = list(q)
+        for index, value in changes.items():
+            out[index] = value
+        return out
+
+    consensus = edit(reference, {2: "T", 8: "N"})
+    grid = _ref_grid(
+        "reference_multi",
+        consensus,
+        # 2: a variant in both reads. 5: a Q25 call (read error, listed; Q30
+        # against Q40 would be a split).
+        # 11: a Q8 call (outvoted). 14: a K at Q1 (no vote). 17: an S at Q30.
+        # 8: the reads split, so the consensus is N.
+        _ref_row(
+            "a",
+            edit(reference, {2: "T", 5: "G", 8: "T", 14: "K"}),
+            quals({5: 25, 14: 1}),
+        ),
+        _ref_row(
+            "b",
+            edit(reference, {2: "T", 8: "G", 11: "A", 17: "S"}),
+            quals({11: 8, 17: 30}),
+            "reverse_complement",
+        ),
+    )
+    kinds = {item.start: item.kind for item in find_disagreements(grid)}
+    assert kinds[2] == "variant"
+    assert kinds[5] == "read_error"
+    assert kinds[11] == "outvoted"
+    assert kinds[14] == "no_vote"
+    assert kinds[17] == "possible_mixed"
+    assert kinds[8] in ("split", "ambiguous")
+
+    # Not judged: as before.
+    plain = {
+        item.start: item.kind
+        for item in find_disagreements(replace(grid, disagreement_min_quality=None))
+    }
+    assert plain[11] == plain[14] == "read_error"
+    assert plain[17] == "split"  # a Q30 mixed call counted as an allele
+
+    # One read against a reference: good calls are listed, weak ones counted.
+    single = _ref_grid(
+        "reference_single",
+        edit(reference, {3: "A", 9: "G", 15: "N"}),
+        _ref_row(
+            "a",
+            edit(reference, {3: "A", 9: "G", 15: "N"}),
+            quals({3: 35, 9: 6, 15: 2}),
+        ),
+    )
+    single_kinds = {item.start: item.kind for item in find_disagreements(single)}
+    assert single_kinds == {3: "difference", 9: "weak", 15: "no_vote"}
+
+    payload = build_alignment_viewer_payload(single, alignment_id="s", title="s")
+    assert payload["judged"] == 20
+    why = {item["start"]: item["why"] for item in payload["disagreements"]}
+    assert why[3] == "The read differs from the reference at Q35"
+    assert why[9] == "Only weak calls differ from the reference: Q6, below Q20"
+
+    multi = build_alignment_viewer_payload(grid, alignment_id="m", title="m")
+    why = {item["start"]: item["why"] for item in multi["disagreements"]}
+    assert "Q25" in why[5] and "worth a look" in why[5]
+    assert why[11].startswith("Outvoted") and "Q8" in why[11]
+    assert why[17].startswith("A mixed-base call, S (C or G), at Q30")
+    assert why[2] is None
+
+
+def test_judged_alignments_compare_samples_only_where_worth_a_look() -> None:
+    reference = "ACGTACGTACGTACGTACGT"
+
+    def row(name: str, changes: dict[int, tuple[str, int]], strand="forward"):
+        bases = list(reference)
+        quals = [40] * 20
+        for index, (base, quality) in changes.items():
+            bases[index] = base
+            quals[index] = quality
+        return _ref_row(name, "".join(bases), quals, strand)
+
+    # Two samples; S2's read has a Q8 call at 11 (outvoted) and a Q25 one at 5.
+    grid = _ref_grid(
+        "reference_multi",
+        reference,
+        row("S1_F", {}),
+        row("S2_F", {5: ("G", 25), 11: ("A", 8)}),
+    )
+    judged = build_alignment_viewer_payload(grid, alignment_id="g", title="g")
+    starts = {site["start"] for site in judged["sites"]}
+    assert 5 in starts and 11 not in starts
+    plain = build_alignment_viewer_payload(
+        replace(grid, disagreement_min_quality=None), alignment_id="g", title="g"
+    )
+    assert {5, 11} <= {site["start"] for site in plain["sites"]}

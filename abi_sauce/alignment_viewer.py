@@ -65,7 +65,7 @@ from abi_sauce.trace_coordinates import oriented_trim_interval
 from abi_sauce.trace_viewer import display_trim_windows
 from abi_sauce.trimming import TrimResult
 
-ALIGNMENT_VIEWER_PAYLOAD_VERSION: Final[int] = 8
+ALIGNMENT_VIEWER_PAYLOAD_VERSION: Final[int] = 9
 TRACE_SAMPLES_PER_COLUMN: Final[int] = 10
 LOW_QUALITY: Final[int] = 20
 # One read at this quality (or two at LOW_QUALITY) is enough to count an allele
@@ -93,9 +93,18 @@ DisagreementKind = Literal[
     # ...and only counted:
     "outvoted",  # the voting reads against add up to less
     "no_vote",  # only N or mixed-base calls differ
+    "weak",  # a reference alignment: only calls below the threshold differ
 ]
-# Assembly disagreements the viewer counts but doesn't step through.
-SKIPPED_DISAGREEMENT_KINDS: Final[frozenset[str]] = frozenset({"outvoted", "no_vote"})
+# Disagreements the viewer counts but doesn't step through, once judged
+# (AlignmentGrid.disagreement_min_quality).
+SKIPPED_DISAGREEMENT_KINDS: Final[frozenset[str]] = frozenset(
+    {"outvoted", "no_vote", "weak"}
+)
+# Reference kinds where the reads that differ are read errors: the consensus
+# agrees with the reference there.
+_READ_ERROR_KINDS: Final[frozenset[str]] = frozenset(
+    {"read_error", "outvoted", "no_vote"}
+)
 FrameMode = Literal["none", "consensus", "reads"]
 
 _NO_CELL: Final[str] = " "
@@ -153,9 +162,10 @@ class AlignmentGrid:
     # An assembly's kept consensus once its ends are trimmed: first and last
     # columns. Disagreements outside it are only counted.
     kept_columns: tuple[int, int] | None = None
-    # An assembly's rule for which disagreements are worth a look: the voting
-    # reads against the consensus must add up to this quality. None: every
-    # column where reads differ is a "conflict".
+    # The rule for which disagreements are worth a look: the voting reads
+    # against the consensus (an assembly) or the reference must add up to this
+    # quality. None: no judging; every column where reads differ from each
+    # other is a "conflict", and from a reference, as before.
     disagreement_min_quality: int | None = None
     # Reads, on both strands, that make a disagreement a possible mixed base.
     mixed_min_reads: int = 2
@@ -560,18 +570,71 @@ def _column_disagreement(
     )
     if not differing:
         return None
+    kind: DisagreementKind
     if grid.kind == "reference_single":
-        return "difference", differing
-    if _is_split(grid, column, covering):
-        return "split", differing
-    if consensus in ("N", _NO_CELL):
-        return "ambiguous", differing
-    if consensus != reference:
+        kind = "difference"
+    elif _is_split(grid, column, covering):
+        kind = "split"
+    elif consensus in ("N", _NO_CELL):
+        kind = "ambiguous"
+    elif consensus != reference:
         supporting = sum(
             1 for index in covering if grid.rows[index].bases[column] == consensus
         )
-        return ("variant" if supporting >= 2 else "unconfirmed"), differing
-    return "read_error", differing
+        kind = "variant" if supporting >= 2 else "unconfirmed"
+    else:
+        kind = "read_error"
+    if grid.disagreement_min_quality is not None:
+        kind = _judged_reference_kind(grid, column, kind, differing)
+    return kind, differing
+
+
+@dataclass(frozen=True, slots=True)
+class _ReferenceVotes:
+    weight: int  # the voting reads that differ from the reference, summed
+    mixed: tuple[str, int] | None  # the best mixed-base call and its quality
+
+
+def _reference_votes(
+    grid: AlignmentGrid, column: int, differing: Sequence[int]
+) -> _ReferenceVotes:
+    weight = 0
+    mixed: tuple[str, int] | None = None
+    for index in differing:
+        row = grid.rows[index]
+        base = row.bases[column]
+        quality = _call_quality(row, column)
+        quality = UNKNOWN_QUALITY if quality is None else quality
+        if base in _VOTING_CALLS:
+            weight += quality
+        elif base in MIXED_CODES and (mixed is None or quality > mixed[1]):
+            mixed = (base, quality)
+    return _ReferenceVotes(weight, mixed)
+
+
+def _judged_reference_kind(
+    grid: AlignmentGrid,
+    column: int,
+    kind: DisagreementKind,
+    differing: Sequence[int],
+) -> DisagreementKind:
+    """Whether a difference from the reference is worth a look.
+
+    Variants, splits and N are always worth a look. Otherwise the reads that
+    differ from the reference must add up to the threshold: one good read, or
+    a few fair ones. A mixed-base call that good is a possible mixed base.
+    """
+    if kind in ("variant", "split", "ambiguous"):
+        return kind
+    threshold = grid.disagreement_min_quality or 0
+    votes = _reference_votes(grid, column, differing)
+    if votes.weight >= threshold and votes.weight > 0:
+        return kind
+    if votes.mixed is not None and votes.mixed[1] >= threshold:
+        return "possible_mixed"
+    if votes.weight == 0:
+        return "no_vote"
+    return "outvoted" if kind == "read_error" else "weak"
 
 
 @dataclass(frozen=True, slots=True)
@@ -621,10 +684,46 @@ def _assembly_disagreement(
     return call("outvoted" if against else "no_vote")
 
 
-def _assembly_why(grid: AlignmentGrid, item: Disagreement) -> str | None:
-    """One line on why an assembly disagreement is (or isn't) worth a look."""
-    if grid.disagreement_min_quality is None or grid.reference is not None:
+def _reference_why(grid: AlignmentGrid, item: Disagreement) -> str | None:
+    """One line on why a difference from the reference is (or isn't) listed."""
+    threshold = grid.disagreement_min_quality
+    votes = _reference_votes(grid, item.start, item.rows)
+    if item.kind == "read_error":
+        return (
+            f"The reads against the reference add up to Q{votes.weight}, though "
+            "the consensus agrees with it: worth a look at the read"
+        )
+    if item.kind == "unconfirmed":
+        return f"One read differs from the reference, at Q{votes.weight}"
+    if item.kind == "difference":
+        return f"The read differs from the reference at Q{votes.weight}"
+    if item.kind == "possible_mixed" and votes.mixed is not None:
+        code, quality = votes.mixed
+        return (
+            f"A mixed-base call, {code} ({' or '.join(MIXED_CODES[code])}), at "
+            f"Q{quality}: possibly two templates"
+        )
+    if item.kind == "weak":
+        return (
+            f"Only weak calls differ from the reference: Q{votes.weight}, "
+            f"below Q{threshold}"
+        )
+    if item.kind == "outvoted":
+        return (
+            f"Outvoted: the reads against the reference add up to only "
+            f"Q{votes.weight}, below Q{threshold}, and the consensus agrees with it"
+        )
+    if item.kind == "no_vote":
+        return "Only N or mixed-base calls differ, and they don't vote"
+    return None
+
+
+def _disagreement_why(grid: AlignmentGrid, item: Disagreement) -> str | None:
+    """One line on why a disagreement is (or isn't) worth a look."""
+    if grid.disagreement_min_quality is None:
         return None
+    if grid.reference is not None:
+        return _reference_why(grid, item)
     column = item.start
     covering = [
         index for index, row in enumerate(grid.rows) if row.bases[column] != _NO_CELL
@@ -691,10 +790,13 @@ def _is_split(grid: AlignmentGrid, column: int, covering: Sequence[int]) -> bool
         qualities_by_allele.setdefault(row.bases[column], []).append(
             -1 if quality is None else quality
         )
+    # Judged alignments don't count mixed-base calls as alleles: they don't vote.
+    judged = grid.disagreement_min_quality is not None
     clean = [
         allele
         for allele, qualities in qualities_by_allele.items()
         if allele != "N"
+        and not (judged and allele in MIXED_CODES)
         and (
             any(quality >= HIGH_QUALITY for quality in qualities)
             or sum(quality >= LOW_QUALITY for quality in qualities) >= 2
@@ -1107,7 +1209,7 @@ def _corrected_rows(
     """Each read with its read errors replaced by the consensus."""
     rows = [list(row.bases) for row in grid.rows]
     for disagreement in disagreements:
-        if disagreement.kind != "read_error":
+        if disagreement.kind not in _READ_ERROR_KINDS:
             continue
         for index in disagreement.rows:
             for column in range(disagreement.start, disagreement.end + 1):
@@ -1228,7 +1330,7 @@ def _disagreement_effects(
             "with": [],
             "effects": None,
         }
-        if disagreement.kind in ("read_error", "ambiguous"):
+        if disagreement.kind in _READ_ERROR_KINDS or disagreement.kind == "ambiguous":
             return result
         indel = any(
             positions[column] is None
@@ -1878,7 +1980,18 @@ def build_alignment_viewer_payload(
         if sample_name is not None
         else group_rows_by_sample(grid.rows)
     )
-    sites = allele_sites(grid, found, coding=coding, column_of=column_of)
+    # Judged alignments compare samples only where a disagreement is worth a
+    # look: weak, outvoted and non-voting calls don't make allele sites.
+    sites = allele_sites(
+        grid,
+        (
+            found
+            if grid.disagreement_min_quality is None
+            else [item for item in found if item.kind not in SKIPPED_DISAGREEMENT_KINDS]
+        ),
+        coding=coding,
+        column_of=column_of,
+    )
     frames: list[_FeatureFrames] = []
     sample_frames: _SampleFrames = []
     if grid.reference is not None and coding:
@@ -1929,7 +2042,7 @@ def build_alignment_viewer_payload(
                 "start": disagreement.start,
                 "end": disagreement.end,
                 "kind": disagreement.kind,
-                "why": _assembly_why(grid, disagreement),
+                "why": _disagreement_why(grid, disagreement),
                 "rows": list(disagreement.rows),
                 **effects,
                 "run": _disagreement_run(
@@ -1959,6 +2072,9 @@ def build_alignment_viewer_payload(
             }
         ),
         "consensus": grid.consensus,
+        # The quality the reads against must add up to for a disagreement to
+        # be worth a look; None when the alignment isn't judged.
+        "judged": grid.disagreement_min_quality,
         "kept": None if grid.kept_columns is None else list(grid.kept_columns),
         "trimmed_disagreements": trimmed_disagreements,
         "position_offset": position_offset,

@@ -441,3 +441,11 @@
 .abi-av-step[hidden] {
   display: none;
 }
+
+/* The step-through switch and the previous / next buttons wrap as one. */
+.abi-av-navgroup {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: nowrap;
+}

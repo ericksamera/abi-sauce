@@ -318,6 +318,12 @@ def build_alignment_viewer_payload_for(
     if grid is None:
         return None
     definition = computed_alignment.definition
+    # Judged by the same rule as assemblies: which disagreements are worth a look.
+    grid = replace(
+        grid,
+        disagreement_min_quality=definition.assembly_config.disagreement_min_quality,
+        mixed_min_reads=definition.assembly_config.mixed_min_reads,
+    )
     reference_record: SequenceRecord | None = None
     if definition.reference_text:
         try:

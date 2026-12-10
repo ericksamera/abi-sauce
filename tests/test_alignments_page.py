@@ -147,3 +147,62 @@ def test_the_dialog_can_retrim_the_ticked_reads() -> None:
     )
     trims = get_batch_trim_state(app.session_state).trim_configs_by_record
     assert trims == {"a.ab1": strict, "b.ab1": strict}
+
+
+def test_alignments_judge_which_differences_are_worth_a_look() -> None:
+    import random
+
+    from abi_sauce.alignment_state import read_alignment_session_state
+    from abi_sauce.models import SequenceRecord, SequenceUpload
+    from abi_sauce.services.batch_parse import parse_uploads
+    from tests.test_alignment_viewer import _read
+    from tests.test_read_navigation import _component_payload
+
+    rng = random.Random(8)
+    gene = "".join(rng.choice("ACGT") for _ in range(700))
+    changed = list(gene[50:450])
+    changed[100] = "ACGT"[("ACGT".index(changed[100]) + 1) % 4]
+    records = {
+        # EM8 has one weak (Q12) call that differs from the gene; EM10 doesn't.
+        "F4_EM8_20211013_192006.ab1": _read(
+            "EM8", "".join(changed), low=frozenset({100})
+        ),
+        "H4_EM10_20211013_192008.ab1": _read("EM10", gene[60:500]),
+        "gene.fasta": SequenceRecord(
+            record_id="gene",
+            name="gene",
+            description="",
+            sequence=gene,
+            source_format="fasta",
+            qualities=None,
+            trace_data=None,
+        ),
+    }
+    batch = parse_uploads(
+        [SequenceUpload(name, b"x") for name in records],
+        parse_upload=lambda upload: records[upload.filename],
+    )
+    state: dict[str, object] = {}
+    set_active_parsed_batch(state, batch)
+    app = AppTest.from_file(_ALIGNMENTS_PAGE, default_timeout=30)
+    for key, value in state.items():
+        app.session_state[key] = value
+    app.run()
+    [new] = [button for button in app.button if button.label == "New alignment"]
+    new.click().run()
+    worth = app.number_input(key="alignments.dialog.new.disagreement_min_quality")
+    assert worth.value == 20
+    worth.set_value(25).run()
+    [create] = [button for button in app.button if button.label.startswith("Create")]
+    create.click().run()
+    assert not app.exception
+
+    [definition] = read_alignment_session_state(
+        app.session_state
+    ).alignments_by_id.values()
+    assert definition.assembly_config.disagreement_min_quality == 25
+    payload = _component_payload(app, "abi_sauce_alignment_viewer")
+    assert payload["judged"] == 25
+    [weak] = payload["disagreements"]
+    assert weak["kind"] == "outvoted"
+    assert "Q12, below Q25" in weak["why"]

@@ -99,16 +99,15 @@ const KIND = Object.freeze({
     tone: "neutral",
     colour: "#9ca3af",
   },
+  weak: {
+    label: "Weak call",
+    plural: "weak calls",
+    tone: "neutral",
+    colour: "#9ca3af",
+  },
 });
-// Assembly disagreements counted but not stepped through ("Worth a look").
-const SKIPPED = new Set(["outvoted", "no_vote"]);
-const STEPPED_KINDS = new Set([
-  "unresolved",
-  "mixed",
-  "possible_mixed",
-  "against",
-  ...SKIPPED,
-]);
+// Disagreements counted but not stepped through ("Worth a look").
+const SKIPPED = new Set(["outvoted", "no_vote", "weak"]);
 const MIXED = Object.freeze({
   R: "AG",
   Y: "CT",
@@ -282,13 +281,15 @@ const TEMPLATE = `
     <label class="abi-tv-ctl abi-av-if-coding" title="A row of amino acids above each read: its sample's protein, read in the sample's own frame"><input type="checkbox" class="abi-av-show-sample-protein">Each sample's protein</label>
     <label class="abi-tv-ctl"><input type="checkbox" class="abi-av-show-dots">Dots for agreeing bases</label>
     <span class="abi-tv-spacer"></span>
-    <div class="abi-av-seg abi-av-step" role="group" aria-label="Disagreements to step through" hidden>
-      <button type="button" class="abi-av-stepbtn" data-step="look" title="N, mixed bases, and calls the reads against the consensus back with enough quality"></button>
-      <button type="button" class="abi-av-stepbtn" data-step="all" title="Every column where the reads show more than one letter"></button>
+    <div class="abi-av-navgroup">
+      <div class="abi-av-seg abi-av-step" role="group" aria-label="Disagreements to step through" hidden>
+        <button type="button" class="abi-av-stepbtn" data-step="look"></button>
+        <button type="button" class="abi-av-stepbtn" data-step="all" title="Every column where the reads show more than one letter"></button>
+      </div>
+      <button type="button" class="abi-tv-btn abi-av-prev" aria-label="Previous disagreement" title="Previous disagreement (P)">‹</button>
+      <span class="abi-av-counter" role="status"></span>
+      <button type="button" class="abi-tv-btn abi-av-next" aria-label="Next disagreement" title="Next disagreement (N)">›</button>
     </div>
-    <button type="button" class="abi-tv-btn abi-av-prev" aria-label="Previous disagreement" title="Previous disagreement (P)">‹</button>
-    <span class="abi-av-counter" role="status"></span>
-    <button type="button" class="abi-tv-btn abi-av-next" aria-label="Next disagreement" title="Next disagreement (N)">›</button>
   </div>
   <canvas class="abi-av-overview" aria-label="Overview: drag to move along the alignment"></canvas>
   <div class="abi-av-main">
@@ -388,6 +389,7 @@ class AlignmentViewer {
     this.skipped = [];
     this.skippedColumns = new Set();
     this.canStep = false;
+    this.judged = null;
     this.frame = 0;
     this.listeners = [];
     this.drag = null;
@@ -524,9 +526,10 @@ class AlignmentViewer {
     ].sort((a, b) => a - b);
     // Every disagreement; those stepped through are this.disagreements.
     this.allDisagreements = data.disagreements || [];
-    this.canStep = this.allDisagreements.some((item) =>
-      STEPPED_KINDS.has(item.kind),
-    );
+    // Judged alignments and assemblies: the quality the reads against must
+    // add up to for a disagreement to be worth a look.
+    this.judged = Number.isInteger(data.judged) ? data.judged : null;
+    this.canStep = this.judged !== null && this.allDisagreements.length > 0;
     this.filterDisagreements();
     // An assembly's kept consensus, [first, last] columns, once its ends are
     // trimmed; disagreements in the trimmed ends are only counted.
@@ -1856,6 +1859,9 @@ class AlignmentViewer {
       const [look, every] = this.stepBtns;
       look.textContent = `Worth a look · ${fmt(listed)}`;
       every.textContent = `Everything · ${fmt(all.length)}`;
+      look.title = this.reference
+        ? `Variants, splits and N, and differences the reads back with Q${this.judged} or more`
+        : `N and mixed bases, and calls against the consensus worth Q${this.judged} or more`;
       for (const button of this.stepBtns)
         button.setAttribute(
           "aria-pressed",
@@ -1885,9 +1891,13 @@ class AlignmentViewer {
   listNote() {
     const parts = [];
     if (this.skipped.length) {
-      const counts = { outvoted: 0, no_vote: 0 };
+      const counts = { outvoted: 0, no_vote: 0, weak: 0 };
       for (const item of this.skipped) counts[item.kind] += 1;
       const left = [];
+      if (counts.weak)
+        left.push(
+          `${fmt(counts.weak)} weak call${counts.weak === 1 ? "" : "s"} below Q${this.judged}`,
+        );
       if (counts.outvoted)
         left.push(`${fmt(counts.outvoted)} outvoted by better reads`);
       if (counts.no_vote)
@@ -2155,7 +2165,9 @@ class AlignmentViewer {
         this.reference
           ? "The reads agree with the reference everywhere they cover it."
           : this.skipped.length
-            ? "Nothing worth a look: every disagreement here is outvoted or only N and mixed-base calls."
+            ? this.reference
+              ? "Nothing worth a look: every difference here is a weak call, outvoted, or only N and mixed-base calls."
+              : "Nothing worth a look: every disagreement here is outvoted or only N and mixed-base calls."
             : this.kept || this.trimmedDisagreements
               ? "The reads agree everywhere in the kept consensus."
               : this.rows.length === 2
