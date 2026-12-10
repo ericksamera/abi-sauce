@@ -10,7 +10,12 @@ from abi_sauce.parsers.sequence_files import parse_sequence_upload
 from abi_sauce.sequence_viewer import (
     build_sequence_viewer_payload,
     feature_dna,
+    feature_selection_for,
+    features_button_label,
+    features_dialog_title,
     format_sequence_label,
+    parse_feature_request,
+    request_feature_selection,
     translate_feature,
 )
 from abi_sauce.services.batch_parse import parse_uploads
@@ -365,3 +370,34 @@ def test_sequence_content_decides_the_format_not_the_extension() -> None:
 
     with pytest.raises(SequenceFileParseError, match="is empty"):
         parse_sequence_upload(SequenceUpload("empty.gb", b" \r\n"))
+
+
+def test_features_button_and_dialog_follow_topology_and_features() -> None:
+    circular = _genbank_record()
+    linear = replace(circular, topology="linear")
+    plain = replace(circular, topology=None, features=())
+
+    assert (features_dialog_title(circular), features_button_label(circular)) == (
+        "Map and features",
+        "Map and features (4)",
+    )
+    assert features_button_label(linear) == "Features (4)"
+    assert features_button_label(replace(circular, features=())) == "Map and features"
+    assert features_dialog_title(plain) is None
+    assert features_button_label(plain) is None
+
+
+def test_feature_selection_requests_carry_a_new_nonce_each_time() -> None:
+    first = request_feature_selection(None, record_name="p.gb", feature_id=2)
+    assert first == {"record": "p.gb", "feature": 2, "nonce": 1, "close": True}
+    again = request_feature_selection(first, record_name="p.gb", feature_id=2)
+    assert again["nonce"] == 2
+
+    assert feature_selection_for(again, "p.gb") == {"id": 2, "nonce": 2}
+    assert feature_selection_for(again, "other.gb") is None
+    assert feature_selection_for({"record": "p.gb", "feature": "2"}, "p.gb") is None
+    assert feature_selection_for(None, "p.gb") is None
+
+    assert parse_feature_request(3) == 3
+    for value in (True, -1, "3", 2.0, None):
+        assert parse_feature_request(value) is None

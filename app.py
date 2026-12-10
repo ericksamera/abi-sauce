@@ -207,24 +207,18 @@ active_parsed_batch = get_active_parsed_batch(st.session_state)
 
 pages = [
     st.Page("pages/00_home.py", title="Home", icon=":material/home:"),
+    # One viewer for traces and plain sequences. Always listed: with nothing
+    # loaded it has its own file picker.
+    st.Page(
+        "pages/01_sequence_viewer.py",
+        title="Sequence Viewer",
+        icon=":material/genetics:",
+    ),
 ]
-# Always listed, so there is an obvious place to open a FASTA, GenBank or ApE
-# file even before any trace is loaded; the page has its own file picker.
-sequence_viewer_page = st.Page(
-    "pages/05_sequence_viewer.py",
-    title="Sequence Viewer",
-    icon=":material/genetics:",
-)
 
 if active_parsed_batch is not None and active_parsed_batch.parsed_records:
     pages.extend(
         [
-            st.Page(
-                "pages/01_chromatogram_preview.py",
-                title="Sample Viewer",
-                icon=":material/biotech:",
-            ),
-            sequence_viewer_page,
             st.Page(
                 "pages/04_alignments.py",
                 title="Alignments",
@@ -237,8 +231,6 @@ if active_parsed_batch is not None and active_parsed_batch.parsed_records:
             ),
         ]
     )
-else:
-    pages.append(sequence_viewer_page)
 
 current_page = st.navigation(
     pages,
@@ -247,8 +239,8 @@ current_page = st.navigation(
 
 st.sidebar.title(":apple: abi-sauce")
 st.sidebar.caption(
-    "Traces and sequences loaded here are shared across Home, Sample Viewer, "
-    "Sequence Viewer, Alignments, and Assembly."
+    "Traces and sequences loaded here are shared across Home, Sequence Viewer, "
+    "Alignments, and Assembly."
 )
 
 load_button_label = "Upload Files" if active_parsed_batch is None else "Upload Files"

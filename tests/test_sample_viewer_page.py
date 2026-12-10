@@ -11,9 +11,7 @@ from abi_sauce.services.batch_parse import parse_uploads
 from abi_sauce.upload_state import set_active_parsed_batch
 from tests.test_trace_viewer import _make_record
 
-_PAGE = str(
-    Path(__file__).resolve().parents[1] / "pages" / "01_chromatogram_preview.py"
-)
+_PAGE = str(Path(__file__).resolve().parents[1] / "pages" / "01_sequence_viewer.py")
 
 
 def _sample_viewer() -> AppTest:
@@ -146,9 +144,15 @@ def test_sample_viewer_shows_sequence_view_for_plain_sequences() -> None:
         "rev gene",
         "misc feature",
     ]
-    # No trace: no classic chart toggle and no trimming controls.
+    assert payload["mode"] == "viewer"
+    assert payload["select"] is None
+    # No trace: no classic chart toggle and no trimming controls, but a button
+    # for the map and features dialog.
     assert [toggle.label for toggle in app.toggle] == ["Reverse-complement"]
     assert not app.number_input
+    assert app.button(key="sample_viewer.features_button").label == (
+        "Map and features (4)"
+    )
 
 
 def test_alignments_page_offers_plain_sequences_as_references_only() -> None:

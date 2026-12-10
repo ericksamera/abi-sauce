@@ -2,11 +2,16 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable
 import hashlib
-from typing import TypeAlias, TypeVar, cast
+from typing import Any, TypeAlias, TypeVar, cast
 
 import streamlit as st
 
 from abi_sauce.alignment_state import AlignmentDefinition
+from abi_sauce.alignment_viewer import (
+    build_alignment_viewer_payload,
+    grid_for_computed_alignment,
+    reference_record_for,
+)
 from abi_sauce.assembly_types import AssemblyStrand, MultiAssemblyResult
 from abi_sauce.assembly_state import AssemblyDefinition
 from abi_sauce.assembly_trace import (
@@ -23,6 +28,7 @@ from abi_sauce.chromatogram import (
     build_chromatogram_view,
 )
 from abi_sauce.models import SequenceRecord, encode_int_sequence
+from abi_sauce.reference_alignment import normalize_reference
 from abi_sauce.services.alignment_compute import (
     ComputedAlignment,
     compute_saved_alignment,
@@ -241,6 +247,66 @@ def build_cached_figure(
             figure_key=figure_key,
             _build=build,
         ),
+    )
+
+
+def build_alignment_viewer_payload_for(
+    computed_alignment: ComputedAlignment,
+    prepared_batch: PreparedBatch,
+) -> dict[str, Any] | None:
+    """The alignment viewer's payload for one computed alignment, cached.
+
+    The reference's features come from a loaded FASTA/GenBank/ApE record with
+    the same sequence, if there is one.
+    """
+    grid = grid_for_computed_alignment(computed_alignment)
+    if grid is None:
+        return None
+    definition = computed_alignment.definition
+    reference_record: SequenceRecord | None = None
+    if definition.reference_text:
+        try:
+            _name, reference_sequence = normalize_reference(definition.reference_text)
+        except ValueError:
+            reference_sequence = ""
+        if reference_sequence:
+            reference_record = reference_record_for(
+                reference_sequence, prepared_batch.parsed_records
+            )
+
+    def build() -> dict[str, Any]:
+        row_sources = {
+            row.source_filename: build_assembly_trace_row_source_for_member(
+                prepared_batch.parsed_records[row.source_filename],
+                prepared_batch.trim_results[row.source_filename],
+                strand=cast(AssemblyStrand, row.strand),
+            )
+            for row in grid.rows
+            if row.source_filename in prepared_batch.parsed_records
+            and row.source_filename in prepared_batch.trim_results
+            and prepared_batch.parsed_records[row.source_filename].trace_data
+            is not None
+        }
+        return build_alignment_viewer_payload(
+            grid,
+            alignment_id=definition.alignment_id,
+            title=definition.name,
+            row_sources=row_sources,
+            reference_record=reference_record,
+        )
+
+    return build_cached_figure(
+        figure_key=(
+            "alignment_viewer",
+            build_prepared_batch_cache_key(prepared_batch),
+            definition,
+            (
+                None
+                if reference_record is None
+                else _sequence_record_cache_digest(reference_record)
+            ),
+        ),
+        build=build,
     )
 
 

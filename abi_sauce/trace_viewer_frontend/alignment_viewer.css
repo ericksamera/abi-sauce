@@ -1,0 +1,180 @@
+/* abi-sauce alignment viewer. Built on trace_viewer.css (toolbar, buttons,
+   badges, status bar); every selector here is prefixed with abi-av. */
+
+.abi-av-seg {
+  display: inline-flex;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--st-border-color);
+  border-radius: var(--st-base-radius, 0.5rem);
+}
+
+.abi-av-segbtn {
+  font: inherit;
+  font-size: 13px;
+  color: inherit;
+  background: transparent;
+  border: 0;
+  border-radius: calc(var(--st-base-radius, 0.5rem) - 2px);
+  padding: 1px 10px;
+  line-height: 1.7;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.abi-av-segbtn[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--st-text-color) 14%, transparent);
+  font-weight: 600;
+}
+
+.abi-av-segbtn:focus-visible,
+.abi-av-table tbody tr:focus-visible {
+  outline: 2px solid var(--st-primary-color);
+  outline-offset: -2px;
+}
+
+.abi-av-counter {
+  min-width: 150px;
+  text-align: center;
+}
+
+.abi-av-no-coding .abi-av-if-coding {
+  display: none;
+}
+
+.abi-av-overview {
+  display: block;
+  width: 100%;
+  height: 46px;
+  box-sizing: border-box;
+  margin: 0 0 8px;
+  border: 1px solid var(--st-border-color);
+  border-radius: var(--st-base-radius, 0.5rem);
+  background: var(--abi-tv-panel);
+  cursor: pointer;
+  touch-action: none;
+}
+
+.abi-av-main {
+  border: 1px solid var(--st-border-color);
+  border-radius: var(--st-base-radius, 0.5rem);
+  overflow: hidden;
+}
+
+.abi-av-canvas {
+  display: block;
+  width: 100%;
+  cursor: grab;
+  touch-action: pan-y;
+}
+
+.abi-av-canvas:active {
+  cursor: grabbing;
+}
+
+.abi-av-canvas:focus-visible {
+  outline: 2px solid var(--st-primary-color);
+  outline-offset: -2px;
+}
+
+.abi-av-detail {
+  opacity: 0.85;
+}
+
+.abi-av-tablewrap {
+  margin-top: 12px;
+  max-height: 320px;
+  overflow: auto;
+  border: 1px solid var(--st-border-color);
+  border-radius: var(--st-base-radius, 0.5rem);
+}
+
+.abi-av-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+
+.abi-av-table th {
+  position: sticky;
+  top: 0;
+  text-align: left;
+  font-weight: 600;
+  padding: 8px 12px;
+  background: var(--st-secondary-background-color);
+  white-space: nowrap;
+}
+
+.abi-av-table td {
+  padding: 7px 12px;
+  border-top: 1px solid var(--st-border-color);
+  vertical-align: top;
+}
+
+.abi-av-table tbody tr[data-index] {
+  cursor: pointer;
+}
+
+.abi-av-table tbody tr[data-index]:hover {
+  background: color-mix(in srgb, var(--st-text-color) 6%, transparent);
+}
+
+.abi-av-table tbody tr.abi-av-current {
+  background: color-mix(in srgb, var(--st-text-color) 12%, transparent);
+}
+
+.abi-av-num {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.abi-av-code {
+  font-family: var(--st-code-font);
+  word-break: break-all;
+}
+
+.abi-av-empty {
+  opacity: 0.75;
+}
+
+.abi-tv-badge-info {
+  color: var(--st-blue-text-color, #1d4ed8);
+  background: var(--st-blue-background-color, rgba(59, 130, 246, 0.16));
+}
+
+.abi-tv-badge-split {
+  color: var(--st-violet-text-color, #6d28d9);
+  background: var(--st-violet-background-color, rgba(168, 85, 247, 0.16));
+}
+
+.abi-tv-badge-neutral {
+  color: inherit;
+  background: color-mix(in srgb, var(--st-text-color) 10%, transparent);
+}
+
+.abi-av-sub {
+  font-size: 12px;
+  opacity: 0.75;
+}
+
+.abi-av-strong {
+  font-weight: 600;
+}
+
+.abi-av-proteins {
+  margin-top: 16px;
+}
+
+.abi-av-proteins[hidden] {
+  display: none;
+}
+
+.abi-av-proteins-title {
+  font-weight: 600;
+  font-size: 15px;
+  margin: 0 0 6px;
+}
+
+.abi-av-proteins .abi-av-tablewrap {
+  margin-top: 0;
+}

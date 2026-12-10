@@ -132,3 +132,83 @@ def test_align_trimmed_reads_to_reference_resolves_insertion_buckets() -> None:
     assert insertion_column.resolution == "single_read"
     assert insertion_column.non_gap_member_count == 1
     assert insertion_column.gap_member_count == 2
+
+
+_GAP_REFERENCE = (
+    "ATGACCGTTAGCAAGGTCTACGGATCCTTGACAGCTAGTCAGGTACCAATGCGTAAC"
+    "GGTCTAGCATGCATCGGAATTCTGACGTAGCATCGATAGCTAGCTTGCAGGACTAAC"
+)
+
+
+def _align_gap_reads(*reads: tuple[str, str, int]):
+    raw_records_by_source_filename = {
+        f"{name}.ab1": make_record(
+            name=name, sequence=sequence, qualities=[quality] * len(sequence)
+        )
+        for name, sequence, quality in reads
+    }
+    trim_results_by_source_filename = {
+        source_filename: trim_sequence_record(
+            record, TrimConfig(quality_trim_enabled=False)
+        )
+        for source_filename, record in raw_records_by_source_filename.items()
+    }
+    return align_trimmed_reads_to_reference(
+        source_filenames=tuple(raw_records_by_source_filename),
+        raw_records_by_source_filename=raw_records_by_source_filename,
+        trim_results_by_source_filename=trim_results_by_source_filename,
+        reference_text=f">ref\n{_GAP_REFERENCE}\n",
+        strand_policy="forward",
+    )
+
+
+def _reference_column(result, ref_pos: int):
+    return next(column for column in result.columns if column.ref_pos == ref_pos)
+
+
+def test_a_deletion_in_most_reads_wins_the_consensus() -> None:
+    deleted = _GAP_REFERENCE[:50] + _GAP_REFERENCE[53:]
+    result = _align_gap_reads(
+        ("del_1", deleted, 40), ("del_2", deleted, 40), ("full", _GAP_REFERENCE, 15)
+    )
+
+    for ref_pos in (51, 52, 53):
+        column = _reference_column(result, ref_pos)
+        assert column.consensus_base == "-"
+        assert column.resolution == "deleted"
+        assert column.support_counts == (("-", 2), (_GAP_REFERENCE[ref_pos - 1], 1))
+    assert result.consensus_sequence == deleted
+
+
+def test_an_insertion_in_one_read_of_three_is_left_out() -> None:
+    inserted = _GAP_REFERENCE[:60] + "G" + _GAP_REFERENCE[60:]
+    result = _align_gap_reads(
+        ("a", _GAP_REFERENCE, 40), ("b", _GAP_REFERENCE, 40), ("ins", inserted, 20)
+    )
+
+    (insertion_column,) = [
+        column for column in result.columns if column.anchor_kind == "insertion"
+    ]
+    assert insertion_column.consensus_base == "-"
+    assert insertion_column.resolution == "majority_resolved"
+    assert dict(insertion_column.support_counts) == {"-": 2, "G": 1}
+    assert result.consensus_sequence == _GAP_REFERENCE
+
+
+def test_reads_do_not_vote_past_their_ends() -> None:
+    short = _GAP_REFERENCE[:80]
+    result = _align_gap_reads(("full", _GAP_REFERENCE, 40), ("short", short, 40))
+
+    column = _reference_column(result, 100)
+    assert column.consensus_base == _GAP_REFERENCE[99]
+    assert column.support_counts == ((_GAP_REFERENCE[99], 1),)
+    assert result.consensus_sequence == _GAP_REFERENCE
+
+
+def test_a_deletion_against_a_base_of_equal_quality_is_ambiguous() -> None:
+    deleted = _GAP_REFERENCE[:50] + _GAP_REFERENCE[51:]
+    result = _align_gap_reads(("full", _GAP_REFERENCE, 40), ("del", deleted, 40))
+
+    column = _reference_column(result, 51)
+    assert column.consensus_base == "N"
+    assert column.resolution == "ambiguous"

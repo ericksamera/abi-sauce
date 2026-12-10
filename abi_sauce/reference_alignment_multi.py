@@ -50,6 +50,11 @@ class _ProjectedReferenceMultiCell:
     qscore: int | None
     trace_x: int | None
     is_gap: bool
+    # A gap inside the read (a deletion) votes "-" in the consensus; a gap past
+    # either end of the read does not. vote_quality is the lower of the two
+    # bases either side of a deletion.
+    in_read: bool = False
+    vote_quality: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -139,6 +144,10 @@ def align_trimmed_reads_to_reference(
     columns: list[ReferenceMultiAlignmentColumn] = []
     column_index = 1
 
+    reference_cells_by_member = {
+        placement.member.member_index: placement.reference_cells
+        for placement in included_placements
+    }
     for bucket_index in range(len(reference_sequence) + 1):
         for bucket_column in bucket_columns_by_index[bucket_index]:
             column = _build_reference_multi_column(
@@ -150,6 +159,11 @@ def align_trimmed_reads_to_reference(
                 column_cells_by_member=bucket_column,
                 included_member_indices=included_member_indices,
                 quality_margin=resolved_config.quality_margin,
+                gap_votes=_insertion_gap_votes(
+                    bucket_index=bucket_index,
+                    column_cells_by_member=bucket_column,
+                    reference_cells_by_member=reference_cells_by_member,
+                ),
             )
             if column is None:
                 continue
@@ -163,18 +177,24 @@ def align_trimmed_reads_to_reference(
         if bucket_index >= len(reference_sequence):
             continue
 
+        reference_column_cells = {
+            placement.member.member_index: placement.reference_cells[bucket_index]
+            for placement in included_placements
+        }
         column = _build_reference_multi_column(
             column_index=column_index,
             anchor_kind="reference",
             anchor_index=bucket_index,
             ref_index=bucket_index,
             ref_base=reference_sequence[bucket_index],
-            column_cells_by_member={
-                placement.member.member_index: placement.reference_cells[bucket_index]
-                for placement in included_placements
-            },
+            column_cells_by_member=reference_column_cells,
             included_member_indices=included_member_indices,
             quality_margin=resolved_config.quality_margin,
+            gap_votes={
+                member_index: cell.vote_quality
+                for member_index, cell in reference_column_cells.items()
+                if cell.is_gap and cell.in_read
+            },
         )
         if column is None:
             continue
@@ -430,6 +450,8 @@ def _project_member_against_reference(
     ]
     insertion_cells_by_bucket: dict[int, list[_ProjectedReferenceMultiCell]] = {}
     last_reference_index = -1
+    last_query_index: int | None = None
+    deletions: list[tuple[int, int | None]] = []
 
     for target_index, query_index in zip(
         alignment.indices[0],
@@ -438,10 +460,13 @@ def _project_member_against_reference(
     ):
         resolved_target_index = int(target_index)
         resolved_query_index = int(query_index)
+        if resolved_query_index >= 0:
+            last_query_index = resolved_query_index
 
         if resolved_target_index >= 0:
             last_reference_index = resolved_target_index
             if resolved_query_index < 0:
+                deletions.append((resolved_target_index, last_query_index))
                 continue
             reference_cells[resolved_target_index] = _projected_reference_multi_cell(
                 raw_record=member_input.raw_record,
@@ -467,6 +492,19 @@ def _project_member_against_reference(
             )
         )
 
+    for reference_index, previous_query_index in deletions:
+        if previous_query_index is None:
+            continue
+        if previous_query_index + 1 >= len(oriented_sequence):
+            continue
+        reference_cells[reference_index] = _deletion_reference_multi_projected_cell(
+            vote_quality=_lower_quality(
+                oriented_qualities,
+                previous_query_index,
+                previous_query_index + 1,
+            )
+        )
+
     return (
         tuple(reference_cells),
         {
@@ -474,6 +512,15 @@ def _project_member_against_reference(
             for bucket_index, cells in insertion_cells_by_bucket.items()
         },
     )
+
+
+def _lower_quality(
+    qualities: list[int] | None,
+    *indices: int,
+) -> int | None:
+    if qualities is None:
+        return None
+    return min(int(qualities[index]) for index in indices)
 
 
 def _projected_reference_multi_cell(
@@ -511,6 +558,55 @@ def _gap_reference_multi_projected_cell() -> _ProjectedReferenceMultiCell:
         trace_x=None,
         is_gap=True,
     )
+
+
+def _deletion_reference_multi_projected_cell(
+    *, vote_quality: int | None
+) -> _ProjectedReferenceMultiCell:
+    return _ProjectedReferenceMultiCell(
+        base="-",
+        query_index=None,
+        query_pos=None,
+        qscore=None,
+        trace_x=None,
+        is_gap=True,
+        in_read=True,
+        vote_quality=vote_quality,
+    )
+
+
+def _covers_reference_index(cell: _ProjectedReferenceMultiCell) -> bool:
+    return not cell.is_gap or cell.in_read
+
+
+def _insertion_gap_votes(
+    *,
+    bucket_index: int,
+    column_cells_by_member: dict[int, _ProjectedReferenceMultiCell],
+    reference_cells_by_member: dict[int, tuple[_ProjectedReferenceMultiCell, ...]],
+) -> dict[int, int | None]:
+    """Reads that span an insertion bucket but have no base there vote "-"."""
+    votes: dict[int, int | None] = {}
+    for member_index, reference_cells in reference_cells_by_member.items():
+        cell = column_cells_by_member.get(member_index)
+        if cell is not None and not cell.is_gap:
+            continue
+        if bucket_index <= 0 or bucket_index >= len(reference_cells):
+            continue
+        before = reference_cells[bucket_index - 1]
+        after = reference_cells[bucket_index]
+        if not (_covers_reference_index(before) and _covers_reference_index(after)):
+            continue
+        qualities = [
+            quality
+            for quality in (
+                before.vote_quality if before.is_gap else before.qscore,
+                after.vote_quality if after.is_gap else after.qscore,
+            )
+            if quality is not None
+        ]
+        votes[member_index] = min(qualities) if qualities else None
+    return votes
 
 
 def _resolve_reference_multi_insertion_bucket(
@@ -615,6 +711,7 @@ def _build_reference_multi_column(
     column_cells_by_member: dict[int, _ProjectedReferenceMultiCell],
     included_member_indices: tuple[int, ...],
     quality_margin: int,
+    gap_votes: dict[int, int | None] | None = None,
 ) -> ReferenceMultiAlignmentColumn | None:
     ordered_projected_cells = tuple(
         column_cells_by_member.get(member_index, _gap_reference_multi_projected_cell())
@@ -634,6 +731,12 @@ def _build_reference_multi_column(
         quality_sums[cell.base] = quality_sums.get(cell.base, 0) + int(
             0 if cell.qscore is None else cell.qscore
         )
+    # Deletions (and reads that span an insertion without carrying it) vote too.
+    for vote_quality in (gap_votes or {}).values():
+        support_counts["-"] += 1
+        quality_sums["-"] = quality_sums.get("-", 0) + int(
+            0 if vote_quality is None else vote_quality
+        )
 
     consensus_base, resolution = _resolve_reference_multi_consensus_column(
         support_counts=support_counts,
@@ -642,6 +745,8 @@ def _build_reference_multi_column(
         ref_base=ref_base,
         allow_deleted=anchor_kind == "reference",
     )
+    if anchor_kind == "reference" and consensus_base == "-":
+        resolution = "deleted"
     matches_reference = (
         None if anchor_kind == "insertion" else consensus_base == ref_base
     )

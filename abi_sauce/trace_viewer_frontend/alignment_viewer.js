@@ -1,0 +1,1995 @@
+// abi-sauce alignment viewer: reads against a reference (or each other), like
+// a contig view. Rows: the reference's features and their translation, the
+// reference, the consensus with an agreement bar, and each read as a small
+// electropherogram over its bases. Disagreements are stepped through with
+// ‹ › or picked from the table; "Whole alignment" shows coverage and the reads
+// as bars. Where an indel or a new stop moves a coding feature off the
+// reference's codon grid, a frame lane translates the consensus in its own
+// frame, or, when the reads make different proteins, each read gets its own
+// frame strip; "Protein by read" lists what each read makes. Mounted with
+// st.components.v2 (isolate_styles=False). Columns are 0-based; reference
+// positions 1-based. Sends "open_read" ({source}) when the user asks to open a
+// read in the Sequence Viewer.
+
+const PREFS_KEY = "abi-sauce.alignment-viewer.v1";
+const GUTTER = 176;
+const MIN_COL = 4;
+const MAX_COL = 24;
+const LETTER_MIN_COL = 8;
+const ROW = Object.freeze({
+  ruler: 18,
+  lane: 16,
+  reference: 20,
+  consensus: 20,
+  identity: 6,
+  trace: 44,
+  bases: 18,
+  gap: 8,
+  pad: 8,
+});
+const WHOLE = Object.freeze({
+  ruler: 18,
+  lane: 12,
+  coverage: 36,
+  consensus: 10,
+  read: 22,
+  pad: 10,
+});
+const OVERVIEW_HEIGHT = 46;
+const LOW_QUALITY_DEFAULT = 20;
+
+const LIGHT_TRACE = {
+  A: "#008000",
+  C: "#0000ff",
+  G: "#000000",
+  T: "#ff0000",
+  N: "#ff00ff",
+};
+const DARK_TRACE = {
+  A: "#22c55e",
+  C: "#3b82f6",
+  G: "#e5e7eb",
+  T: "#ef4444",
+  N: "#f472b6",
+};
+const KIND = Object.freeze({
+  variant: { label: "Variant", tone: "error", colour: "#ef4444" },
+  unconfirmed: { label: "One read", tone: "info", colour: "#60a5fa" },
+  read_error: { label: "Read error", tone: "warning", colour: "#f59e0b" },
+  ambiguous: { label: "Ambiguous", tone: "warning", colour: "#a78bfa" },
+  split: { label: "Split", tone: "split", colour: "#a855f7" },
+  difference: { label: "Difference", tone: "error", colour: "#ef4444" },
+  conflict: { label: "Conflict", tone: "warning", colour: "#f59e0b" },
+});
+const INSERT_COLOUR = "#a78bfa";
+const FLAG_COLOUR = "#f59e0b";
+const STOP_COLOUR = "#dc2626";
+const PROTEIN_PILL = Object.freeze({
+  frameshift: "error",
+  nonsense: "error",
+  in_frame: "ok",
+  missense: "warning",
+  synonymous: "neutral",
+  same: "neutral",
+});
+
+const viewers = new WeakMap();
+const viewStates = new Map();
+const prefs = loadPrefs();
+
+function loadPrefs() {
+  const defaults = {
+    traces: true,
+    translation: true,
+    dots: false,
+    col: 12,
+    zoom: "bases",
+  };
+  try {
+    const stored = JSON.parse(localStorage.getItem(PREFS_KEY) || "{}");
+    return {
+      traces: stored.traces !== false,
+      translation: stored.translation !== false,
+      dots: stored.dots === true,
+      col: clamp(Number(stored.col) || defaults.col, MIN_COL, MAX_COL),
+      zoom: stored.zoom === "whole" ? "whole" : "bases",
+    };
+  } catch {
+    return defaults;
+  }
+}
+
+function savePrefs() {
+  try {
+    localStorage.setItem(PREFS_KEY, JSON.stringify(prefs));
+  } catch {
+    // Ignore: preferences then last for this tab only.
+  }
+}
+
+function clamp(value, lo, hi) {
+  return Math.max(lo, Math.min(hi, value));
+}
+
+const fmt = (number) => number.toLocaleString("en-US");
+
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+function decodeBytes(b64) {
+  const binary = atob(b64 || "");
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
+
+function parseColor(value) {
+  const match = /rgba?\(([^)]+)\)/.exec(value || "");
+  if (!match) return null;
+  const parts = match[1]
+    .split(/[\s,/]+/)
+    .filter(Boolean)
+    .map(Number);
+  return {
+    r: parts[0],
+    g: parts[1],
+    b: parts[2],
+    a: parts.length > 3 ? parts[3] : 1,
+  };
+}
+
+function luminance({ r, g, b }) {
+  return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+}
+
+function niceStep(pixelsPerUnit, minPixels) {
+  for (const step of [1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000]) {
+    if (step * pixelsPerUnit >= minPixels) return step;
+  }
+  return 10000;
+}
+
+const TEMPLATE = `
+  <div class="abi-tv-toolbar abi-av-toolbar">
+    <div class="abi-av-seg" role="group" aria-label="Zoom">
+      <button type="button" class="abi-av-segbtn" data-zoom="bases">Bases</button>
+      <button type="button" class="abi-av-segbtn" data-zoom="whole">Whole alignment</button>
+    </div>
+    <button type="button" class="abi-tv-btn abi-av-narrower" aria-label="Narrower columns" title="Narrower columns (−)">−</button>
+    <button type="button" class="abi-tv-btn abi-av-wider" aria-label="Wider columns" title="Wider columns (+)">+</button>
+    <label class="abi-tv-ctl"><input type="checkbox" class="abi-av-show-traces">Traces</label>
+    <label class="abi-tv-ctl abi-av-if-coding"><input type="checkbox" class="abi-av-show-translation">Translation</label>
+    <label class="abi-tv-ctl"><input type="checkbox" class="abi-av-show-dots">Dots for agreeing bases</label>
+    <span class="abi-tv-spacer"></span>
+    <button type="button" class="abi-tv-btn abi-av-prev" aria-label="Previous disagreement" title="Previous disagreement (P)">‹</button>
+    <span class="abi-av-counter" role="status"></span>
+    <button type="button" class="abi-tv-btn abi-av-next" aria-label="Next disagreement" title="Next disagreement (N)">›</button>
+  </div>
+  <canvas class="abi-av-overview" aria-label="Overview: drag to move along the alignment"></canvas>
+  <div class="abi-av-main">
+    <canvas class="abi-av-canvas" tabindex="0" aria-label="Alignment: click a column for its details, drag to move, arrow keys to step"></canvas>
+  </div>
+  <div class="abi-tv-status abi-av-status">
+    <span class="abi-av-badge"></span>
+    <span class="abi-av-where"></span>
+    <span class="abi-av-detail"></span>
+    <span class="abi-tv-spacer"></span>
+    <button type="button" class="abi-tv-btn abi-av-open" hidden>Open in Sequence Viewer</button>
+  </div>
+  <div class="abi-av-tablewrap">
+    <table class="abi-av-table abi-av-disagreements">
+      <thead><tr><th scope="col">Position</th><th scope="col">Reference</th><th scope="col">Consensus</th><th scope="col">Reads</th><th scope="col">Feature</th><th scope="col">Effect</th><th scope="col">Call</th></tr></thead>
+      <tbody></tbody>
+    </table>
+  </div>
+  <div class="abi-av-proteins" hidden>
+    <div class="abi-av-proteins-title">Protein by read</div>
+    <div class="abi-av-tablewrap">
+      <table class="abi-av-table">
+        <thead><tr><th scope="col">Reads</th><th scope="col">Feature</th><th scope="col">Protein change</th><th scope="col">Protein</th><th scope="col">Indels</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </div>
+  <span class="abi-tv-probe"></span>
+`;
+
+class AlignmentViewer {
+  constructor(parent) {
+    this.root = el("div", "abi-tv abi-av");
+    this.root.innerHTML = TEMPLATE;
+    parent.appendChild(this.root);
+    const $ = (selector) => this.root.querySelector(selector);
+    this.overview = $(".abi-av-overview");
+    this.overviewCtx = this.overview.getContext("2d");
+    this.mainEl = $(".abi-av-main");
+    this.canvas = $(".abi-av-canvas");
+    this.ctx = this.canvas.getContext("2d");
+    this.counterEl = $(".abi-av-counter");
+    this.prevBtn = $(".abi-av-prev");
+    this.nextBtn = $(".abi-av-next");
+    this.narrowerBtn = $(".abi-av-narrower");
+    this.widerBtn = $(".abi-av-wider");
+    this.zoomBtns = [...this.root.querySelectorAll(".abi-av-segbtn")];
+    this.showTraces = $(".abi-av-show-traces");
+    this.showTranslation = $(".abi-av-show-translation");
+    this.showDots = $(".abi-av-show-dots");
+    this.badgeEl = $(".abi-av-badge");
+    this.whereEl = $(".abi-av-where");
+    this.detailEl = $(".abi-av-detail");
+    this.openBtn = $(".abi-av-open");
+    this.tableWrap = $(".abi-av-tablewrap");
+    this.tableBody = $(".abi-av-disagreements tbody");
+    this.proteinsEl = $(".abi-av-proteins");
+    this.proteinBody = $(".abi-av-proteins tbody");
+    this.probe = $(".abi-tv-probe");
+
+    this.data = null;
+    this.signature = null;
+    this.setTrigger = null;
+    this.offset = 0;
+    this.selected = null;
+    this.current = -1;
+    this.frame = 0;
+    this.listeners = [];
+    this.drag = null;
+
+    this.showTraces.checked = prefs.traces;
+    this.showTranslation.checked = prefs.translation;
+    this.showDots.checked = prefs.dots;
+    this.bindEvents();
+  }
+
+  listen(target, type, handler, options) {
+    target.addEventListener(type, handler, options);
+    this.listeners.push(() =>
+      target.removeEventListener(type, handler, options),
+    );
+  }
+
+  destroy() {
+    this.saveView();
+    this.resizeObserver?.disconnect();
+    if (this.frame) cancelAnimationFrame(this.frame);
+    for (const remove of this.listeners) remove();
+    this.listeners = [];
+    this.root.remove();
+  }
+
+  saveView() {
+    if (!this.data) return;
+    viewStates.set(this.data.id, {
+      offset: this.offset,
+      selected: this.selected,
+      current: this.current,
+      signature: this.signature,
+    });
+  }
+
+  // ---- data -------------------------------------------------------------
+
+  update(data, setTriggerValue) {
+    this.setTrigger = setTriggerValue || null;
+    if (!data || !Array.isArray(data.rows)) return;
+    const signature = [
+      data.id,
+      data.length,
+      data.consensus,
+      data.rows.map((row) => `${row.source}:${row.bases.length}`).join(","),
+      data.disagreements.length,
+      data.frames ? data.frames.mode : "",
+      (data.proteins || []).length,
+    ].join("\u0000");
+    if (signature === this.signature) return;
+    this.saveView();
+    this.signature = signature;
+    this.load(data);
+  }
+
+  load(data) {
+    this.data = data;
+    this.lowQuality = data.low_quality || LOW_QUALITY_DEFAULT;
+    this.palette = this.resolvePalette();
+    this.textOnCache = new Map();
+    this.rows = data.rows.map((row) => this.prepareRow(row));
+    // Reads from one sample often share a name: label those by file instead.
+    const nameCounts = new Map();
+    for (const row of this.rows)
+      nameCounts.set(row.name, (nameCounts.get(row.name) || 0) + 1);
+    for (const row of this.rows)
+      row.label = nameCounts.get(row.name) > 1 ? row.source : row.name;
+    this.reference = data.reference ? data.reference.bases : null;
+    this.positions = this.computePositions();
+    this.features = (data.features || []).map((feature) => ({
+      ...feature,
+      textColour: this.readableOn(feature.colour),
+    }));
+    this.laneCount = this.features.length
+      ? Math.max(...this.features.map((feature) => feature.lane)) + 1
+      : 0;
+    this.codingLanes = [
+      ...new Set(
+        this.features
+          .filter((feature) => feature.codons.length)
+          .map((feature) => feature.lane),
+      ),
+    ].sort((a, b) => a - b);
+    this.disagreements = data.disagreements || [];
+    const featureById = new Map(this.features.map((f) => [f.id, f]));
+    this.frameFeatures = ((data.frames && data.frames.features) || [])
+      .map((entry) => ({ ...entry, feature: featureById.get(entry.feature) }))
+      .filter((entry) => entry.feature);
+    this.frameLanes = [
+      ...new Set(this.frameFeatures.map((entry) => entry.feature.lane)),
+    ].sort((a, b) => a - b);
+    this.readFrames = this.frameFeatures.filter(
+      (entry) => entry.mode === "reads",
+    );
+    this.proteins = data.proteins || [];
+    this.coverage = this.computeCoverage();
+    this.root.classList.toggle("abi-av-no-coding", !this.codingLanes.length);
+
+    const saved = viewStates.get(data.id);
+    if (saved && saved.signature === this.signature) {
+      this.offset = saved.offset;
+      this.selected = saved.selected;
+      this.current = saved.current;
+    } else if (this.disagreements.length) {
+      this.current = 0;
+      this.selected = null;
+      this.centreOn(this.disagreements[0].start);
+    } else {
+      this.current = -1;
+      this.selected = null;
+      this.offset = data.covered ? data.covered[0] : 0;
+    }
+    this.renderTable();
+    this.renderProteins();
+    this.applyZoom();
+    this.updateStatus();
+    this.requestDraw();
+  }
+
+  prepareRow(row) {
+    const quals = decodeBytes(row.quals);
+    let trace = null;
+    if (row.trace) {
+      trace = {
+        first: row.trace.first,
+        count: row.trace.count,
+        samples: row.trace.samples,
+        values: decodeBytes(row.trace.b64),
+      };
+    }
+    return { ...row, qual: quals, traceData: trace };
+  }
+
+  // 1-based reference positions (reference kinds) or consensus positions
+  // (pairwise) for every column; null where the column has none.
+  computePositions() {
+    const data = this.data;
+    const positions = new Array(data.length).fill(null);
+    if (this.reference) {
+      let position = data.reference.start - 1;
+      for (let column = 0; column < data.length; column += 1) {
+        if (this.reference[column] !== "-") {
+          position += 1;
+          positions[column] = position;
+        }
+      }
+    } else {
+      let position = 0;
+      for (let column = 0; column < data.length; column += 1) {
+        const base = data.consensus[column];
+        if (base !== " " && base !== "-") {
+          position += 1;
+          positions[column] = position;
+        }
+      }
+    }
+    return positions;
+  }
+
+  computeCoverage() {
+    const depth = new Uint16Array(this.data.length);
+    for (const row of this.rows) {
+      if (!row.span) continue;
+      for (let column = row.span[0]; column <= row.span[1]; column += 1)
+        if (row.bases[column] !== " ") depth[column] += 1;
+    }
+    return depth;
+  }
+
+  // ---- theme ------------------------------------------------------------
+
+  resolveColor(expression, property = "color") {
+    this.probe.style[property] = "";
+    this.probe.style[property] = expression;
+    return getComputedStyle(this.probe)[property];
+  }
+
+  resolvePalette() {
+    const background = this.resolveColor(
+      "var(--st-background-color, #ffffff)",
+      "backgroundColor",
+    );
+    const parsed = parseColor(background);
+    const dark = parsed && parsed.a > 0 ? luminance(parsed) < 0.45 : false;
+    const text = this.resolveColor(
+      `var(--st-text-color, ${dark ? "#fafafa" : "#31333f"})`,
+    );
+    const rgb = parseColor(text) || { r: 49, g: 51, b: 63 };
+    const alpha = (a) => `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, ${a})`;
+    this.probe.style.fontFamily = "var(--st-code-font, monospace)";
+    const codeFont = getComputedStyle(this.probe).fontFamily;
+    this.probe.style.fontFamily = "";
+    return {
+      dark,
+      background:
+        parsed && parsed.a > 0 ? background : dark ? "#0e1117" : "#ffffff",
+      text,
+      muted: alpha(0.55),
+      soft: alpha(0.35),
+      faint: alpha(0.1),
+      band: alpha(0.07),
+      bandEdge: alpha(0.3),
+      trace: dark ? DARK_TRACE : LIGHT_TRACE,
+      good: dark ? "#22c55e" : "#16a34a",
+      part: "#eab308",
+      low: "#ef4444",
+      cover2: dark ? "rgba(34, 197, 94, 0.45)" : "rgba(22, 163, 74, 0.4)",
+      cover1: dark ? "rgba(234, 179, 8, 0.45)" : "rgba(202, 138, 4, 0.4)",
+      font: getComputedStyle(this.root).fontFamily,
+      codeFont,
+    };
+  }
+
+  // Dark or light text, whichever reads better on a fill colour (cached).
+  textOn(colour) {
+    this.textOnCache ||= new Map();
+    if (!this.textOnCache.has(colour))
+      this.textOnCache.set(colour, this.readableOn(colour));
+    return this.textOnCache.get(colour);
+  }
+
+  readableOn(colour) {
+    this.probe.style.color = "";
+    this.probe.style.color = colour;
+    const parsed = parseColor(getComputedStyle(this.probe).color);
+    return parsed && luminance(parsed) > 0.5 ? "#1a1a1a" : "#ffffff";
+  }
+
+  // ---- layout -----------------------------------------------------------
+
+  colWidth() {
+    return prefs.col;
+  }
+
+  visibleColumns() {
+    const width = this.canvas.clientWidth || 800;
+    return Math.max(1, (width - GUTTER) / this.colWidth());
+  }
+
+  clampOffset() {
+    const max = Math.max(0, this.data.length - this.visibleColumns() + 2);
+    this.offset = clamp(this.offset, -1, max);
+  }
+
+  centreOn(column) {
+    this.offset = column - this.visibleColumns() / 2 + 0.5;
+    this.clampOffset();
+    this.requestDraw();
+  }
+
+  layout() {
+    const tops = {};
+    let y = ROW.pad;
+    tops.ruler = y;
+    y += ROW.ruler;
+    tops.features = y;
+    y += this.laneCount * ROW.lane + (this.laneCount ? 4 : 0);
+    tops.translation = y;
+    const translationLanes =
+      prefs.translation && this.codingLanes.length ? this.codingLanes : [];
+    y += translationLanes.length * ROW.lane + (translationLanes.length ? 4 : 0);
+    tops.translationLanes = translationLanes;
+    tops.frames = y;
+    tops.frameLanes = prefs.translation ? this.frameLanes : [];
+    y += tops.frameLanes.length * ROW.lane + (tops.frameLanes.length ? 4 : 0);
+    tops.strip = this.rowStrips() ? ROW.lane : 0;
+    tops.reference = this.reference ? y : null;
+    if (this.reference) y += ROW.reference;
+    tops.consensus = y;
+    y += ROW.consensus;
+    tops.identity = y;
+    y += ROW.identity + 4;
+    tops.rows = this.rows.map(() => {
+      const top = y;
+      y +=
+        ROW.gap +
+        tops.strip +
+        (this.showTraceFor() ? ROW.trace : 0) +
+        ROW.bases;
+      return top;
+    });
+    tops.height = y + ROW.pad;
+    return tops;
+  }
+
+  showTraceFor() {
+    return prefs.traces && this.rows.some((row) => row.traceData);
+  }
+
+  // Reads get frame strips when they make different proteins (and the
+  // translation is shown).
+  rowStrips() {
+    return prefs.translation && this.readFrames.length > 0;
+  }
+
+  // The disagreement the status bar describes: the selected column's, or the
+  // current one.
+  activeItem() {
+    if (this.selected !== null)
+      return (
+        this.disagreements.find(
+          (entry) => entry.start <= this.selected && entry.end >= this.selected,
+        ) || null
+      );
+    return this.disagreements[this.current] || null;
+  }
+
+  wholeLayout() {
+    const tops = {};
+    let y = WHOLE.pad;
+    tops.ruler = y;
+    y += WHOLE.ruler;
+    tops.features = y;
+    y += this.laneCount * WHOLE.lane + (this.laneCount ? 6 : 0);
+    tops.coverage = y;
+    y += WHOLE.coverage + 6;
+    tops.consensus = y;
+    y += WHOLE.consensus + 6;
+    tops.rows = this.rows.map(() => {
+      const top = y;
+      y += WHOLE.read;
+      return top;
+    });
+    tops.height = y + WHOLE.pad;
+    return tops;
+  }
+
+  applyZoom() {
+    const whole = prefs.zoom === "whole";
+    for (const button of this.zoomBtns)
+      button.setAttribute(
+        "aria-pressed",
+        String((button.dataset.zoom === "whole") === whole),
+      );
+    this.overview.hidden = whole;
+    this.narrowerBtn.disabled = whole || prefs.col <= MIN_COL;
+    this.widerBtn.disabled = whole || prefs.col >= MAX_COL;
+    const height = whole ? this.wholeLayout().height : this.layout().height;
+    this.canvas.style.height = `${height}px`;
+  }
+
+  // ---- drawing ------------------------------------------------------------
+
+  requestDraw() {
+    if (this.frame) return;
+    this.frame = requestAnimationFrame(() => {
+      this.frame = 0;
+      if (!this.data) return;
+      if (prefs.zoom === "whole") this.drawWhole();
+      else {
+        this.draw();
+        this.drawOverview();
+      }
+      this.updateCounter();
+    });
+  }
+
+  prepareCanvas(canvas, ctx) {
+    const ratio = window.devicePixelRatio || 1;
+    const width = canvas.clientWidth;
+    const height = canvas.clientHeight;
+    if (!width || !height) return null;
+    const pixelWidth = Math.round(width * ratio);
+    const pixelHeight = Math.round(height * ratio);
+    if (canvas.width !== pixelWidth || canvas.height !== pixelHeight) {
+      canvas.width = pixelWidth;
+      canvas.height = pixelHeight;
+    }
+    ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+    ctx.clearRect(0, 0, width, height);
+    return { width, height };
+  }
+
+  x(column) {
+    return GUTTER + (column - this.offset) * this.colWidth();
+  }
+
+  draw() {
+    const ctx = this.ctx;
+    const size = this.prepareCanvas(this.canvas, ctx);
+    if (!size) return;
+    this.clampOffset();
+    const { width } = size;
+    const p = this.palette;
+    const cw = this.colWidth();
+    const tops = this.layout();
+    const first = Math.max(0, Math.floor(this.offset));
+    const last = Math.min(
+      this.data.length - 1,
+      Math.ceil(this.offset + (width - GUTTER) / cw),
+    );
+    const letters = cw >= LETTER_MIN_COL;
+    const codeSize = Math.min(13, Math.max(9, cw + 1));
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(GUTTER, 0, width - GUTTER, tops.height);
+    ctx.clip();
+
+    // Current disagreement and selected column bands.
+    const current = this.disagreements[this.current];
+    if (current) {
+      ctx.fillStyle = p.band;
+      ctx.fillRect(
+        this.x(current.start),
+        0,
+        (current.end - current.start + 1) * cw,
+        tops.height,
+      );
+    }
+    if (this.selected !== null) {
+      const sx = this.x(this.selected);
+      ctx.fillStyle = p.band;
+      ctx.fillRect(sx, 0, cw, tops.height);
+      ctx.strokeStyle = p.bandEdge;
+      ctx.lineWidth = 1;
+      ctx.strokeRect(sx + 0.5, 0.5, cw - 1, tops.height - 1);
+    }
+
+    this.drawRuler(ctx, tops.ruler, first, last);
+    this.drawFeatures(ctx, tops.features, first, last);
+    for (const [index, lane] of tops.translationLanes.entries())
+      this.drawTranslation(
+        ctx,
+        tops.translation + index * ROW.lane,
+        lane,
+        first,
+        last,
+      );
+    for (const [index, lane] of tops.frameLanes.entries())
+      this.drawFrameLane(
+        ctx,
+        tops.frames + index * ROW.lane,
+        lane,
+        first,
+        last,
+      );
+
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.font = `${codeSize}px ${p.codeFont}`;
+    if (tops.reference !== null) {
+      for (let column = first; column <= last; column += 1) {
+        const base = this.reference[column];
+        if (!letters) continue;
+        ctx.fillStyle = base === "-" ? p.soft : p.muted;
+        ctx.fillText(
+          base === "-" ? "–" : base,
+          this.x(column) + cw / 2,
+          tops.reference + ROW.reference / 2,
+        );
+      }
+      this.drawRun(ctx, tops.reference + ROW.reference - 2, first, last);
+    }
+
+    // Consensus, filled where it differs from the reference.
+    ctx.font = `600 ${codeSize}px ${p.codeFont}`;
+    for (let column = first; column <= last; column += 1) {
+      const base = this.data.consensus[column];
+      if (base === " ") continue;
+      const cx = this.x(column);
+      const differs = this.reference && base !== this.reference[column];
+      const fill =
+        base === "-"
+          ? "rgba(239, 68, 68, 0.35)"
+          : p.trace[base] || INSERT_COLOUR;
+      if (differs) {
+        ctx.fillStyle = fill;
+        ctx.fillRect(cx + 0.5, tops.consensus + 1, cw - 1, ROW.consensus - 2);
+      }
+      if (letters) {
+        ctx.fillStyle = differs && base !== "-" ? this.textOn(fill) : p.text;
+        ctx.fillText(
+          base === "-" ? "–" : base,
+          cx + cw / 2,
+          tops.consensus + ROW.consensus / 2 + 0.5,
+        );
+      }
+    }
+    const identityColour = { f: p.good, p: p.part, l: p.low };
+    for (let column = first; column <= last; column += 1) {
+      const colour = identityColour[this.data.identity[column]];
+      if (!colour) continue;
+      ctx.fillStyle = colour;
+      ctx.fillRect(this.x(column), tops.identity, cw + 0.5, ROW.identity - 1);
+    }
+
+    const traceOn = this.showTraceFor();
+    this.rows.forEach((row, index) => {
+      let top = tops.rows[index] + ROW.gap;
+      if (tops.strip) {
+        for (const entry of this.readFrames)
+          this.drawFrameCodons(
+            ctx,
+            entry.rows[index],
+            top,
+            ROW.lane,
+            first,
+            last,
+          );
+        top += tops.strip;
+      }
+      if (traceOn) this.drawTrace(ctx, row, top, first, last);
+      this.drawBases(
+        ctx,
+        row,
+        top + (traceOn ? ROW.trace : 0),
+        first,
+        last,
+        codeSize,
+      );
+    });
+    ctx.restore();
+
+    this.drawGutter(ctx, tops);
+  }
+
+  drawRuler(ctx, top, first, last) {
+    const p = this.palette;
+    const cw = this.colWidth();
+    const step = niceStep(cw, 46);
+    ctx.font = `10px ${p.font}`;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "alphabetic";
+    for (let column = first; column <= last; column += 1) {
+      const position = this.positions[column];
+      if (position === null || position % step !== 0) continue;
+      const cx = this.x(column) + cw / 2;
+      ctx.fillStyle = p.muted;
+      ctx.fillText(fmt(position), cx, top + 10);
+      ctx.fillRect(cx - 0.5, top + 12, 1, 4);
+    }
+  }
+
+  drawFeatures(ctx, top, first, last) {
+    const p = this.palette;
+    ctx.textBaseline = "middle";
+    for (const feature of this.features) {
+      const y = top + feature.lane * ROW.lane + 1;
+      const h = ROW.lane - 3;
+      const parts = [...feature.parts].sort((a, b) => a[0] - b[0]);
+      const tail = feature.strand === -1 ? parts[0] : parts[parts.length - 1];
+      for (let k = 0; k < parts.length; k += 1) {
+        const [a, b] = parts[k];
+        if (b < first || a > last) continue;
+        const x0 = this.x(a);
+        const x1 = this.x(b + 1);
+        ctx.fillStyle = feature.colour;
+        ctx.beginPath();
+        const head = parts[k] === tail && x1 - x0 > 14 ? 7 : 0;
+        if (head && feature.strand === -1) {
+          ctx.moveTo(x0 + head, y);
+          ctx.lineTo(x1, y);
+          ctx.lineTo(x1, y + h);
+          ctx.lineTo(x0 + head, y + h);
+          ctx.lineTo(x0, y + h / 2);
+        } else {
+          ctx.moveTo(x0, y);
+          ctx.lineTo(x1 - head, y);
+          ctx.lineTo(x1, y + h / 2);
+          ctx.lineTo(x1 - head, y + h);
+          ctx.lineTo(x0, y + h);
+        }
+        ctx.closePath();
+        ctx.fill();
+        // The name at the visible start of the bar, if it fits.
+        const left = Math.max(x0, GUTTER) + 5;
+        const room = x1 - head - left - 4;
+        ctx.font = `600 11px ${p.font}`;
+        if (room > 24) {
+          ctx.save();
+          ctx.beginPath();
+          ctx.rect(left, y, room, h);
+          ctx.clip();
+          ctx.fillStyle = feature.textColour;
+          ctx.textAlign = "left";
+          ctx.fillText(feature.name, left, y + h / 2 + 0.5);
+          ctx.restore();
+        }
+      }
+      for (let k = 0; k + 1 < parts.length; k += 1) {
+        const from = this.x(parts[k][1] + 1);
+        const to = this.x(parts[k + 1][0]);
+        if (to < GUTTER) continue;
+        ctx.strokeStyle = feature.colour;
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.moveTo(from, y + h / 2);
+        ctx.lineTo(to, y + h / 2);
+        ctx.stroke();
+      }
+    }
+    ctx.lineWidth = 1;
+  }
+
+  drawTranslation(ctx, top, lane, first, last) {
+    const p = this.palette;
+    const cw = this.colWidth();
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.font = `600 ${Math.min(12, Math.max(9, cw))}px ${p.codeFont}`;
+    for (const feature of this.features) {
+      if (feature.lane !== lane || !feature.codons.length) continue;
+      for (const [a, b, middle, aa, changed, number] of feature.codons) {
+        if (b < first || a > last) continue;
+        const x0 = this.x(a);
+        const x1 = this.x(b + 1);
+        if (changed) ctx.fillStyle = "rgba(239, 68, 68, 0.45)";
+        else {
+          ctx.fillStyle = feature.colour;
+          ctx.globalAlpha = number % 2 ? 0.32 : 0.16;
+        }
+        ctx.fillRect(x0 + 0.5, top + 1, x1 - x0 - 1, ROW.lane - 2);
+        ctx.globalAlpha = 1;
+        if (cw * 3 < 10) continue;
+        const label = changed
+          ? cw * 3 >= 30
+            ? `${aa}→${changed}`
+            : changed
+          : aa;
+        ctx.fillStyle = p.text;
+        ctx.fillText(label, this.x(middle) + cw / 2, top + ROW.lane / 2 + 0.5);
+      }
+    }
+  }
+
+  // An indel inside a repeat could sit anywhere along it: bracket the stretch.
+  drawRun(ctx, y, first, last) {
+    const item = this.activeItem();
+    if (!item || !item.run) return;
+    const [a, b] = item.run.columns;
+    if (b < first || a > last) return;
+    const x0 = this.x(a) + 1.5;
+    const x1 = this.x(b + 1) - 1.5;
+    ctx.strokeStyle = FLAG_COLOUR;
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(x0, y - 4);
+    ctx.lineTo(x0, y);
+    ctx.lineTo(x1, y);
+    ctx.lineTo(x1, y - 4);
+    ctx.stroke();
+    ctx.lineWidth = 1;
+  }
+
+  // One frame lane: the consensus in its own frame, or (when the reads make
+  // different proteins) a note that each read shows its own.
+  drawFrameLane(ctx, top, lane, first, last) {
+    const p = this.palette;
+    for (const entry of this.frameFeatures) {
+      if (entry.feature.lane !== lane) continue;
+      if (entry.mode === "consensus") {
+        this.drawFrameCodons(ctx, entry.consensus, top, ROW.lane, first, last);
+        continue;
+      }
+      const a = Math.min(...entry.feature.parts.map((part) => part[0]));
+      const b = Math.max(...entry.feature.parts.map((part) => part[1]));
+      if (b < first || a > last) continue;
+      const x0 = Math.max(this.x(a), GUTTER) + 0.5;
+      const x1 = Math.min(this.x(b + 1), this.canvas.clientWidth) - 0.5;
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(x0, top, x1 - x0, ROW.lane);
+      ctx.clip();
+      ctx.setLineDash([4, 3]);
+      ctx.strokeStyle = p.dark
+        ? "rgba(196, 181, 253, 0.7)"
+        : "rgba(124, 58, 237, 0.6)";
+      ctx.strokeRect(x0 + 0.5, top + 1.5, x1 - x0 - 1, ROW.lane - 3);
+      ctx.setLineDash([]);
+      ctx.font = `12px ${p.font}`;
+      ctx.textAlign = "left";
+      ctx.textBaseline = "middle";
+      ctx.fillStyle = p.dark ? "#ddd6fe" : "#5b21b6";
+      const text =
+        entry.groups > 1
+          ? `The reads make ${entry.groups} different ${entry.feature.name} proteins here, so each read shows its own frame below`
+          : "Each read shows its own frame below";
+      ctx.fillText(text, x0 + 8, top + ROW.lane / 2 + 0.5);
+      ctx.restore();
+    }
+  }
+
+  // Codons of one sequence in its own frame: a green line while it is in the
+  // reference's frame, red where it is shifted or changed, the new stop, then
+  // hatching to the end of the feature.
+  drawFrameCodons(ctx, frame, top, height, first, last) {
+    if (!frame) return;
+    const p = this.palette;
+    const cw = this.colWidth();
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.font = `600 ${Math.min(12, Math.max(9, cw))}px ${p.codeFont}`;
+    const y = top + height / 2 + 0.5;
+    frame.codons.forEach(([a, b, state, aa], index) => {
+      if (b < first || a > last) return;
+      const x0 = this.x(a);
+      const w = this.x(b + 1) - x0;
+      const mid = x0 + w / 2;
+      if (state === "i") {
+        ctx.fillStyle = p.good;
+        ctx.fillRect(x0, top + height / 2 - 1, w, 2);
+        return;
+      }
+      if (state === "s") {
+        ctx.strokeStyle = "rgba(239, 68, 68, 0.85)";
+        ctx.lineWidth = 1;
+        ctx.strokeRect(x0 + 1, top + 1.5, w - 2, height - 3);
+        if (w >= 10) {
+          ctx.fillStyle = p.dark ? "#fca5a5" : "#b91c1c";
+          ctx.fillText(aa, mid, y);
+        }
+        return;
+      }
+      if (state === "x") {
+        ctx.fillStyle = STOP_COLOUR;
+        ctx.fillRect(x0 + 0.5, top + 1, w - 1, height - 2);
+        if (w >= 10) {
+          ctx.fillStyle = "#ffffff";
+          ctx.fillText(w >= 34 ? "Stop" : "*", mid, y);
+        }
+        return;
+      }
+      ctx.fillStyle =
+        state === "u"
+          ? p.soft
+          : index % 2
+            ? "rgba(239, 68, 68, 0.6)"
+            : "rgba(239, 68, 68, 0.45)";
+      ctx.fillRect(x0 + 0.5, top + 1, w - 1, height - 2);
+      if (w >= 10) {
+        ctx.fillStyle = p.dark ? "#ffffff" : "#1a1a1a";
+        ctx.fillText(aa, mid, y);
+      }
+    });
+    if (frame.after) {
+      const [a, b] = frame.after;
+      if (b >= first && a <= last) {
+        const x0 = Math.max(this.x(a), GUTTER);
+        const x1 = this.x(b + 1);
+        this.hatch(ctx, this.x(a), x0, x1, top + 1, height - 2);
+        if (x1 - x0 > 170) {
+          ctx.font = `11px ${p.font}`;
+          ctx.textAlign = "left";
+          ctx.fillStyle = p.dark ? "#fecaca" : "#b91c1c";
+          ctx.fillText("no protein after the stop", x0 + 6, y);
+        }
+      }
+    }
+  }
+
+  // Red diagonal hatching between x0 and x1, anchored at origin so it does
+  // not crawl while panning.
+  hatch(ctx, origin, x0, x1, top, height) {
+    if (x1 <= x0) return;
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(x0, top, x1 - x0, height);
+    ctx.clip();
+    ctx.fillStyle = "rgba(239, 68, 68, 0.07)";
+    ctx.fillRect(x0, top, x1 - x0, height);
+    ctx.strokeStyle = "rgba(239, 68, 68, 0.5)";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    let x = origin - height;
+    if (x < x0 - height) x += Math.floor((x0 - height - x) / 6) * 6;
+    for (; x < x1; x += 6) {
+      ctx.moveTo(x, top + height);
+      ctx.lineTo(x + height, top);
+    }
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  drawTrace(ctx, row, top, first, last) {
+    const trace = row.traceData;
+    if (!trace) return;
+    const p = this.palette;
+    const cw = this.colWidth();
+    const h = ROW.trace - 4;
+    const { samples, values } = trace;
+    const from = Math.max(first, trace.first);
+    const to = Math.min(last, trace.first + trace.count - 1);
+    if (to < from) return;
+    ctx.lineWidth = 1.1;
+    ctx.lineJoin = "round";
+    for (let channel = 0; channel < 4; channel += 1) {
+      ctx.strokeStyle = p.trace["ACGT"[channel]];
+      ctx.beginPath();
+      let drawing = false;
+      for (let column = from; column <= to; column += 1) {
+        const base = row.bases[column];
+        if (base === "-" || base === " ") {
+          drawing = false;
+          continue;
+        }
+        const offset = (column - trace.first) * samples * 4;
+        const cx = this.x(column);
+        for (let s = 0; s < samples; s += 1) {
+          const value = values[offset + s * 4 + channel];
+          const px = cx + ((s + 0.5) / samples) * cw;
+          const py = top + 2 + h - (value / 255) * h;
+          if (drawing) ctx.lineTo(px, py);
+          else {
+            ctx.moveTo(px, py);
+            drawing = true;
+          }
+        }
+      }
+      ctx.stroke();
+    }
+  }
+
+  // How a read's cell compares: with the reference, or (pairwise) the consensus.
+  cellState(row, column) {
+    const base = row.bases[column];
+    if (base === " ") return null;
+    const expected = this.reference
+      ? this.reference[column]
+      : this.data.consensus[column];
+    const quality = row.qual[column];
+    const low = quality !== 255 && quality < this.lowQuality;
+    if (base === expected) return { base, kind: "agree", quality, low };
+    if (base === "-") return { base, kind: "gap", quality, low };
+    if (expected === "-") return { base, kind: "insert", quality, low };
+    return { base, kind: "mismatch", quality, low };
+  }
+
+  drawBases(ctx, row, top, first, last, codeSize) {
+    const p = this.palette;
+    const cw = this.colWidth();
+    const letters = cw >= LETTER_MIN_COL;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    const span = row.span;
+    if (span && span[1] >= first && span[0] <= last) {
+      ctx.fillStyle = p.faint;
+      const x0 = Math.max(this.x(span[0]), GUTTER);
+      ctx.fillRect(x0, top + 1, this.x(span[1] + 1) - x0, ROW.bases - 2);
+    }
+    for (let column = first; column <= last; column += 1) {
+      const state = this.cellState(row, column);
+      if (!state) continue;
+      const cx = this.x(column);
+      const mid = cx + cw / 2;
+      const yMid = top + ROW.bases / 2 + 0.5;
+      if (state.kind === "agree") {
+        if (!letters) continue;
+        ctx.font = `${codeSize}px ${p.codeFont}`;
+        ctx.fillStyle = state.low ? p.soft : p.muted;
+        if (state.base === "-") ctx.fillText("–", mid, yMid);
+        else ctx.fillText(prefs.dots ? "·" : state.base, mid, yMid);
+        continue;
+      }
+      ctx.font = `600 ${codeSize}px ${p.codeFont}`;
+      if (state.kind === "gap") {
+        ctx.fillStyle = "rgba(239, 68, 68, 0.3)";
+        ctx.fillRect(cx + 0.5, top + 1, cw - 1, ROW.bases - 2);
+        if (letters) {
+          ctx.fillStyle = p.dark ? "#fca5a5" : "#b91c1c";
+          ctx.fillText("–", mid, yMid);
+        }
+        continue;
+      }
+      const fill =
+        state.kind === "insert"
+          ? INSERT_COLOUR
+          : p.trace[state.base] || p.trace.N;
+      if (state.low) {
+        ctx.fillStyle = "rgba(245, 158, 11, 0.18)";
+        ctx.fillRect(cx + 0.5, top + 1, cw - 1, ROW.bases - 2);
+        ctx.strokeStyle = FLAG_COLOUR;
+        ctx.lineWidth = 1;
+        ctx.strokeRect(cx + 1, top + 1.5, cw - 2, ROW.bases - 3);
+        if (letters) {
+          ctx.fillStyle = fill;
+          ctx.fillText(state.base, mid, yMid);
+        }
+      } else {
+        ctx.fillStyle = fill;
+        ctx.fillRect(cx + 0.5, top + 1, cw - 1, ROW.bases - 2);
+        if (letters) {
+          ctx.fillStyle = this.textOn(fill);
+          ctx.fillText(state.base, mid, yMid);
+        }
+      }
+    }
+  }
+
+  drawGutter(ctx, tops) {
+    const p = this.palette;
+    ctx.fillStyle = p.background;
+    ctx.fillRect(0, 0, GUTTER, tops.height);
+    ctx.fillStyle = p.faint;
+    ctx.fillRect(GUTTER - 1, 0, 1, tops.height);
+    ctx.textAlign = "left";
+    ctx.textBaseline = "middle";
+    const label = (text, y, size = 12, colour = p.muted, weight = "") => {
+      ctx.font = `${weight}${size}px ${p.font}`;
+      ctx.fillStyle = colour;
+      ctx.fillText(this.ellipsize(ctx, text, GUTTER - 26), 12, y);
+    };
+    if (this.laneCount)
+      label("Features", tops.features + (this.laneCount * ROW.lane) / 2);
+    if (tops.translationLanes.length)
+      label(
+        "Translation",
+        tops.translation + (tops.translationLanes.length * ROW.lane) / 2,
+      );
+    for (const [index, lane] of tops.frameLanes.entries()) {
+      const entry = this.frameFeatures.find(
+        (candidate) => candidate.feature.lane === lane,
+      );
+      label(
+        entry && entry.mode === "consensus" ? entry.label : "Consensus frame",
+        tops.frames + index * ROW.lane + ROW.lane / 2,
+      );
+    }
+    if (tops.reference !== null)
+      label(
+        this.data.reference.name || "Reference",
+        tops.reference + ROW.reference / 2,
+        12,
+        p.muted,
+        "600 ",
+      );
+    label("Consensus", tops.consensus + ROW.consensus / 2);
+    const traceOn = this.showTraceFor();
+    this.rows.forEach((row, index) => {
+      const top = tops.rows[index] + ROW.gap;
+      const height = tops.strip + (traceOn ? ROW.trace : 0) + ROW.bases;
+      const arrow = row.strand === "forward" ? "→" : "←";
+      const middle = top + height / 2;
+      if (traceOn) {
+        label(`${arrow} ${row.name}`, middle - 7, 12, p.text);
+        if (row.source !== row.name) label(row.source, middle + 8, 11, p.muted);
+      } else {
+        label(`${arrow} ${row.label}`, middle, 12, p.text);
+      }
+    });
+  }
+
+  ellipsize(ctx, text, width) {
+    if (ctx.measureText(text).width <= width) return text;
+    let lo = 0;
+    let hi = text.length;
+    while (lo < hi) {
+      const mid = Math.ceil((lo + hi) / 2);
+      if (ctx.measureText(`${text.slice(0, mid)}…`).width <= width) lo = mid;
+      else hi = mid - 1;
+    }
+    return `${text.slice(0, lo)}…`;
+  }
+
+  // Whole alignment: coverage, the reads as bars, disagreements as marks.
+  drawWhole() {
+    const ctx = this.ctx;
+    const size = this.prepareCanvas(this.canvas, ctx);
+    if (!size) return;
+    const { width } = size;
+    const p = this.palette;
+    const tops = this.wholeLayout();
+    const length = this.data.length;
+    const scale = (width - GUTTER - 12) / Math.max(1, length);
+    const wx = (column) => GUTTER + column * scale;
+    this.wholeScale = scale;
+
+    // Ruler in reference (or consensus) positions.
+    const step = niceStep(scale, 70);
+    ctx.font = `10px ${p.font}`;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "alphabetic";
+    ctx.fillStyle = p.muted;
+    for (let column = 0; column < length; column += 1) {
+      const position = this.positions[column];
+      if (position === null || (position % step !== 0 && position !== 1))
+        continue;
+      ctx.fillText(fmt(position), wx(column + 0.5), tops.ruler + 10);
+      ctx.fillRect(wx(column + 0.5) - 0.5, tops.ruler + 12, 1, 4);
+    }
+
+    for (const feature of this.features) {
+      const y = tops.features + feature.lane * WHOLE.lane;
+      ctx.fillStyle = feature.colour;
+      for (const [a, b] of feature.parts)
+        ctx.fillRect(
+          wx(a),
+          y + 1,
+          Math.max(2, (b - a + 1) * scale),
+          WHOLE.lane - 3,
+        );
+      const [a, b] = [
+        Math.min(...feature.parts.map((part) => part[0])),
+        Math.max(...feature.parts.map((part) => part[1])),
+      ];
+      const room = (b - a + 1) * scale - 8;
+      ctx.font = `600 10px ${p.font}`;
+      if (room > 30) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(wx(a) + 4, y, room, WHOLE.lane);
+        ctx.clip();
+        ctx.fillStyle = feature.textColour;
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        ctx.fillText(feature.name, wx(a) + 4, y + WHOLE.lane / 2);
+        ctx.restore();
+      }
+    }
+
+    // Coverage: green where two or more reads agree to check each other.
+    const maxDepth = Math.max(1, ...this.coverage);
+    for (let column = 0; column < length; column += 1) {
+      const depth = this.coverage[column];
+      if (!depth) continue;
+      const h = (depth / maxDepth) * WHOLE.coverage;
+      ctx.fillStyle = depth >= 2 ? p.cover2 : p.cover1;
+      ctx.fillRect(
+        wx(column),
+        tops.coverage + WHOLE.coverage - h,
+        Math.max(scale, 1),
+        h,
+      );
+    }
+    ctx.fillStyle = p.faint;
+    ctx.fillRect(
+      GUTTER,
+      tops.coverage + WHOLE.coverage,
+      width - GUTTER - 12,
+      1,
+    );
+
+    if (this.data.covered) {
+      const [a, b] = this.data.covered;
+      ctx.fillStyle = p.faint;
+      ctx.fillRect(wx(a), tops.consensus, (b - a + 1) * scale, WHOLE.consensus);
+    }
+    for (const item of this.disagreements) {
+      if (!["variant", "difference", "split"].includes(item.kind)) continue;
+      ctx.fillStyle = KIND[item.kind].colour;
+      ctx.fillRect(
+        wx(item.start) - 1,
+        tops.consensus - 2,
+        Math.max(3, (item.end - item.start + 1) * scale),
+        WHOLE.consensus + 4,
+      );
+    }
+
+    this.rows.forEach((row, index) => {
+      const y = tops.rows[index] + 5;
+      const h = WHOLE.read - 10;
+      if (row.span) {
+        const [a, b] = row.span;
+        const x0 = wx(a);
+        const x1 = wx(b + 1);
+        ctx.fillStyle = p.soft;
+        ctx.beginPath();
+        const head = Math.min(8, (x1 - x0) / 3);
+        if (row.strand === "forward") {
+          ctx.moveTo(x0, y);
+          ctx.lineTo(x1 - head, y);
+          ctx.lineTo(x1, y + h / 2);
+          ctx.lineTo(x1 - head, y + h);
+          ctx.lineTo(x0, y + h);
+        } else {
+          ctx.moveTo(x0 + head, y);
+          ctx.lineTo(x1, y);
+          ctx.lineTo(x1, y + h);
+          ctx.lineTo(x0 + head, y + h);
+          ctx.lineTo(x0, y + h / 2);
+        }
+        ctx.closePath();
+        ctx.fill();
+        this.drawWholeFrames(ctx, index, wx, scale, x0, x1, y, h);
+      }
+      for (const item of this.disagreements) {
+        if (!item.rows.includes(index)) continue;
+        ctx.fillStyle = KIND[item.kind].colour;
+        ctx.fillRect(
+          wx(item.start) - 1,
+          y - 3,
+          Math.max(3, (item.end - item.start + 1) * scale),
+          h + 6,
+        );
+      }
+    });
+
+    const current = this.disagreements[this.current];
+    if (current) {
+      ctx.fillStyle = p.text;
+      ctx.fillRect(wx(current.start) - 0.5, 0, 1, tops.height);
+    }
+
+    ctx.fillStyle = p.background;
+    ctx.fillRect(0, 0, GUTTER, tops.height);
+    ctx.textAlign = "left";
+    ctx.textBaseline = "middle";
+    const label = (text, y, colour = p.muted) => {
+      ctx.font = `12px ${p.font}`;
+      ctx.fillStyle = colour;
+      ctx.fillText(this.ellipsize(ctx, text, GUTTER - 24), 12, y);
+    };
+    if (this.laneCount)
+      label("Features", tops.features + (this.laneCount * WHOLE.lane) / 2);
+    label(`Coverage (up to ${maxDepth})`, tops.coverage + WHOLE.coverage / 2);
+    label("Consensus", tops.consensus + WHOLE.consensus / 2);
+    this.rows.forEach((row, index) =>
+      label(
+        `${row.strand === "forward" ? "→" : "←"} ${row.label}`,
+        tops.rows[index] + WHOLE.read / 2,
+        p.text,
+      ),
+    );
+  }
+
+  // A read bar coloured by its frame inside coding features: green in frame,
+  // red shifted or changed, hatched after a new stop.
+  drawWholeFrames(ctx, index, wx, scale, x0, x1, y, h) {
+    const frames = this.frameFeatures
+      .map((entry) =>
+        entry.mode === "reads" ? entry.rows[index] : entry.consensus,
+      )
+      .filter(Boolean);
+    if (!frames.length) return;
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(x0, y, x1 - x0, h);
+    ctx.clip();
+    for (const frame of frames) {
+      for (const [a, b, state] of frame.codons) {
+        ctx.fillStyle =
+          state === "i"
+            ? this.palette.dark
+              ? "rgba(34, 197, 94, 0.7)"
+              : "rgba(22, 163, 74, 0.6)"
+            : state === "u"
+              ? this.palette.soft
+              : STOP_COLOUR;
+        ctx.fillRect(wx(a), y, Math.max((b - a + 1) * scale, 1.5), h);
+      }
+      if (frame.after) {
+        const [a, b] = frame.after;
+        this.hatch(ctx, wx(a), wx(a), wx(b + 1), y, h);
+      }
+    }
+    ctx.restore();
+  }
+
+  drawOverview() {
+    const ctx = this.overviewCtx;
+    const size = this.prepareCanvas(this.overview, ctx);
+    if (!size) return;
+    const { width, height } = size;
+    const p = this.palette;
+    const length = this.data.length;
+    const scale = (width - 8) / Math.max(1, length);
+    const ox = (column) => 4 + column * scale;
+    this.overviewScale = scale;
+
+    for (const feature of this.features) {
+      ctx.fillStyle = feature.colour;
+      for (const [a, b] of feature.parts)
+        ctx.fillRect(
+          ox(a),
+          4 + Math.min(feature.lane, 2) * 5,
+          Math.max(2, (b - a + 1) * scale),
+          4,
+        );
+    }
+    const rowsTop = 20;
+    const rowStep = Math.max(
+      2,
+      Math.min(5, (height - rowsTop - 4) / Math.max(1, this.rows.length)),
+    );
+    this.rows.forEach((row, index) => {
+      if (!row.span) return;
+      const [a, b] = row.span;
+      ctx.fillStyle = p.soft;
+      ctx.fillRect(
+        ox(a),
+        rowsTop + index * rowStep,
+        (b - a + 1) * scale,
+        Math.max(1.5, rowStep - 1.5),
+      );
+    });
+    for (const item of this.disagreements) {
+      ctx.fillStyle = KIND[item.kind].colour;
+      ctx.fillRect(
+        ox(item.start),
+        2,
+        Math.max(2, (item.end - item.start + 1) * scale),
+        height - 4,
+      );
+    }
+    // The part shown below.
+    const visible = this.visibleColumns();
+    const vx0 = ox(Math.max(0, this.offset));
+    const vx1 = ox(Math.min(length, this.offset + visible));
+    ctx.fillStyle = p.band;
+    ctx.fillRect(vx0, 1, Math.max(4, vx1 - vx0), height - 2);
+    ctx.strokeStyle = p.text;
+    ctx.globalAlpha = 0.75;
+    ctx.lineWidth = 1.5;
+    ctx.strokeRect(vx0 + 0.75, 1, Math.max(4, vx1 - vx0) - 1.5, height - 2);
+    ctx.globalAlpha = 1;
+    ctx.lineWidth = 1;
+  }
+
+  // ---- status, counter and table -------------------------------------------
+
+  updateCounter() {
+    const count = this.disagreements.length;
+    this.counterEl.textContent = count
+      ? this.current >= 0
+        ? `Disagreement ${this.current + 1} of ${count}`
+        : `${count} disagreement${count === 1 ? "" : "s"}`
+      : "No disagreements";
+    this.prevBtn.disabled = !count;
+    this.nextBtn.disabled = !count;
+  }
+
+  positionText(start, end) {
+    const positions = [];
+    for (let column = start; column <= end; column += 1)
+      if (this.positions[column] !== null)
+        positions.push(this.positions[column]);
+    const noun = this.reference ? "" : "consensus ";
+    if (!positions.length) {
+      const before = this.neighbourPosition(start, -1);
+      const after = this.neighbourPosition(end, 1);
+      if (before !== null && after !== null)
+        return `between ${noun}${fmt(before)} and ${fmt(after)}`;
+      return `column ${fmt(start + 1)}`;
+    }
+    const a = positions[0];
+    const b = positions[positions.length - 1];
+    return a === b ? `${noun}${fmt(a)}` : `${noun}${fmt(a)}–${fmt(b)}`;
+  }
+
+  neighbourPosition(column, step) {
+    for (let k = column + step; k >= 0 && k < this.data.length; k += step)
+      if (this.positions[k] !== null) return this.positions[k];
+    return null;
+  }
+
+  cellsText(start, end, rowIndices) {
+    return rowIndices.map((index) => {
+      const row = this.rows[index];
+      let bases = "";
+      let minQ = null;
+      for (let column = start; column <= end; column += 1) {
+        const base = row.bases[column];
+        bases += base === " " ? "" : base;
+        const quality = row.qual[column];
+        if (quality !== 255)
+          minQ = minQ === null ? quality : Math.min(minQ, quality);
+      }
+      return { row, bases: bases || "–", quality: minQ };
+    });
+  }
+
+  updateStatus() {
+    const data = this.data;
+    this.badgeEl.replaceChildren();
+    this.openBtn.hidden = true;
+    this.openSource = null;
+    let start = null;
+    let end = null;
+    let item = null;
+    if (this.selected !== null) {
+      start = this.selected;
+      end = this.selected;
+      item =
+        this.disagreements.find(
+          (entry) => entry.start <= start && entry.end >= start,
+        ) || null;
+    } else if (this.current >= 0) {
+      item = this.disagreements[this.current];
+      start = item.start;
+      end = item.end;
+    }
+    if (start === null) {
+      const counts = {};
+      for (const entry of this.disagreements)
+        counts[entry.kind] = (counts[entry.kind] || 0) + 1;
+      const parts = Object.entries(counts).map(
+        ([kind, count]) =>
+          `${count} ${KIND[kind].label.toLowerCase()}${count === 1 ? "" : "s"}`,
+      );
+      this.whereEl.textContent = `${this.rows.length} read${this.rows.length === 1 ? "" : "s"}`;
+      this.detailEl.textContent = parts.length
+        ? parts.join(" · ")
+        : "No disagreements";
+      return;
+    }
+    if (item) {
+      const kind = KIND[item.kind];
+      this.badgeEl.appendChild(
+        el("span", `abi-tv-badge abi-tv-badge-${kind.tone}`, kind.label),
+      );
+    }
+    const where = this.positionText(start, end);
+    this.whereEl.textContent = /^\d/.test(where)
+      ? `Reference ${where}`
+      : where.charAt(0).toUpperCase() + where.slice(1);
+    const covering = this.rows
+      .map((row, index) => index)
+      .filter((index) => {
+        for (let column = start; column <= end; column += 1)
+          if (this.rows[index].bases[column] !== " ") return true;
+        return false;
+      });
+    const parts = [];
+    if (this.reference) {
+      const reference = this.reference.slice(start, end + 1);
+      parts.push(`reference ${reference.replaceAll("-", "–") || "–"}`);
+    }
+    if (item?.run) parts.push(this.runText(item.run));
+    for (const { row, bases, quality } of this.cellsText(start, end, covering))
+      parts.push(
+        `${row.label} ${bases.replaceAll("-", "–")}${quality === null ? "" : ` (Q${quality})`}`,
+      );
+    if (!covering.length) parts.push("no reads here");
+    if (item?.feature) parts.push(`${item.feature}: ${this.effectText(item)}`);
+    this.detailEl.textContent = parts.join(" · ");
+    const target = item?.rows?.length ? item.rows[0] : covering[0];
+    if (target !== undefined && this.setTrigger) {
+      this.openSource = this.rows[target].source;
+      this.openBtn.textContent = `Open ${this.rows[target].label} in Sequence Viewer`;
+      this.openBtn.hidden = false;
+    }
+  }
+
+  runText(run) {
+    return `in ${run.text} ${fmt(run.first)}–${fmt(run.last)}`;
+  }
+
+  rowNames(indices) {
+    const names = indices.map((index) => this.rows[index].label);
+    return names.length > 3
+      ? `${names.slice(0, 2).join(", ")} +${names.length - 2}`
+      : names.join(", ");
+  }
+
+  // "Arg299Glyfs*4", "… (with 1,107)", or one effect per group of reads.
+  effectText(item) {
+    if (item.effects)
+      return item.effects
+        .map(
+          (entry) =>
+            `${this.rowNames(entry.rows)} ${entry.name}${entry.with.length ? ` (with ${entry.with.join(", ")})` : ""}`,
+        )
+        .join("; ");
+    if (!item.effect) return "no effect named";
+    return item.with && item.with.length
+      ? `${item.effect} (with ${item.with.join(", ")})`
+      : item.effect;
+  }
+
+  lines(className, main, subs) {
+    const td = el("td", className);
+    td.appendChild(el("div", "", main));
+    for (const sub of subs)
+      if (sub) td.appendChild(el("div", "abi-av-sub", sub));
+    return td;
+  }
+
+  renderTable() {
+    const rows = this.disagreements.map((item, index) => {
+      const tr = el("tr");
+      tr.tabIndex = 0;
+      tr.dataset.index = String(index);
+      const kind = KIND[item.kind];
+      const reference = this.reference
+        ? this.reference.slice(item.start, item.end + 1).replaceAll("-", "–")
+        : "";
+      const consensus = this.data.consensus
+        .slice(item.start, item.end + 1)
+        .replaceAll("-", "–")
+        .trim();
+      const reads = this.cellsText(item.start, item.end, item.rows);
+      const readText = reads
+        .slice(0, 3)
+        .map(
+          ({ row, bases, quality }) =>
+            `${row.label}: ${bases.replaceAll("-", "–")}${quality === null ? "" : ` (Q${quality})`}`,
+        )
+        .join(" · ");
+      const more = reads.length > 3 ? ` · +${reads.length - 3} more` : "";
+      const call = el("td");
+      call.appendChild(
+        el("span", `abi-tv-badge abi-tv-badge-${kind.tone}`, kind.label),
+      );
+      let effect;
+      if (item.effects) {
+        effect = el("td");
+        for (const entry of item.effects) {
+          const line = el("div");
+          line.append(
+            el("span", "abi-av-sub", `${this.rowNames(entry.rows)}: `),
+            el("span", "abi-av-strong", entry.name),
+          );
+          effect.appendChild(line);
+          if (entry.with.length)
+            effect.appendChild(
+              el("div", "abi-av-sub", `with ${entry.with.join(", ")}`),
+            );
+        }
+      } else {
+        effect = this.lines("", item.effect || "—", [
+          item.with && item.with.length ? `with ${item.with.join(", ")}` : "",
+        ]);
+        if (item.effect) effect.firstChild.className = "abi-av-strong";
+      }
+      tr.append(
+        this.lines("abi-av-num", this.positionText(item.start, item.end), [
+          item.run ? this.runText(item.run) : "",
+        ]),
+        el("td", "abi-av-code", reference || "—"),
+        el("td", "abi-av-code", consensus || "—"),
+        el("td", "", readText + more),
+        el("td", "", item.feature || "—"),
+        effect,
+        call,
+      );
+      return tr;
+    });
+    if (!rows.length) {
+      const tr = el("tr");
+      const td = el(
+        "td",
+        "abi-av-empty",
+        this.reference
+          ? "The reads agree with the reference everywhere they cover it."
+          : "The two reads agree everywhere they overlap.",
+      );
+      td.colSpan = 7;
+      tr.appendChild(td);
+      rows.push(tr);
+    }
+    this.tableBody.replaceChildren(...rows);
+    this.markTable();
+  }
+
+  // One row per protein a group of reads makes from a coding feature.
+  renderProteins() {
+    const rows = [];
+    for (const protein of this.proteins) {
+      for (const group of protein.groups) {
+        const tr = el("tr");
+        const names = group.rows
+          .map(
+            (index) =>
+              `${this.rows[index].strand === "forward" ? "→" : "←"} ${this.rows[index].label}`,
+          )
+          .join(", ");
+        const covers = group.complete
+          ? ""
+          : `covers codons ${fmt(group.codons[0])}–${fmt(group.codons[1])}`;
+        const change = this.lines("", group.name, [group.detail, covers]);
+        change.firstChild.className = "abi-av-strong";
+        const pill = el("td");
+        pill.appendChild(
+          el(
+            "span",
+            `abi-tv-badge abi-tv-badge-${PROTEIN_PILL[group.status] || "neutral"}`,
+            this.proteinLabel(group),
+          ),
+        );
+        if (!group.complete && group.length !== null)
+          pill.title = "Assumes the part no read covers matches the reference";
+        tr.append(
+          el("td", "", names),
+          el("td", "", protein.name),
+          change,
+          pill,
+          el("td", "", group.indels.length ? group.indels.join(" · ") : "none"),
+        );
+        rows.push(tr);
+      }
+    }
+    this.proteinBody.replaceChildren(...rows);
+    this.proteinsEl.hidden = !rows.length;
+  }
+
+  proteinLabel(group) {
+    const length =
+      group.length === null
+        ? null
+        : `${fmt(group.length)} of ${fmt(group.reference_length)} aa`;
+    switch (group.status) {
+      case "frameshift":
+        return length ? `Truncated · ${length}` : "Out of frame";
+      case "nonsense":
+        return `Truncated · ${length}`;
+      case "in_frame":
+        return `In frame · ${fmt(group.length)} aa`;
+      case "missense":
+        return "Amino acids changed";
+      case "synonymous":
+        return "Same protein";
+      default:
+        return "Same as reference";
+    }
+  }
+
+  markTable() {
+    for (const tr of this.tableBody.querySelectorAll("tr[data-index]"))
+      tr.classList.toggle(
+        "abi-av-current",
+        Number(tr.dataset.index) === this.current,
+      );
+  }
+
+  // ---- navigation -----------------------------------------------------------
+
+  goTo(index) {
+    const count = this.disagreements.length;
+    if (!count) return;
+    this.current = ((index % count) + count) % count;
+    this.selected = null;
+    const item = this.disagreements[this.current];
+    if (prefs.zoom === "whole") {
+      prefs.zoom = "bases";
+      savePrefs();
+      this.applyZoom();
+    }
+    this.centreOn((item.start + item.end) / 2);
+    this.markTable();
+    const row = this.tableBody.querySelector(".abi-av-current");
+    row?.scrollIntoView({ block: "nearest" });
+    this.updateStatus();
+    this.requestDraw();
+  }
+
+  step(direction) {
+    if (!this.disagreements.length) return;
+    if (this.current < 0) {
+      const centre = this.offset + this.visibleColumns() / 2;
+      const next = this.disagreements.findIndex((item) => item.start >= centre);
+      this.goTo(direction > 0 ? Math.max(next, 0) : next > 0 ? next - 1 : -1);
+      return;
+    }
+    this.goTo(this.current + direction);
+  }
+
+  selectColumn(column) {
+    this.selected = clamp(column, 0, this.data.length - 1);
+    const index = this.disagreements.findIndex(
+      (item) => item.start <= this.selected && item.end >= this.selected,
+    );
+    if (index >= 0) this.current = index;
+    this.markTable();
+    this.updateStatus();
+    this.requestDraw();
+  }
+
+  columnAt(clientX) {
+    const box = this.canvas.getBoundingClientRect();
+    const x = clientX - box.left;
+    if (x < GUTTER) return null;
+    return Math.floor(this.offset + (x - GUTTER) / this.colWidth());
+  }
+
+  setColumnWidth(width) {
+    const centre = this.offset + this.visibleColumns() / 2;
+    prefs.col = clamp(width, MIN_COL, MAX_COL);
+    savePrefs();
+    this.offset = centre - this.visibleColumns() / 2;
+    this.applyZoom();
+    this.requestDraw();
+  }
+
+  // ---- events ---------------------------------------------------------------
+
+  bindEvents() {
+    for (const button of this.zoomBtns)
+      this.listen(button, "click", () => {
+        prefs.zoom = button.dataset.zoom === "whole" ? "whole" : "bases";
+        savePrefs();
+        this.applyZoom();
+        this.requestDraw();
+      });
+    this.listen(this.narrowerBtn, "click", () =>
+      this.setColumnWidth(prefs.col - 2),
+    );
+    this.listen(this.widerBtn, "click", () =>
+      this.setColumnWidth(prefs.col + 2),
+    );
+    const toggles = [
+      [this.showTraces, "traces"],
+      [this.showTranslation, "translation"],
+      [this.showDots, "dots"],
+    ];
+    for (const [input, name] of toggles)
+      this.listen(input, "change", () => {
+        prefs[name] = input.checked;
+        savePrefs();
+        this.applyZoom();
+        this.requestDraw();
+      });
+    this.listen(this.prevBtn, "click", () => this.step(-1));
+    this.listen(this.nextBtn, "click", () => this.step(1));
+    this.listen(this.openBtn, "click", () => {
+      if (this.openSource && this.setTrigger)
+        this.setTrigger("open_read", { source: this.openSource });
+    });
+
+    this.listen(this.tableBody, "click", (event) => {
+      const tr = event.target.closest?.("tr[data-index]");
+      if (tr) this.goTo(Number(tr.dataset.index));
+    });
+    this.listen(this.tableBody, "keydown", (event) => {
+      const tr = event.target.closest?.("tr[data-index]");
+      if (tr && (event.key === "Enter" || event.key === " ")) {
+        event.preventDefault();
+        this.goTo(Number(tr.dataset.index));
+      }
+    });
+
+    // Main canvas: drag to move, click to pick a column (bases), click to jump (whole).
+    this.listen(this.canvas, "pointerdown", (event) => {
+      if (!this.data || event.button !== 0) return;
+      this.drag = { x: event.clientX, offset: this.offset, moved: false };
+      this.canvas.setPointerCapture(event.pointerId);
+    });
+    this.listen(this.canvas, "pointermove", (event) => {
+      if (!this.drag || prefs.zoom === "whole") return;
+      const dx = event.clientX - this.drag.x;
+      if (Math.abs(dx) > 3) this.drag.moved = true;
+      if (!this.drag.moved) return;
+      this.offset = this.drag.offset - dx / this.colWidth();
+      this.clampOffset();
+      this.requestDraw();
+    });
+    this.listen(this.canvas, "pointerup", (event) => {
+      const drag = this.drag;
+      this.drag = null;
+      if (!drag || drag.moved || !this.data) return;
+      if (prefs.zoom === "whole") {
+        const box = this.canvas.getBoundingClientRect();
+        const x = event.clientX - box.left;
+        if (x < GUTTER || !this.wholeScale) return;
+        const column = Math.floor((x - GUTTER) / this.wholeScale);
+        prefs.zoom = "bases";
+        savePrefs();
+        this.applyZoom();
+        this.selectColumn(column);
+        this.centreOn(column);
+        return;
+      }
+      const column = this.columnAt(event.clientX);
+      if (column !== null) this.selectColumn(column);
+    });
+    this.listen(
+      this.canvas,
+      "wheel",
+      (event) => {
+        if (!this.data || prefs.zoom === "whole") return;
+        const dx =
+          Math.abs(event.deltaX) > Math.abs(event.deltaY)
+            ? event.deltaX
+            : event.shiftKey
+              ? event.deltaY
+              : 0;
+        if (!dx) return;
+        event.preventDefault();
+        this.offset += dx / this.colWidth();
+        this.clampOffset();
+        this.requestDraw();
+      },
+      { passive: false },
+    );
+    this.listen(this.canvas, "keydown", (event) => {
+      if (!this.data) return;
+      const keys = {
+        ArrowLeft: () =>
+          this.selectColumn((this.selected ?? Math.round(this.offset)) - 1),
+        ArrowRight: () =>
+          this.selectColumn((this.selected ?? Math.round(this.offset)) + 1),
+        n: () => this.step(1),
+        p: () => this.step(-1),
+        "+": () => this.setColumnWidth(prefs.col + 2),
+        "=": () => this.setColumnWidth(prefs.col + 2),
+        "-": () => this.setColumnWidth(prefs.col - 2),
+        Home: () => {
+          this.offset = this.data.covered ? this.data.covered[0] : 0;
+          this.requestDraw();
+        },
+        End: () => {
+          this.offset =
+            (this.data.covered ? this.data.covered[1] : this.data.length) -
+            this.visibleColumns() +
+            2;
+          this.clampOffset();
+          this.requestDraw();
+        },
+      };
+      const action = keys[event.key];
+      if (!action) return;
+      event.preventDefault();
+      action();
+      if (
+        (event.key === "ArrowLeft" || event.key === "ArrowRight") &&
+        this.selected !== null
+      ) {
+        const visible = this.visibleColumns();
+        if (
+          this.selected < this.offset + 2 ||
+          this.selected > this.offset + visible - 3
+        )
+          this.centreOn(this.selected);
+      }
+    });
+
+    // Overview: click or drag to move the shown part.
+    const moveTo = (event) => {
+      if (!this.data || !this.overviewScale) return;
+      const box = this.overview.getBoundingClientRect();
+      const column = (event.clientX - box.left - 4) / this.overviewScale;
+      this.offset = column - this.visibleColumns() / 2;
+      this.clampOffset();
+      this.requestDraw();
+    };
+    this.listen(this.overview, "pointerdown", (event) => {
+      this.overviewDrag = true;
+      this.overview.setPointerCapture(event.pointerId);
+      moveTo(event);
+    });
+    this.listen(this.overview, "pointermove", (event) => {
+      if (this.overviewDrag) moveTo(event);
+    });
+    this.listen(this.overview, "pointerup", () => {
+      this.overviewDrag = false;
+    });
+
+    this.resizeObserver = new ResizeObserver(() => {
+      if (!this.data) return;
+      this.applyZoom();
+      this.requestDraw();
+    });
+    this.resizeObserver.observe(this.root);
+  }
+}
+
+export default function (component) {
+  const { data, parentElement, setTriggerValue } = component;
+  let viewer = viewers.get(parentElement);
+  if (!viewer) {
+    viewer = new AlignmentViewer(parentElement);
+    viewers.set(parentElement, viewer);
+  }
+  viewer.update(data, setTriggerValue);
+  return () => {
+    viewer.destroy();
+    viewers.delete(parentElement);
+  };
+}

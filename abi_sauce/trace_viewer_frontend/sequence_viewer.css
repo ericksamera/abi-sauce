@@ -1,48 +1,45 @@
 .abi-sv-layout {
   display: grid;
-  gap: 16px 24px;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px 24px;
   align-items: start;
 }
 
-.abi-sv-circular {
-  grid-template-columns: minmax(300px, 520px) minmax(0, 1fr);
-  grid-template-areas:
-    "map table"
-    "seq seq";
+/* Viewer: the overview map above the full-width sequence; the table is in the
+   Features dialog. */
+.abi-sv-mode-viewer .abi-sv-table-wrap {
+  display: none;
 }
 
-.abi-sv-linear {
-  grid-template-columns: minmax(280px, 440px) minmax(0, 1fr);
-  grid-template-areas:
-    "map map"
-    "table seq";
+/* Features dialog: the circular map beside the table, or the table alone. */
+.abi-sv-mode-features .abi-sv-seqpanel {
+  display: none;
 }
 
-.abi-sv-plain {
-  grid-template-columns: minmax(0, 1fr);
-  grid-template-areas:
-    "map"
-    "seq";
+.abi-sv-mode-features .abi-sv-circular {
+  grid-template-columns: minmax(240px, 400px) minmax(0, 1fr);
 }
 
-.abi-sv-plain .abi-sv-table-wrap,
+.abi-sv-mode-features .abi-sv-linear .abi-sv-map,
+.abi-sv-mode-features .abi-sv-plain .abi-sv-map {
+  display: none;
+}
+
+.abi-sv-mode-features .abi-sv-table-wrap {
+  max-height: min(60vh, 560px);
+}
+
 .abi-sv-plain .abi-sv-if-features {
   display: none;
 }
 
 @media (max-width: 900px) {
-  .abi-sv-circular,
-  .abi-sv-linear {
+  .abi-sv-mode-features .abi-sv-circular {
     grid-template-columns: minmax(0, 1fr);
-    grid-template-areas:
-      "map"
-      "table"
-      "seq";
   }
 }
 
 .abi-sv-map {
-  grid-area: map;
   border: 1px solid var(--st-border-color);
   border-radius: var(--st-base-radius, 0.5rem);
   background: var(--st-background-color);
@@ -119,7 +116,6 @@
 }
 
 .abi-sv-table-wrap {
-  grid-area: table;
   max-height: 480px;
   overflow: auto;
   border: 1px solid var(--st-border-color);
@@ -185,7 +181,6 @@
 }
 
 .abi-sv-seqpanel {
-  grid-area: seq;
   min-width: 0;
 }
 

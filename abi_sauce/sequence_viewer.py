@@ -1,13 +1,15 @@
-"""Data for the Sample Viewer's sequence view (FASTA/GenBank records).
+"""Data for the Sequence Viewer's view of plain sequences (FASTA/GenBank records).
 
-Renderer-neutral: builds the JSON payload the browser component draws as a
-map, a feature table and annotated sequence lines. Coordinates in the payload
-are 1-based inclusive positions on the *displayed* strand, so a record shown
-reverse-complemented has its features mirrored and their strands flipped.
+Renderer-neutral: builds the JSON payload the browser component draws as an
+overview map and annotated sequence lines, or as a map and feature table in the
+Features dialog. Coordinates in the payload are 1-based inclusive positions on
+the *displayed* strand, so a record shown reverse-complemented has its features
+mirrored and their strands flipped.
 """
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any, Final
 
 from Bio.Seq import Seq
@@ -47,6 +49,11 @@ _FEATURE_COLOURS: Final[dict[str, str]] = {
     "variation": "#fb7185",
 }
 SOURCE_FORMAT_LABELS: Final[dict[str, str]] = {"genbank": "GenBank", "fasta": "FASTA"}
+
+
+def feature_colour(feature: SequenceFeature) -> str:
+    """The feature's own colour (from ApE, say), else one for its kind."""
+    return feature.colour or _FEATURE_COLOURS.get(feature.kind, _DEFAULT_FEATURE_COLOUR)
 
 
 def format_sequence_label(display_label: str, record: SequenceRecord) -> str:
@@ -164,8 +171,7 @@ def build_sequence_viewer_payload(
                 "start": min(part[0] for part in parts),
                 "end": max(part[1] for part in parts),
                 "length": sum(end - start for start, end in feature.parts),
-                "colour": feature.colour
-                or _FEATURE_COLOURS.get(feature.kind, _DEFAULT_FEATURE_COLOUR),
+                "colour": feature_colour(feature),
                 "translation": translate_feature(record, feature),
             }
         )
@@ -184,11 +190,87 @@ def build_sequence_viewer_payload(
     }
 
 
+def features_dialog_title(record: SequenceRecord) -> str | None:
+    """Title of the dialog that lists a record's features, or None if it has none.
+
+    A circular record also gets its circular map there, so it is offered even
+    without features.
+    """
+    if record.topology == "circular":
+        return "Map and features"
+    if record.features:
+        return "Features"
+    return None
+
+
+def features_button_label(record: SequenceRecord) -> str | None:
+    """Label of the button that opens the features dialog, or None for no button."""
+    title = features_dialog_title(record)
+    if title is None:
+        return None
+    return f"{title} ({len(record.features)})" if record.features else title
+
+
+def parse_feature_request(value: object) -> int | None:
+    """Return the feature id the dialog sent, or None if the value is not one."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
+
+
+def request_feature_selection(
+    previous: object,
+    *,
+    record_name: str,
+    feature_id: int,
+) -> dict[str, Any]:
+    """Return the session value that asks the main view to select a feature.
+
+    The nonce changes on every request, so picking the same feature again still
+    scrolls to it; ``close`` asks the open dialog to close itself.
+    """
+    nonce = 0
+    if isinstance(previous, Mapping):
+        try:
+            nonce = int(previous.get("nonce", 0))
+        except (TypeError, ValueError):
+            nonce = 0
+    return {
+        "record": record_name,
+        "feature": feature_id,
+        "nonce": nonce + 1,
+        "close": True,
+    }
+
+
+def feature_selection_for(
+    selection: object,
+    record_name: str,
+) -> dict[str, int] | None:
+    """Return ``{"id", "nonce"}`` for the main view, if the request is for this record.
+
+    None when there is no request or it is for another record.
+    """
+    if not isinstance(selection, Mapping) or selection.get("record") != record_name:
+        return None
+    feature_id = parse_feature_request(selection.get("feature"))
+    nonce = selection.get("nonce")
+    if feature_id is None or isinstance(nonce, bool) or not isinstance(nonce, int):
+        return None
+    return {"id": feature_id, "nonce": nonce}
+
+
 __all__ = [
     "SOURCE_FORMAT_LABELS",
     "SEQUENCE_VIEWER_PAYLOAD_VERSION",
     "build_sequence_viewer_payload",
+    "feature_colour",
     "feature_dna",
+    "feature_selection_for",
+    "features_button_label",
+    "features_dialog_title",
     "format_sequence_label",
+    "parse_feature_request",
+    "request_feature_selection",
     "translate_feature",
 ]

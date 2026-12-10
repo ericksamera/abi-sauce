@@ -1,4 +1,4 @@
-"""Undo and redo for trim changes made on the Sample Viewer.
+"""Undo and redo for trim changes made on the Sequence Viewer.
 
 Each entry records the trim state before and after one change. Undo only applies
 while the current state still equals the entry's ``after`` state: if another page

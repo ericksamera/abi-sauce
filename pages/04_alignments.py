@@ -1,12 +1,18 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Literal, Protocol, cast
 
 import plotly.graph_objects as go
 import streamlit as st
 
+from abi_sauce.alignment_viewer_component import (
+    read_open_read_request,
+    render_alignment_viewer,
+)
 from abi_sauce.alignment_state import (
     AlignmentDefinition,
     AlignmentEngineKind,
@@ -52,6 +58,7 @@ from abi_sauce.reference_library_state import (
 from abi_sauce.services.alignment_compute import ComputedAlignment
 from abi_sauce.services.batch_trim import PreparedBatch
 from abi_sauce.streamlit_cache import (
+    build_alignment_viewer_payload_for,
     build_cached_figure,
     build_prepared_batch_cache_key,
     build_selected_assembly_trace_view,
@@ -60,9 +67,16 @@ from abi_sauce.streamlit_cache import (
 )
 from abi_sauce.trim_state import build_record_annotations
 from abi_sauce.upload_state import get_active_parsed_batch
-from abi_sauce.viewer_state import get_batch_trim_state, sync_viewer_session_state
+from abi_sauce.viewer_state import (
+    get_batch_trim_state,
+    set_selected_record_name,
+    sync_viewer_session_state,
+)
 
 _ALIGNMENT_SELECT_WIDGET_KEY = "alignments.selected_alignment_widget"
+_CLASSIC_CHART_KEY = "alignments.classic_chart"
+_OPEN_READ_REQUEST_KEY = "alignments.open_read_request"
+_VIEWER_KEY_PREFIX = "alignments.viewer"
 _SELECTED_EVENT_WIDGET_KEY = "alignments.selected_event_widget"
 
 _NEW_NAME_WIDGET_KEY = "alignments.dialog.new.name"
@@ -106,6 +120,13 @@ _ALIGNED_TRACE_MIN_HEIGHT_PX = 240
 _ALIGNED_TRACE_VISIBLE_COLUMNS = 150
 
 st.set_page_config(page_title="Alignments", layout="wide")
+
+# "Open in Sequence Viewer" from the alignment viewer: show that read there.
+_open_read = st.session_state.pop(_OPEN_READ_REQUEST_KEY, None)
+if isinstance(_open_read, str):
+    set_selected_record_name(st.session_state, _open_read)
+    st.switch_page("pages/01_sequence_viewer.py")
+
 st.title("Alignments")
 st.caption(
     "Manage saved pairwise and reference-guided alignment definitions, "
@@ -543,6 +564,43 @@ def _render_reference_selection(
     )
 
 
+def _apply_open_read(viewer_key: str) -> None:
+    source_filename = read_open_read_request(viewer_key)
+    if source_filename is not None:
+        st.session_state[_OPEN_READ_REQUEST_KEY] = source_filename
+
+
+def _render_alignment_section(
+    *,
+    computed_alignment: ComputedAlignment,
+    prepared_batch: PreparedBatch,
+    render_classic: Callable[[], None],
+) -> None:
+    """The alignment viewer, or the previous Plotly chart behind a toggle."""
+    heading_col, toggle_col = st.columns([6, 1.4], vertical_alignment="bottom")
+    with heading_col:
+        st.subheader("Aligned reads")
+    with toggle_col:
+        use_classic_chart = st.toggle(
+            "Classic chart",
+            key=_CLASSIC_CHART_KEY,
+            help="Show the previous Plotly chart instead of the alignment viewer.",
+        )
+    if use_classic_chart:
+        render_classic()
+        return
+    payload = build_alignment_viewer_payload_for(computed_alignment, prepared_batch)
+    if payload is None:
+        st.warning("The alignment viewer is unavailable for this alignment.")
+        return
+    viewer_key = f"{_VIEWER_KEY_PREFIX}.{computed_alignment.definition.alignment_id}"
+    render_alignment_viewer(
+        payload,
+        key=viewer_key,
+        on_open_read=partial(_apply_open_read, viewer_key),
+    )
+
+
 def _render_pairwise_result(
     *,
     computed_alignment: ComputedAlignment,
@@ -605,23 +663,29 @@ def _render_pairwise_result(
         )
         return figure
 
-    # Pure function of (batch, definition, theme): reuse across reruns.
-    aligned_trace_figure = build_cached_figure(
-        figure_key=(
-            "pairwise",
-            build_prepared_batch_cache_key(prepared_batch),
-            computed_alignment.definition,
-            theme_type,
-        ),
-        build=_build_pairwise_figure,
-    )
-    if aligned_trace_figure is not None:
-        st.subheader("Aligned electropherogram view")
-        st.plotly_chart(
-            aligned_trace_figure,
-            width="stretch",
-            config={"scrollZoom": False},
+    def _render_classic_pairwise() -> None:
+        # Pure function of (batch, definition, theme): reuse across reruns.
+        aligned_trace_figure = build_cached_figure(
+            figure_key=(
+                "pairwise",
+                build_prepared_batch_cache_key(prepared_batch),
+                computed_alignment.definition,
+                theme_type,
+            ),
+            build=_build_pairwise_figure,
         )
+        if aligned_trace_figure is not None:
+            st.plotly_chart(
+                aligned_trace_figure,
+                width="stretch",
+                config={"scrollZoom": False},
+            )
+
+    _render_alignment_section(
+        computed_alignment=computed_alignment,
+        prepared_batch=prepared_batch,
+        render_classic=_render_classic_pairwise,
+    )
 
     st.subheader("Gapped alignment")
     st.code(format_assembly_block(result), wrap_lines=False)
@@ -692,7 +756,11 @@ def _render_reference_single_result(
             selected_event_row = event_rows[selected_event_index]
 
     trace_view = reference_alignment.trace_view
-    if trace_view is not None:
+
+    def _render_classic_single() -> None:
+        if trace_view is None:
+            st.warning("The classic chart is unavailable for this alignment.")
+            return
         selected_column_index = (
             None if selected_event_row is None else selected_event_row.get("column")
         )
@@ -701,7 +769,6 @@ def _render_reference_single_result(
             if isinstance(selected_column_index, (int, float))
             else None
         )
-        st.subheader("Aligned electropherogram view")
 
         def _build_reference_single_figure() -> go.Figure:
             figure = build_reference_alignment_trace_figure(
@@ -744,6 +811,12 @@ def _render_reference_single_result(
             width="stretch",
             config={"scrollZoom": False},
         )
+
+    _render_alignment_section(
+        computed_alignment=computed_alignment,
+        prepared_batch=prepared_batch,
+        render_classic=_render_classic_single,
+    )
 
     st.download_button(
         "Download gapped alignment FASTA",
@@ -827,8 +900,14 @@ def _render_reference_multi_result(
         st.metric("Ambiguous columns", result.ambiguous_column_count)
 
     trace_view = reference_multi_alignment.trace_view
-    if trace_view is not None:
-        st.subheader("Aligned electropherogram view")
+
+    def _render_classic_multi() -> None:
+        if trace_view is None:
+            st.warning(
+                "Aligned electropherogram view is unavailable for this "
+                "shared-reference alignment."
+            )
+            return
 
         def _build_reference_multi_figure() -> go.Figure:
             figure = build_reference_multi_alignment_trace_figure(
@@ -862,10 +941,12 @@ def _render_reference_multi_result(
             width="stretch",
             config={"scrollZoom": False},
         )
-    else:
-        st.warning(
-            "Aligned electropherogram view is unavailable for this shared-reference alignment."
-        )
+
+    _render_alignment_section(
+        computed_alignment=computed_alignment,
+        prepared_batch=prepared_batch,
+        render_classic=_render_classic_multi,
+    )
 
     member_rows = list(reference_multi_alignment.member_rows)
     if member_rows:

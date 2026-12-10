@@ -256,7 +256,7 @@ def _build_length_distribution_figure(
 st.set_page_config(page_title="ABI Sauce", layout="wide")
 st.title("ABI Sauce")
 st.caption(
-    "Load a shared batch once, inspect one sample in the Sample Viewer, and make batch-wide changes in the Batch Viewer."
+    "Load a shared batch once, inspect one trace or sequence at a time in the Sequence Viewer, and align or assemble reads on the other pages."
 )
 
 parsed_batch = get_active_parsed_batch(st.session_state)
@@ -270,17 +270,17 @@ if parsed_batch is None:
         "\n".join(
             [
                 "1. Load ABI trace files from the sidebar.",
-                "2. Open **Sample Viewer** to inspect one selected sample and its chromatogram.",
-                "3. Open **Batch Viewer** to apply batch-wide trim settings and export processed records.",
+                "2. Open **Sequence Viewer** to check and trim one trace at a time.",
+                "3. Open **Alignments** or **Assembly** to line reads up against a reference or each other.",
             ]
         )
     )
     st.markdown(
         "Only have a sequence? FASTA, GenBank and ApE files open in the "
-        "**Sequence Viewer**, with a map, a feature table and the annotated sequence."
+        "**Sequence Viewer** too, with their features and annotated sequence."
     )
     st.page_link(
-        "pages/05_sequence_viewer.py",
+        "pages/01_sequence_viewer.py",
         label="Open the Sequence Viewer",
         icon=":material/genetics:",
     )
@@ -405,7 +405,7 @@ if sequence_records:
         },
     )
     st.page_link(
-        "pages/05_sequence_viewer.py",
+        "pages/01_sequence_viewer.py",
         label="Open in the Sequence Viewer",
         icon=":material/genetics:",
     )

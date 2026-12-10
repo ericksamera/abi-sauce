@@ -1,7 +1,11 @@
-// abi-sauce sample viewer, sequence view: a map (circular or linear), a
-// feature table and annotated sequence lines for FASTA/GenBank records.
-// Mounted with st.components.v2 (isolate_styles=False). Display-only: it
-// sends nothing back to Python. Positions are 1-based on the shown strand.
+// abi-sauce Sequence Viewer, view of FASTA/GenBank records. Two modes:
+// - "viewer": a linear overview map above full-width annotated sequence lines.
+//   It selects a feature when data.select ({id, nonce}) changes.
+// - "features": the circular map (circular records only) and the feature table,
+//   shown in the Features dialog. A click sends the feature id as the "feature"
+//   trigger.
+// Mounted with st.components.v2 (isolate_styles=False). Positions are 1-based
+// on the shown strand.
 
 const PREFS_KEY = "abi-sauce.sequence-viewer.v1";
 const MAX_BASES = 300000;
@@ -15,6 +19,7 @@ const CIRCLE = Object.freeze({
   r: 150,
 });
 const LINEAR = Object.freeze({ width: 1344, margin: 28, top: 44, lane: 22 });
+const MAX_LABEL_ROWS = 4;
 
 const IUPAC = {
   A: "A",
@@ -170,7 +175,7 @@ const TEMPLATE = `
     <div class="abi-sv-map"></div>
     <div class="abi-sv-table-wrap">
       <table class="abi-sv-table">
-        <thead><tr><th scope="col">Feature</th><th scope="col">Type</th><th scope="col">Location</th><th scope="col" class="abi-sv-center">Strand</th><th scope="col" class="abi-sv-right">Length</th></tr></thead>
+        <thead><tr><th scope="col">Feature</th><th scope="col">Type</th><th scope="col">Location</th><th scope="col" class="abi-sv-center">Strand</th><th scope="col" class="abi-sv-right">Length</th><th scope="col" class="abi-sv-right">Protein</th></tr></thead>
         <tbody></tbody>
       </table>
     </div>
@@ -227,6 +232,9 @@ class SequenceViewer {
 
     this.data = null;
     this.signature = null;
+    this.mode = "viewer";
+    this.setTrigger = null;
+    this.selectNonce = null;
     this.selected = null;
     this.hits = [];
     this.hitIndex = -1;
@@ -259,12 +267,26 @@ class SequenceViewer {
 
   // ---- data -------------------------------------------------------------
 
-  update(data) {
+  update(data, setTriggerValue) {
     if (!data || !data.sequence) return;
-    const signature = `${data.record}\u0000${data.orientation}\u0000${data.length}\u0000${data.features.length}\u0000${data.sequence.slice(0, 64)}`;
-    if (signature === this.signature) return;
-    this.signature = signature;
+    this.setTrigger = setTriggerValue || null;
+    const mode = data.mode === "features" ? "features" : "viewer";
+    const signature = `${mode}\u0000${data.record}\u0000${data.orientation}\u0000${data.length}\u0000${data.features.length}\u0000${data.sequence.slice(0, 64)}`;
+    if (signature !== this.signature) {
+      this.signature = signature;
+      this.mode = mode;
+      this.load(data);
+    }
+    this.applySelection(data);
+  }
+
+  load(data) {
     this.data = data;
+    this.root.classList.toggle("abi-sv-mode-viewer", this.mode === "viewer");
+    this.root.classList.toggle(
+      "abi-sv-mode-features",
+      this.mode === "features",
+    );
     this.shownLength = Math.min(data.length, MAX_BASES);
     this.features = data.features.map((feature) => ({
       ...feature,
@@ -285,6 +307,24 @@ class SequenceViewer {
     this.renderMap();
     this.runFind();
     this.updateStatus();
+  }
+
+  // A feature picked in the dialog (viewer mode) or the one to highlight in
+  // the dialog's table (features mode).
+  applySelection(data) {
+    if (this.mode === "features") {
+      const id = Number.isInteger(data.selected_id) ? data.selected_id : null;
+      if ((this.selected?.id ?? null) === id) return;
+      this.selected =
+        this.features.find((feature) => feature.id === id) || null;
+      this.markSelection();
+      return;
+    }
+    const request = data.select;
+    if (!request || !Number.isInteger(request.id)) return;
+    if (request.nonce === this.selectNonce) return;
+    this.selectNonce = request.nonce;
+    this.selectFeature(request.id, true, true);
   }
 
   // Dark or light label text, whichever reads better on a feature's colour.
@@ -351,6 +391,13 @@ class SequenceViewer {
         el("td", "abi-sv-num", locationText(feature)),
         el("td", "abi-sv-center", feature.strand === 1 ? "→" : "←"),
         el("td", "abi-sv-num abi-sv-right", fmt(feature.length)),
+        el(
+          "td",
+          "abi-sv-num abi-sv-right",
+          feature.translation
+            ? `${fmt(feature.translation.amino_acids)} aa`
+            : "",
+        ),
       );
       return row;
     });
@@ -371,7 +418,7 @@ class SequenceViewer {
 
   renderSequence(force) {
     const data = this.data;
-    if (!data) return;
+    if (!data || this.mode !== "viewer") return;
     const charW = this.charWidth();
     this.seqEl.style.setProperty("--abi-sv-ch", `${charW}px`);
     const digits = fmt(this.shownLength).length;
@@ -648,13 +695,23 @@ class SequenceViewer {
 
   // ---- map ----------------------------------------------------------------
 
+  // The viewer always gets the linear overview (for a circular record too);
+  // the dialog gets the circular map, and no map for a linear record.
   renderMap() {
     const data = this.data;
-    const map =
-      data.topology === "circular" ? this.circularMap() : this.linearMap();
-    this.mapEl.replaceChildren(map);
+    this.viewMarker = null;
+    let map = null;
+    if (this.mode === "viewer") map = this.linearMap();
+    else if (data.topology === "circular") map = this.circularMap();
+    if (map) this.mapEl.replaceChildren(map);
+    else this.mapEl.replaceChildren();
     this.drawViewMarker();
     this.markSelection();
+  }
+
+  // Only the dialog draws a circular map; the viewer's overview is linear.
+  showsCircularMap() {
+    return this.mode === "features" && this.data?.topology === "circular";
   }
 
   angle(position) {
@@ -865,9 +922,10 @@ class SequenceViewer {
     );
   }
 
-  linearMap() {
-    const data = this.data;
-    // Pack features into rows in pixel space, leaving room for their labels.
+  // Pack features into rows in pixel space. With labels beside the bars that
+  // are too short to hold one, unless that takes more than MAX_LABEL_ROWS rows:
+  // then short features show a bar only (name on hover and in the dialog).
+  packLinear(withOutsideLabels) {
     const rowEnds = [];
     const placed = [...this.features]
       .sort((a, b) => a.start - b.start || b.end - a.end)
@@ -876,13 +934,21 @@ class SequenceViewer {
         const x1 = Math.max(x0 + 3, this.linearX(feature.end + 1));
         const labelWidth = Math.min(feature.name.length, 28) * 6.6 + 10;
         const inside = x1 - x0 >= labelWidth + 8;
-        const extent = inside ? x1 : x1 + labelWidth;
+        const outside = !inside && withOutsideLabels;
+        const extent = outside ? x1 + labelWidth : x1;
         let row = rowEnds.findIndex((end) => end + 6 < x0);
         if (row < 0) row = rowEnds.length;
         rowEnds[row] = extent;
-        return { feature, x0, x1, row, inside };
+        return { feature, x0, x1, row, inside, outside };
       });
-    const rows = Math.max(1, rowEnds.length);
+    return { placed, rows: Math.max(1, rowEnds.length) };
+  }
+
+  linearMap() {
+    const data = this.data;
+    let packed = this.packLinear(true);
+    if (packed.rows > MAX_LABEL_ROWS) packed = this.packLinear(false);
+    const { placed, rows } = packed;
     const height = LINEAR.top + rows * LINEAR.lane + 12;
     const root = svg("svg", {
       viewBox: `0 0 ${LINEAR.width} ${height}`,
@@ -919,7 +985,7 @@ class SequenceViewer {
         ),
       );
     }
-    for (const { feature, x0, x1, row, inside } of placed) {
+    for (const { feature, x0, x1, row, inside, outside } of placed) {
       const y = LINEAR.top + row * LINEAR.lane;
       const group = svg("g", {
         class: "abi-sv-mapfeat",
@@ -931,6 +997,13 @@ class SequenceViewer {
       const parts = [...feature.parts].sort((a, b) => a[0] - b[0]);
       const last = feature.parts[feature.parts.length - 1];
       for (let k = 0; k < parts.length - 1; k += 1) {
+        // On a circular record a feature across the origin has a part at each
+        // end: no line between them across the whole map.
+        if (
+          data.topology === "circular" &&
+          parts[k + 1][0] - parts[k][1] > data.length / 2
+        )
+          continue;
         group.appendChild(
           svg("line", {
             x1: this.linearX(parts[k][1] + 1),
@@ -960,24 +1033,23 @@ class SequenceViewer {
         feature.name.length > 28
           ? `${feature.name.slice(0, 27)}…`
           : feature.name;
-      group.appendChild(
-        inside
-          ? svg(
-              "text",
-              {
-                x: x0 + 6,
-                y: y + 11,
-                class: "abi-sv-barlabel",
-                fill: feature.textColour,
-              },
-              name,
-            )
-          : svg(
-              "text",
-              { x: x1 + 6, y: y + 11, class: "abi-sv-maplabel" },
-              name,
-            ),
-      );
+      if (inside)
+        group.appendChild(
+          svg(
+            "text",
+            {
+              x: x0 + 6,
+              y: y + 11,
+              class: "abi-sv-barlabel",
+              fill: feature.textColour,
+            },
+            name,
+          ),
+        );
+      else if (outside)
+        group.appendChild(
+          svg("text", { x: x1 + 6, y: y + 11, class: "abi-sv-maplabel" }, name),
+        );
       root.appendChild(group);
     }
     return root;
@@ -987,7 +1059,7 @@ class SequenceViewer {
     const marker = this.viewMarker;
     if (!marker || !this.viewRange || !this.data) return;
     const [from, to] = this.viewRange;
-    if (this.data.topology === "circular") {
+    if (this.showsCircularMap()) {
       const a = this.angle(from);
       const b = this.angle(to + 1);
       if (b - a >= 2 * Math.PI - 0.01) {
@@ -1015,11 +1087,14 @@ class SequenceViewer {
 
   // ---- selection and status -------------------------------------------------
 
-  selectFeature(id, scroll = true) {
+  // Clicking the selected feature again clears the selection, unless force.
+  selectFeature(id, scroll = true, force = false) {
     const feature = this.features.find((item) => item.id === id) || null;
     const previous = this.selected;
     this.selected =
-      previous && feature && previous.id === feature.id ? null : feature;
+      !force && previous && feature && previous.id === feature.id
+        ? null
+        : feature;
     this.renderSequence(true);
     this.markSelection();
     this.updateStatus();
@@ -1186,10 +1261,16 @@ class SequenceViewer {
     const featureClick = (event) => {
       const holder = event.target.closest?.("[data-feature]");
       if (!holder || !this.root.contains(holder)) return false;
-      this.selectFeature(
-        Number(holder.dataset.feature),
-        !this.seqEl.contains(holder),
-      );
+      const id = Number(holder.dataset.feature);
+      if (this.mode === "features") {
+        // The dialog only picks: Python closes it and the viewer selects.
+        this.selected =
+          this.features.find((feature) => feature.id === id) || null;
+        this.markSelection();
+        this.setTrigger?.("feature", id);
+        return true;
+      }
+      this.selectFeature(id, !this.seqEl.contains(holder));
       return true;
     };
     this.listen(this.mapEl, "click", (event) => {
@@ -1201,7 +1282,7 @@ class SequenceViewer {
       const x = ((event.clientX - box.left) / box.width) * viewBox.width;
       const y = ((event.clientY - box.top) / box.height) * viewBox.height;
       let fraction;
-      if (this.data.topology === "circular") {
+      if (this.showsCircularMap()) {
         const distance = Math.hypot(x - CIRCLE.cx, y - CIRCLE.cy);
         if (distance < 70 || distance > CIRCLE.r + 30) return;
         const angle = Math.atan2(y - CIRCLE.cy, x - CIRCLE.cx) + Math.PI / 2;
@@ -1291,13 +1372,13 @@ class SequenceViewer {
 }
 
 export default function (component) {
-  const { data, parentElement } = component;
+  const { data, parentElement, setTriggerValue } = component;
   let viewer = viewers.get(parentElement);
   if (!viewer) {
     viewer = new SequenceViewer(parentElement);
     viewers.set(parentElement, viewer);
   }
-  viewer.update(data);
+  viewer.update(data, setTriggerValue);
   return () => {
     viewer.destroy();
     viewers.delete(parentElement);

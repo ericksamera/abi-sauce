@@ -1,8 +1,17 @@
+"""Sequence Viewer: one page for ABI traces and plain sequences.
+
+A trace (.ab1) opens in the trace viewer with its trimming tools. A FASTA,
+GenBank or ApE record opens as an overview map above its full-width annotated
+sequence, with its features (and, for a circular record, its map) in a dialog.
+"""
+
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import replace
+from functools import partial
 import hashlib
-from typing import cast
+from typing import Any, cast
 
 import plotly.graph_objects as go
 import streamlit as st
@@ -30,11 +39,20 @@ from abi_sauce.streamlit_cache import (
     prepare_batch_for_trim_state,
 )
 from abi_sauce.read_qc import format_sample_label
+from abi_sauce.parsers.sequence_files import SEQUENCE_FILE_SUFFIXES
 from abi_sauce.sequence_viewer import (
     build_sequence_viewer_payload,
+    feature_selection_for,
+    features_button_label,
+    features_dialog_title,
     format_sequence_label,
+    request_feature_selection,
 )
-from abi_sauce.sequence_viewer_component import render_sequence_viewer
+from abi_sauce.sequence_viewer_component import (
+    read_feature_request,
+    render_sequence_viewer,
+)
+from abi_sauce.services.batch_parse import TRACE_FILE_SUFFIXES, UploadedFileLike
 from abi_sauce.trace_viewer import trim_config_for_display_window
 from abi_sauce.trace_viewer_component import (
     read_history_request,
@@ -50,7 +68,12 @@ from abi_sauce.trim_history import (
     undo_trim_change,
 )
 from abi_sauce.trimming import TrimConfig, trim_sequence_record
-from abi_sauce.upload_state import get_active_parsed_batch, update_active_parsed_record
+from abi_sauce.upload_notices import queue_upload_notices
+from abi_sauce.upload_state import (
+    add_uploaded_files_to_active_batch,
+    get_active_parsed_batch,
+    update_active_parsed_record,
+)
 from abi_sauce.viewer_state import (
     get_batch_trim_state,
     get_selected_record_name,
@@ -75,11 +98,15 @@ _SAMPLE_ORIENTATION_RECORD_NAME_KEY = "sample_viewer.orientation_record_name"
 _SAMPLE_TRACE_VIEWER_KEY = "sample_viewer.trace_viewer"
 _SAMPLE_CLASSIC_CHART_KEY = "sample_viewer.classic_chart"
 _SAMPLE_SEQUENCE_VIEWER_KEY = "sample_viewer.sequence_viewer"
+_SAMPLE_FEATURES_DIALOG_VIEWER_KEY = "sample_viewer.features_dialog_viewer"
+_SAMPLE_FEATURE_SELECTION_KEY = "sample_viewer.feature_selection"
+_SAMPLE_UPLOADER_NONCE_KEY = "sample_viewer.uploader_nonce"
+_SAMPLE_UPLOADER_KEY_PREFIX = "sample_viewer.uploader"
 
 # The viewer wants the full window width, so the workspace sidebar starts collapsed
 # here; the arrow at the top left opens it.
 st.set_page_config(
-    page_title="Sample Viewer",
+    page_title="Sequence Viewer",
     layout="wide",
     initial_sidebar_state="collapsed",
 )
@@ -322,12 +349,130 @@ def _render_trim_popover(*, orientation: SequenceOrientation) -> None:
         )
 
 
+def _add_files_from_page(uploaded_files: Sequence[UploadedFileLike]) -> None:
+    """Add files picked on this page to the session batch and show the first one."""
+    outcome = add_uploaded_files_to_active_batch(st.session_state, uploaded_files)
+    queue_upload_notices(st.session_state, outcome)
+    if outcome.added_record_names:
+        set_selected_record_name(st.session_state, outcome.added_record_names[0])
+    # A fresh widget key empties the picker.
+    st.session_state[_SAMPLE_UPLOADER_NONCE_KEY] = (
+        int(st.session_state.get(_SAMPLE_UPLOADER_NONCE_KEY, 0)) + 1
+    )
+
+
+def _render_empty_state() -> None:
+    st.subheader("Sequence Viewer")
+    st.markdown(
+        "Open ABI traces (.ab1) to check and trim them, or FASTA, GenBank and ApE "
+        "files to see their features and annotated sequence. Files opened here "
+        "join the session, like those loaded from the sidebar."
+    )
+    nonce = int(st.session_state.get(_SAMPLE_UPLOADER_NONCE_KEY, 0))
+    uploaded_files = st.file_uploader(
+        "Choose trace or sequence files",
+        type=[*TRACE_FILE_SUFFIXES, *SEQUENCE_FILE_SUFFIXES],
+        accept_multiple_files=True,
+        key=f"{_SAMPLE_UPLOADER_KEY_PREFIX}.{nonce}",
+    )
+    if uploaded_files:
+        with st.spinner("Reading files..."):
+            _add_files_from_page(uploaded_files)
+        st.rerun()
+
+
+def _apply_feature_pick(record_name: str) -> None:
+    feature_id = read_feature_request(_SAMPLE_FEATURES_DIALOG_VIEWER_KEY)
+    if feature_id is None:
+        return
+    st.session_state[_SAMPLE_FEATURE_SELECTION_KEY] = request_feature_selection(
+        st.session_state.get(_SAMPLE_FEATURE_SELECTION_KEY),
+        record_name=record_name,
+        feature_id=feature_id,
+    )
+
+
+def _features_dialog_body(record_name: str, payload: dict[str, Any]) -> None:
+    selection = st.session_state.get(_SAMPLE_FEATURE_SELECTION_KEY)
+    if (
+        isinstance(selection, dict)
+        and selection.get("record") == record_name
+        and selection.get("close")
+    ):
+        # A feature was picked: close the dialog and show it in the sequence.
+        st.session_state[_SAMPLE_FEATURE_SELECTION_KEY] = {**selection, "close": False}
+        st.rerun()
+    current = feature_selection_for(selection, record_name)
+    render_sequence_viewer(
+        payload,
+        key=_SAMPLE_FEATURES_DIALOG_VIEWER_KEY,
+        mode="features",
+        selected_id=None if current is None else current["id"],
+        on_feature=partial(_apply_feature_pick, record_name),
+    )
+    st.caption("Click a feature to show it in the sequence.")
+
+
+@st.dialog("Features", width="large")
+def _features_dialog(record_name: str, payload: dict[str, Any]) -> None:
+    _features_dialog_body(record_name, payload)
+
+
+@st.dialog("Map and features", width="large")
+def _map_and_features_dialog(record_name: str, payload: dict[str, Any]) -> None:
+    _features_dialog_body(record_name, payload)
+
+
+def _render_sequence_record(record_name: str) -> None:
+    """Show a plain sequence: no trace and no trimming."""
+    parsed_batch = get_active_parsed_batch(st.session_state)
+    assert parsed_batch is not None
+    record = parsed_batch.parsed_records[record_name]
+    payload = build_sequence_viewer_payload(record, record_name=record_name)
+
+    selection = st.session_state.get(_SAMPLE_FEATURE_SELECTION_KEY)
+    if isinstance(selection, dict) and selection.get("close"):
+        # Left over from a dialog that closed some other way.
+        st.session_state[_SAMPLE_FEATURE_SELECTION_KEY] = {**selection, "close": False}
+
+    orientation_col, _spacer_col, features_col = st.columns(
+        [5, 17, 6],
+        vertical_alignment="center",
+    )
+    with orientation_col:
+        st.toggle(
+            "Reverse-complement",
+            key=_SAMPLE_ORIENTATION_WIDGET_KEY,
+            help="Show and export this sequence as its reverse complement.",
+            on_change=_apply_orientation_toggle,
+        )
+    button_label = features_button_label(record)
+    if button_label is not None:
+        with features_col:
+            if st.button(
+                button_label,
+                key="sample_viewer.features_button",
+                icon=":material/list:",
+                width="stretch",
+            ):
+                if features_dialog_title(record) == "Map and features":
+                    _map_and_features_dialog(record_name, payload)
+                else:
+                    _features_dialog(record_name, payload)
+
+    render_sequence_viewer(
+        payload,
+        key=_SAMPLE_SEQUENCE_VIEWER_KEY,
+        select=feature_selection_for(selection, record_name),
+    )
+    st.caption(
+        "Sequences are also listed under existing references on the Alignments page."
+    )
+
+
 parsed_batch = get_active_parsed_batch(st.session_state)
 if parsed_batch is None:
-    st.info(
-        "Load .ab1 traces or FASTA/GenBank sequences from the workspace sidebar "
-        "to inspect individual samples."
-    )
+    _render_empty_state()
     st.stop()
 
 parsed_records = parsed_batch.parsed_records
@@ -460,21 +605,7 @@ display_bases_removed_left, display_bases_removed_right = orient_left_right_valu
 )
 
 if is_sequence_only(record):
-    # A plain sequence: no trace, no trimming. Show its map, features and text.
-    st.toggle(
-        "Reverse-complement",
-        key=_SAMPLE_ORIENTATION_WIDGET_KEY,
-        help="Show and export this sequence as its reverse complement.",
-        on_change=_apply_orientation_toggle,
-    )
-    render_sequence_viewer(
-        build_sequence_viewer_payload(record, record_name=selected_record_name),
-        key=_SAMPLE_SEQUENCE_VIEWER_KEY,
-    )
-    st.caption(
-        "Sequences also open on their own in the Sequence Viewer, and are listed "
-        "under existing references on the Alignments page."
-    )
+    _render_sequence_record(selected_record_name)
     st.stop()
 
 orientation_col, classic_col, _spacer_col, trim_col = st.columns(
