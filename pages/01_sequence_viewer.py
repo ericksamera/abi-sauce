@@ -20,6 +20,12 @@ from abi_sauce.alignment_state import set_selected_alignment_id
 from abi_sauce.assembly_state import set_selected_assembly_id
 from abi_sauce.chromatogram_figure import build_chromatogram_column_figure
 from abi_sauce.export import to_fasta
+from abi_sauce.feature_editor import (
+    features_changed_here,
+    handle_edit_trigger,
+    render_feature_editor,
+    render_feature_tools,
+)
 from abi_sauce.models import SequenceOrientation, SequenceRecord, is_sequence_only
 from abi_sauce.orientation import (
     orient_left_right_values,
@@ -504,10 +510,7 @@ def _render_sequence_record(record_name: str) -> None:
         # Left over from a dialog that closed some other way.
         st.session_state[_SAMPLE_FEATURE_SELECTION_KEY] = {**selection, "close": False}
 
-    orientation_col, _spacer_col, features_col = st.columns(
-        [5, 17, 6],
-        vertical_alignment="center",
-    )
+    orientation_col, tools_col = st.columns([5, 23], vertical_alignment="center")
     with orientation_col:
         st.toggle(
             "Reverse-complement",
@@ -515,28 +518,46 @@ def _render_sequence_record(record_name: str) -> None:
             help="Show and export this sequence as its reverse complement.",
             on_change=_apply_orientation_toggle,
         )
-    button_label = features_button_label(record)
-    if button_label is not None:
-        with features_col:
-            if st.button(
-                button_label,
-                key="sample_viewer.features_button",
-                icon=":material/list:",
-                width="stretch",
-            ):
-                if features_dialog_title(record) == "Map and features":
-                    _map_and_features_dialog(record_name, payload)
-                else:
-                    _features_dialog(record_name, payload)
+    with tools_col, st.container(
+        horizontal=True,
+        horizontal_alignment="right",
+        vertical_alignment="center",
+    ):
+        render_feature_tools(record_name, record)
+        button_label = features_button_label(record)
+        if button_label is not None and st.button(
+            button_label,
+            key="sample_viewer.features_button",
+            icon=":material/list:",
+        ):
+            if features_dialog_title(record) == "Map and features":
+                _map_and_features_dialog(record_name, payload)
+            else:
+                _features_dialog(record_name, payload)
 
+    render_feature_editor(record_name, _SAMPLE_FEATURE_SELECTION_KEY)
     render_sequence_viewer(
         payload,
         key=_SAMPLE_SEQUENCE_VIEWER_KEY,
         select=feature_selection_for(selection, record_name),
+        on_edit=partial(
+            handle_edit_trigger,
+            record_name,
+            _SAMPLE_SEQUENCE_VIEWER_KEY,
+            _SAMPLE_FEATURE_SELECTION_KEY,
+        ),
     )
-    st.caption(
-        "Sequences are also listed under existing references on the Alignments page."
-    )
+    if features_changed_here(record_name, record):
+        st.caption(
+            "Features added or changed here last for this session: download "
+            "GenBank to keep them. The Alignments page already uses them."
+        )
+    else:
+        st.caption(
+            "Select bases and right-click to add a feature there or delete the "
+            "ones under them; right-click a feature to edit it. Sequences are "
+            "also listed under existing references on the Alignments page."
+        )
 
 
 parsed_batch = get_active_parsed_batch(st.session_state)

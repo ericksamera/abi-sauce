@@ -1114,7 +1114,9 @@ class AlignmentViewer {
         const x1 = this.x(b + 1);
         ctx.fillStyle = feature.colour;
         ctx.beginPath();
-        const head = parts[k] === tail && x1 - x0 > 14 ? 7 : 0;
+        // A feature with no direction is a plain bar.
+        const head =
+          feature.strand !== 0 && parts[k] === tail && x1 - x0 > 14 ? 7 : 0;
         if (head && feature.strand === -1) {
           ctx.moveTo(x0 + head, y);
           ctx.lineTo(x1, y);

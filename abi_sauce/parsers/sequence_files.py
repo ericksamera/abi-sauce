@@ -35,6 +35,11 @@ _COLOUR_QUALIFIERS: Final[tuple[str, ...]] = (
     "colour",
 )
 _NAME_QUALIFIERS: Final[tuple[str, ...]] = ("label", "gene", "product", "standard_name")
+# Kept on the feature itself rather than with its other qualifiers.
+_MODELLED_QUALIFIERS: Final[frozenset[str]] = frozenset(
+    {*_COLOUR_QUALIFIERS, "label", "codon_start", "transl_table", "translation"}
+)
+NO_DIRECTION_NOTE: Final[str] = "no direction"
 _SKIPPED_FEATURE_KINDS: Final[frozenset[str]] = frozenset({"source"})
 _LOCUS_MOLECULE_PATTERN: Final[re.Pattern[str]] = re.compile(
     r"^(ss-|ds-|ms-)?([a-z]{0,2}(?:DNA|RNA))$", re.IGNORECASE
@@ -325,7 +330,15 @@ def _to_feature(
         return None
 
     qualifiers = bio_feature.qualifiers
-    strand = -1 if bio_feature.location.strand == -1 else 1
+    notes = [str(value) for value in qualifiers.get("note") or ()]
+    undirected = any(is_no_direction_note(value) for value in notes)
+    notes = [value for value in notes if not is_no_direction_note(value)]
+    if bio_feature.location.strand == -1:
+        strand = -1
+    else:
+        # GenBank has no way to say "no direction": the GenBank download here
+        # writes such a feature forward, with a note that brings it back.
+        strand = 0 if undirected else 1
     colour = next(
         (
             value
@@ -334,6 +347,21 @@ def _to_feature(
         ),
         None,
     )
+    note = next((value for value in notes if value.strip()), None)
+    other_qualifiers: list[tuple[str, str]] = []
+    note_taken = False
+    for key, values in qualifiers.items():
+        if key in _MODELLED_QUALIFIERS:
+            continue
+        for value in values if isinstance(values, list) else [values]:
+            text = "" if value is None else str(value)
+            if key == "note":
+                if is_no_direction_note(text):
+                    continue
+                if not note_taken and text == note:
+                    note_taken = True
+                    continue
+            other_qualifiers.append((key, text))
     return SequenceFeature(
         name=_feature_name(kind, qualifiers),
         kind=kind,
@@ -345,7 +373,26 @@ def _to_feature(
             qualifiers, "transl_table", default=1, low=1, high=33
         ),
         file_translation=_first(qualifiers, "translation"),
+        note=note,
+        qualifiers=tuple(other_qualifiers),
     )
+
+
+def is_no_direction_note(value: str) -> bool:
+    """Whether a /note is the one that marks a feature with no direction."""
+    return value.strip().lower() == NO_DIRECTION_NOTE
+
+
+def feature_name_from_qualifiers(
+    kind: str, qualifiers: dict[str, Any] | tuple[tuple[str, str], ...]
+) -> str:
+    """The name a feature of this kind gets from these qualifiers when read."""
+    if isinstance(qualifiers, tuple):
+        grouped: dict[str, list[str]] = {}
+        for key, value in qualifiers:
+            grouped.setdefault(key, []).append(value)
+        return _feature_name(kind, grouped)
+    return _feature_name(kind, qualifiers)
 
 
 def _feature_name(kind: str, qualifiers: dict[str, Any]) -> str:
@@ -382,6 +429,9 @@ def _int_qualifier(
 __all__ = [
     "FASTA_SUFFIXES",
     "GENBANK_SUFFIXES",
+    "NO_DIRECTION_NOTE",
     "SEQUENCE_FILE_SUFFIXES",
+    "feature_name_from_qualifiers",
+    "is_no_direction_note",
     "parse_sequence_upload",
 ]

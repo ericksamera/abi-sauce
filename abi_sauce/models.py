@@ -84,6 +84,12 @@ class SequenceFeature:
     ``parts`` are 0-based half-open ``(start, end)`` intervals on the record's
     stored (forward) sequence, in biological order: ascending for the forward
     strand, descending for the reverse strand.
+
+    ``strand`` is 1 (forward), -1 (reverse) or 0 for a feature with no
+    direction, such as a region or an allele site; one with no direction reads
+    like a forward one wherever bases are needed. ``note`` is the one note
+    shown and edited here, and ``qualifiers`` keeps the file's other
+    qualifiers, so that a GenBank download writes them back unchanged.
     """
 
     name: str
@@ -94,6 +100,8 @@ class SequenceFeature:
     codon_start: int = 1
     translation_table: int = 1
     file_translation: str | None = None
+    note: str | None = None
+    qualifiers: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(slots=True)

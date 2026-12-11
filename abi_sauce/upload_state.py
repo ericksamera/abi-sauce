@@ -172,16 +172,25 @@ def add_uploaded_files_to_active_batch(
         )
 
     parsed_batch = parse_uploads(uploads)
-    # The whole batch is parsed again, so carry over the orientation already
-    # chosen for the records that were not part of this upload.
+    # The whole batch is parsed again, so carry over the orientation chosen
+    # and the features edited for the records that were not part of this
+    # upload.
     parsed_batch = replace(
         parsed_batch,
         parsed_records={
             record_name: (
-                replace(record, orientation=previous.orientation)
+                replace(
+                    record,
+                    orientation=previous.orientation,
+                    features=previous.features,
+                )
                 if not is_incoming(record_name)
                 and (previous := previous_records.get(record_name)) is not None
-                and previous.orientation != record.orientation
+                and previous.sequence == record.sequence
+                and (
+                    previous.orientation != record.orientation
+                    or previous.features != record.features
+                )
                 else record
             )
             for record_name, record in parsed_batch.parsed_records.items()

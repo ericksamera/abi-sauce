@@ -351,3 +351,27 @@
 .abi-sv-linear .abi-sv-table-wrap {
   max-height: 668px;
 }
+
+/* Right-click menu for a feature or the selected bases. */
+.abi-sv-menu {
+  min-width: 280px;
+  max-width: 400px;
+}
+
+.abi-sv-menu .abi-tv-menu-head {
+  opacity: 1;
+}
+
+.abi-sv-menu-title {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.abi-sv-menu-sub {
+  margin-top: 2px;
+  opacity: 0.75;
+}
+
+.abi-tv-menu-item.abi-sv-danger > span:first-child {
+  color: color-mix(in srgb, #dc2626 70%, var(--st-text-color));
+}

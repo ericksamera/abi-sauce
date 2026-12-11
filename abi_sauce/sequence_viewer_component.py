@@ -9,6 +9,10 @@ The component has two modes:
 - ``"features"``: the circular map (for a circular record) and the feature
   table, for the Features dialog. Clicking a feature sends its id as the
   ``feature`` trigger; read it with ``read_feature_request``.
+
+In the viewer, ``on_edit`` turns on Add feature (for the selected bases), Edit
+and Delete, in the status bar and a right-click menu. Each sends the
+``edit_feature`` trigger; read it with ``read_edit_request``.
 """
 
 from __future__ import annotations
@@ -19,9 +23,12 @@ from typing import Any, Final, Literal
 
 import streamlit as st
 
+from abi_sauce.feature_editing import DIRECTIONS as _DIRECTIONS
 from abi_sauce.sequence_viewer import parse_feature_request
 
 _FRONTEND_DIR: Final[Path] = Path(__file__).with_name("trace_viewer_frontend")
+# The most search matches that become features in one go (as in the viewer).
+MAX_MATCH_FEATURES: Final[int] = 200
 
 _sequence_viewer = st.components.v2.component(
     "abi_sauce_sequence_viewer",
@@ -45,13 +52,19 @@ def render_sequence_viewer(
     select: Mapping[str, int] | None = None,
     selected_id: int | None = None,
     on_feature: Callable[[], None] | None = None,
+    on_edit: Callable[[], None] | None = None,
 ) -> None:
-    """Mount the sequence view for one plain sequence record."""
+    """Mount the sequence view for one plain sequence record.
+
+    With ``on_edit``, the viewer offers Add feature, Edit and Delete, and
+    calls it with the request readable through ``read_edit_request``.
+    """
     data = {
         **payload,
         "mode": mode,
         "select": dict(select) if select is not None else None,
         "selected_id": selected_id,
+        "editable": on_edit is not None,
     }
     _sequence_viewer(
         key=key,
@@ -59,6 +72,7 @@ def render_sequence_viewer(
         width="stretch",
         height="content",
         on_feature_change=on_feature,
+        on_edit_feature_change=on_edit,
     )
 
 
@@ -74,4 +88,91 @@ def read_feature_request(key: str) -> int | None:
     return parse_feature_request(value)
 
 
-__all__ = ["read_feature_request", "render_sequence_viewer"]
+def read_edit_request(key: str) -> dict[str, Any] | None:
+    """Return the Add/Edit/Delete request the viewer sent, if that caused the rerun.
+
+    ``{"action": "add", "start": int, "end": int}`` (shown positions), with
+    ``"direction"`` when it came from a search match; ``{"action": "add",
+    "matches": [(start, end, direction), ...]}`` for a feature at every match;
+    ``{"action": "edit", "id": int}``; or ``{"action": "delete", "ids": [int]}``.
+    """
+    component_state = st.session_state.get(key)
+    if component_state is None:
+        return None
+    if isinstance(component_state, Mapping):
+        value = component_state.get("edit_feature")
+    else:
+        value = getattr(component_state, "edit_feature", None)
+    return parse_edit_request(value)
+
+
+def parse_edit_request(value: object) -> dict[str, Any] | None:
+    """Check a value sent as the edit trigger; None unless it is well formed."""
+    if not isinstance(value, Mapping):
+        return None
+    action = value.get("action")
+
+    def whole(name: str) -> int | None:
+        number = value.get(name)
+        return (
+            number if isinstance(number, int) and not isinstance(number, bool) else None
+        )
+
+    if action == "add":
+        if "matches" in value:
+            return _parse_matches(value.get("matches"))
+        start, end = whole("start"), whole("end")
+        if start is None or end is None or start < 1 or end < start:
+            return None
+        request: dict[str, Any] = {"action": "add", "start": start, "end": end}
+        direction = value.get("direction")
+        if direction is not None:
+            if direction not in _DIRECTIONS:
+                return None
+            request["direction"] = direction
+        return request
+    if action == "edit":
+        feature_id = whole("id")
+        if feature_id is None or feature_id < 0:
+            return None
+        return {"action": action, "id": feature_id}
+    if action == "delete":
+        # One feature ({"id"}) or several under a selection ({"ids"}).
+        ids = value.get("ids", [value.get("id")])
+        if not isinstance(ids, list) or not ids:
+            return None
+        if not all(
+            isinstance(item, int) and not isinstance(item, bool) and item >= 0
+            for item in ids
+        ):
+            return None
+        return {"action": "delete", "ids": sorted(set(ids))}
+    return None
+
+
+def _parse_matches(matches: object) -> dict[str, Any] | None:
+    if not isinstance(matches, list) or not 1 <= len(matches) <= MAX_MATCH_FEATURES:
+        return None
+    parsed: list[tuple[int, int, str]] = []
+    for match in matches:
+        if not isinstance(match, list | tuple) or len(match) != 3:
+            return None
+        start, end, direction = match
+        if not all(
+            isinstance(number, int) and not isinstance(number, bool)
+            for number in (start, end)
+        ):
+            return None
+        if start < 1 or end < start or direction not in _DIRECTIONS:
+            return None
+        parsed.append((start, end, direction))
+    return {"action": "add", "matches": parsed}
+
+
+__all__ = [
+    "MAX_MATCH_FEATURES",
+    "parse_edit_request",
+    "read_edit_request",
+    "read_feature_request",
+    "render_sequence_viewer",
+]

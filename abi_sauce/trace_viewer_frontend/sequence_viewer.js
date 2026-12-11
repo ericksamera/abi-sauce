@@ -4,6 +4,13 @@
 // - "features": the circular map (circular records only) and the feature table,
 //   shown in the Features dialog. A click sends the feature id as the "feature"
 //   trigger.
+// With data.editable (viewer mode), the status bar and a right-click menu offer
+// Add feature (from the selected bases), Edit and Delete; each sends the
+// "edit_feature" trigger: {action: "add", start, end, direction?},
+// {action: "add", matches: [[start, end, direction], ...]}, {action: "edit",
+// id} or {action: "delete", id | ids}, with a nonce. Python opens the editor or
+// makes the change. A selection's menu also deletes the features under it; a
+// search match's menu adds a feature there, or at every match.
 // Mounted with st.components.v2 (isolate_styles=False). Positions are 1-based
 // on the shown strand.
 
@@ -20,6 +27,10 @@ const CIRCLE = Object.freeze({
 });
 const LINEAR = Object.freeze({ width: 1344, margin: 28, top: 44, lane: 22 });
 const MAX_LABEL_ROWS = 4;
+// Features under a selection listed one by one in its menu.
+const MENU_FEATURES = 5;
+// At most this many matches become features in one go.
+const MAX_MATCH_FEATURES = 200;
 
 const IUPAC = {
   A: "A",
@@ -129,7 +140,9 @@ async function copyText(text) {
   return copied;
 }
 
-// Matches of a base query on either strand, as [first, last] positions.
+// Matches of a base query on either strand, as [first, last, strand]: strand 1
+// where the query reads on the shown strand, -1 where its reverse complement
+// does, 0 where both do (a palindrome).
 function findMatches(sequence, rawQuery) {
   const query = rawQuery.toUpperCase().replace(/\s/g, "");
   if (query.length < 2 || [...query].some((letter) => !IUPAC[letter]))
@@ -142,11 +155,23 @@ function findMatches(sequence, rawQuery) {
       .join("");
   const reverse = reverseComplement(query);
   const found = new Map();
-  for (const text of reverse === query ? [query] : [query, reverse]) {
+  const texts =
+    reverse === query
+      ? [[query, 0]]
+      : [
+          [query, 1],
+          [reverse, -1],
+        ];
+  for (const [text, strand] of texts) {
     const matcher = new RegExp(`(?=(${pattern(text)}))`, "g");
     let match = matcher.exec(sequence);
     while (match) {
-      found.set(match.index, [match.index + 1, match.index + query.length]);
+      const earlier = found.get(match.index);
+      found.set(match.index, [
+        match.index + 1,
+        match.index + query.length,
+        earlier && earlier[2] !== strand ? 0 : strand,
+      ]);
       matcher.lastIndex = match.index + 1;
       match = matcher.exec(sequence);
     }
@@ -163,6 +188,30 @@ function niceStep(length, targetTicks) {
   return 10 * magnitude;
 }
 
+// The editor's direction for a strand on the shown sequence.
+const DIRECTION_OF = { 1: "forward", "-1": "reverse", 0: "none" };
+
+function matchStrandText(strand) {
+  return strand === 1
+    ? "on the strand shown"
+    : strand === -1
+      ? "on the other strand"
+      : "on both strands";
+}
+
+// A feature's direction on the shown strand: 1, -1, or 0 for none.
+function directionArrow(strand) {
+  return strand === 1 ? "→" : strand === -1 ? "←" : "—";
+}
+
+function directionText(strand) {
+  return strand === 1
+    ? "forward strand"
+    : strand === -1
+      ? "reverse strand"
+      : "no direction";
+}
+
 function locationText(feature) {
   const parts = [...feature.parts].sort((a, b) => a[0] - b[0]);
   if (parts.length <= 3)
@@ -175,7 +224,7 @@ const TEMPLATE = `
     <div class="abi-sv-map"></div>
     <div class="abi-sv-table-wrap">
       <table class="abi-sv-table">
-        <thead><tr><th scope="col">Feature</th><th scope="col">Type</th><th scope="col">Location</th><th scope="col" class="abi-sv-center">Strand</th><th scope="col" class="abi-sv-right">Length</th><th scope="col" class="abi-sv-right">Protein</th></tr></thead>
+        <thead><tr><th scope="col">Feature</th><th scope="col">Type</th><th scope="col">Location</th><th scope="col" class="abi-sv-center">Direction</th><th scope="col" class="abi-sv-right">Length</th><th scope="col" class="abi-sv-right">Protein</th></tr></thead>
         <tbody></tbody>
       </table>
     </div>
@@ -197,11 +246,15 @@ const TEMPLATE = `
         <span class="abi-sv-note"></span>
         <span class="abi-tv-sel"></span>
         <span class="abi-tv-spacer"></span>
+        <button type="button" class="abi-tv-btn abi-sv-add" hidden>Add feature</button>
         <button type="button" class="abi-tv-btn abi-sv-copy-dna" hidden>Copy DNA</button>
         <button type="button" class="abi-tv-btn abi-sv-copy-protein" hidden>Copy protein</button>
+        <button type="button" class="abi-tv-btn abi-sv-edit" hidden>Edit</button>
+        <button type="button" class="abi-tv-btn abi-sv-delete" hidden>Delete</button>
       </div>
     </div>
   </div>
+  <div class="abi-tv-menu abi-sv-menu" role="menu" hidden></div>
   <span class="abi-tv-probe"></span>
 `;
 
@@ -225,6 +278,10 @@ class SequenceViewer {
     this.copyFastaBtn = $(".abi-sv-copy-fasta");
     this.copyDnaBtn = $(".abi-sv-copy-dna");
     this.copyProteinBtn = $(".abi-sv-copy-protein");
+    this.addBtn = $(".abi-sv-add");
+    this.editBtn = $(".abi-sv-edit");
+    this.deleteBtn = $(".abi-sv-delete");
+    this.menu = $(".abi-sv-menu");
     this.showFeatures = $(".abi-sv-show-features");
     this.showTranslation = $(".abi-sv-show-translation");
     this.showBoth = $(".abi-sv-show-both");
@@ -233,6 +290,8 @@ class SequenceViewer {
     this.data = null;
     this.signature = null;
     this.mode = "viewer";
+    this.editable = false;
+    this.menuOpen = false;
     this.setTrigger = null;
     this.selectNonce = null;
     this.selected = null;
@@ -271,11 +330,17 @@ class SequenceViewer {
     if (!data || !data.sequence) return;
     this.setTrigger = setTriggerValue || null;
     const mode = data.mode === "features" ? "features" : "viewer";
-    const signature = `${mode}\u0000${data.record}\u0000${data.orientation}\u0000${data.length}\u0000${data.features.length}\u0000${data.sequence.slice(0, 64)}`;
+    const editable = mode === "viewer" && Boolean(data.editable);
+    const signature = `${mode}\u0000${data.record}\u0000${data.orientation}\u0000${data.length}\u0000${data.features.length}\u0000${data.features_key ?? ""}\u0000${data.sequence.slice(0, 64)}`;
     if (signature !== this.signature) {
       this.signature = signature;
       this.mode = mode;
+      this.editable = editable;
+      this.closeMenu();
       this.load(data);
+    } else if (editable !== this.editable) {
+      this.editable = editable;
+      this.updateStatus();
     }
     this.applySelection(data);
   }
@@ -357,7 +422,7 @@ class SequenceViewer {
   codingPositions(feature) {
     const positions = [];
     for (const [a, b] of feature.parts) {
-      if (feature.strand === 1)
+      if (feature.strand !== -1)
         for (let p = a; p <= b; p += 1) positions.push(p);
       else for (let p = b; p >= a; p -= 1) positions.push(p);
     }
@@ -369,7 +434,7 @@ class SequenceViewer {
     return feature.parts
       .map(([a, b]) => {
         const piece = sequence.slice(a - 1, b);
-        return feature.strand === 1 ? piece : reverseComplement(piece);
+        return feature.strand === -1 ? reverseComplement(piece) : piece;
       })
       .join("");
   }
@@ -389,7 +454,7 @@ class SequenceViewer {
         name,
         el("td", "", feature.type.replaceAll("_", " ")),
         el("td", "abi-sv-num", locationText(feature)),
-        el("td", "abi-sv-center", feature.strand === 1 ? "→" : "←"),
+        el("td", "abi-sv-center", directionArrow(feature.strand)),
         el("td", "abi-sv-num abi-sv-right", fmt(feature.length)),
         el(
           "td",
@@ -1129,10 +1194,11 @@ class SequenceViewer {
         feature.type.replaceAll("_", " "),
         locationText(feature),
         `${fmt(feature.length)} bp`,
-        feature.strand === 1 ? "forward strand" : "reverse strand",
+        directionText(feature.strand),
       ];
       if (feature.translation)
         parts.push(`${fmt(feature.translation.amino_acids)} aa`);
+      if (feature.note) parts.push(feature.note);
       this.detailEl.append(swatch, parts.join(" · "));
       if (feature.translation?.note) {
         const tone = { ok: "ok", warning: "warning", info: "info" }[
@@ -1154,9 +1220,15 @@ class SequenceViewer {
     }
     this.copyDnaBtn.hidden = !feature;
     this.copyProteinBtn.hidden = !feature?.translation;
+    const hit = this.selRange ? null : this.hits[this.hitIndex];
+    this.addBtn.hidden = !(this.editable && (this.selRange || hit));
+    this.editBtn.hidden = !(this.editable && feature);
+    this.deleteBtn.hidden = !(this.editable && feature);
     this.selEl.textContent = this.selRange
       ? `Selected ${fmt(this.selRange[0])}–${fmt(this.selRange[1])} · ${fmt(this.selRange[1] - this.selRange[0] + 1)} bp`
-      : "";
+      : hit
+        ? `Match ${fmt(hit[0])}–${fmt(hit[1])} · ${directionArrow(hit[2])} ${matchStrandText(hit[2])}`
+        : "";
     this.copyBtn.textContent = this.selRange
       ? "Copy selection"
       : "Copy sequence";
@@ -1216,6 +1288,7 @@ class SequenceViewer {
       this.findCount.textContent = `${this.featureHits.length} feature${this.featureHits.length === 1 ? "" : "s"}`;
     else this.findCount.textContent = query.length < 2 ? "" : "No matches";
     this.renderSequence(true);
+    this.updateStatus();
   }
 
   stepFind(direction) {
@@ -1230,6 +1303,7 @@ class SequenceViewer {
       }
       this.findCount.textContent = `${this.hitIndex + 1} of ${fmt(count)} · both strands`;
       this.renderSequence(true);
+      this.updateStatus();
       this.scrollToPosition(this.hits[this.hitIndex][0]);
     } else if (this.featureHits.length) {
       const count = this.featureHits.length;
@@ -1239,6 +1313,202 @@ class SequenceViewer {
       else this.scrollToPosition(feature.start);
       this.findCount.textContent = `${this.featureHitIndex + 1} of ${count} feature${count === 1 ? "" : "s"}`;
     }
+  }
+
+  // ---- editing ------------------------------------------------------------
+
+  sendEdit(request) {
+    if (!this.editable || !this.setTrigger) return;
+    this.setTrigger("edit_feature", { ...request, nonce: Date.now() });
+  }
+
+  requestAdd() {
+    if (!this.selRange) {
+      if (this.hits[this.hitIndex]) this.requestAddMatch(this.hitIndex);
+      return;
+    }
+    const [start, end] = this.selRange;
+    this.sendEdit({ action: "add", start, end });
+  }
+
+  // A feature at one match, on the strand it was found on.
+  requestAddMatch(index) {
+    const [start, end, strand] = this.hits[index];
+    this.sendEdit({
+      action: "add",
+      start,
+      end,
+      direction: DIRECTION_OF[strand],
+    });
+  }
+
+  // The base under a point on a sequence line (or its other strand), or null.
+  positionAt(target, clientX, clientY) {
+    const bases = target
+      .closest?.(".abi-sv-line")
+      ?.querySelector(".abi-sv-bases");
+    if (!bases) return null;
+    const box = bases.getBoundingClientRect();
+    const length = bases.textContent.length;
+    const bottom = box.bottom + (prefs.bothStrands ? box.height : 0);
+    if (!length || clientY < box.top || clientY > bottom) return null;
+    if (clientX < box.left || clientX >= box.right) return null;
+    return (
+      Number(bases.dataset.start) +
+      Math.floor(((clientX - box.left) / box.width) * length)
+    );
+  }
+
+  // The match at a position (the current one first), or null.
+  hitAt(position) {
+    if (position === null) return null;
+    const covers = ([a, b]) => a <= position && position <= b;
+    if (this.hits[this.hitIndex] && covers(this.hits[this.hitIndex]))
+      return this.hitIndex;
+    const index = this.hits.findIndex(covers);
+    return index < 0 ? null : index;
+  }
+
+  // A feature's menu, a match's, or the selected bases', at a point in the
+  // page.
+  openMenu(clientX, clientY, feature, hitIndex = null) {
+    if (!this.editable) return false;
+    const items = [];
+    const head = el("div", "abi-tv-menu-head");
+    const add = (label, note, action, extra = "", disabled = false) => {
+      const item = el("button", `abi-tv-menu-item ${extra}`.trim());
+      item.type = "button";
+      item.disabled = disabled;
+      item.setAttribute("role", "menuitem");
+      item.append(el("span", "", label), el("span", "abi-tv-menu-note", note));
+      item.addEventListener("click", () => {
+        this.closeMenu();
+        action();
+      });
+      items.push(item);
+    };
+    if (feature) {
+      head.append(
+        el("div", "abi-sv-menu-title", feature.name),
+        el(
+          "div",
+          "abi-sv-menu-sub",
+          `${feature.type.replaceAll("_", " ")} · ${locationText(feature)} · ${directionText(feature.strand)}`,
+        ),
+      );
+      add("Edit…", "name, type, direction, location", () =>
+        this.sendEdit({ action: "edit", id: feature.id }),
+      );
+      add("Copy its sequence", `${fmt(feature.length)} bp`, () =>
+        copyText(this.featureDna(feature)),
+      );
+      if (feature.translation)
+        add("Copy protein", `${fmt(feature.translation.amino_acids)} aa`, () =>
+          copyText(feature.translation.protein.replace(/\*$/, "")),
+        );
+      items.push(el("div", "abi-tv-menu-rule"));
+      add(
+        "Delete",
+        "Undo puts it back",
+        () => this.sendEdit({ action: "delete", id: feature.id }),
+        "abi-sv-danger",
+      );
+    } else if (hitIndex !== null && this.hits[hitIndex]) {
+      const [start, end, strand] = this.hits[hitIndex];
+      const count = this.hits.length;
+      head.append(
+        el("div", "abi-sv-menu-title", `Match ${fmt(start)}–${fmt(end)}`),
+        el(
+          "div",
+          "abi-sv-menu-sub",
+          `${this.findInput.value.trim().toUpperCase()} · ${matchStrandText(strand)} · ${fmt(hitIndex + 1)} of ${fmt(count)}`,
+        ),
+      );
+      add(
+        "Add feature at this match",
+        `${fmt(end - start + 1)} bp · ${directionArrow(strand)}`,
+        () => this.requestAddMatch(hitIndex),
+      );
+      if (count > 1)
+        add(
+          `Add features at all ${fmt(count)} matches`,
+          count > MAX_MATCH_FEATURES
+            ? `over ${MAX_MATCH_FEATURES}: narrow the search`
+            : "each on its own strand",
+          () =>
+            this.sendEdit({
+              action: "add",
+              matches: this.hits.map(([a, b, s]) => [a, b, DIRECTION_OF[s]]),
+            }),
+          "",
+          count > MAX_MATCH_FEATURES,
+        );
+      add("Copy match", "5′→3′ as found", () => {
+        const bases = this.data.sequence.slice(start - 1, end);
+        copyText(strand === -1 ? reverseComplement(bases) : bases);
+      });
+    } else if (this.selRange) {
+      const [start, end] = this.selRange;
+      head.append(
+        el("div", "abi-sv-menu-title", `Selected ${fmt(start)}–${fmt(end)}`),
+        el("div", "abi-sv-menu-sub", `${fmt(end - start + 1)} bp`),
+      );
+      add("Add feature from selection", "", () => this.requestAdd());
+      add("Copy selection", "", () =>
+        copyText(this.data.sequence.slice(start - 1, end)),
+      );
+      // Features under the selected bases can be deleted from here too.
+      const under = this.features.filter((item) =>
+        item.parts.some(([a, b]) => a <= end && b >= start),
+      );
+      if (under.length) items.push(el("div", "abi-tv-menu-rule"));
+      for (const item of under.slice(0, MENU_FEATURES))
+        add(
+          `Delete ${item.name}`,
+          `${item.type.replaceAll("_", " ")} · ${locationText(item)}`,
+          () => this.sendEdit({ action: "delete", id: item.id }),
+          "abi-sv-danger",
+        );
+      if (under.length > 1)
+        add(
+          `Delete all ${under.length} here`,
+          "Undo puts them back",
+          () =>
+            this.sendEdit({
+              action: "delete",
+              ids: under.map((item) => item.id),
+            }),
+          "abi-sv-danger",
+        );
+    } else {
+      return false;
+    }
+    this.menu.replaceChildren(head, ...items);
+    this.menu.hidden = false;
+    this.menuOpen = true;
+    const rootBox = this.root.getBoundingClientRect();
+    const menuBox = this.menu.getBoundingClientRect();
+    const left = clamp(
+      clientX - rootBox.left + 6,
+      4,
+      Math.max(4, rootBox.width - menuBox.width - 4),
+    );
+    let top = clientY - rootBox.top + 6;
+    if (top + menuBox.height > rootBox.height - 4)
+      top = Math.max(4, clientY - rootBox.top - menuBox.height - 6);
+    this.menu.style.left = `${left}px`;
+    this.menu.style.top = `${top}px`;
+    this.menu
+      .querySelector("button:not(:disabled)")
+      ?.focus({ preventScroll: true });
+    return true;
+  }
+
+  closeMenu() {
+    if (!this.menu || this.menu.hidden) return;
+    this.menu.hidden = true;
+    this.menu.replaceChildren();
+    this.menuOpen = false;
   }
 
   // ---- events -------------------------------------------------------------
@@ -1304,9 +1574,15 @@ class SequenceViewer {
     this.listen(this.seqEl, "click", (event) => {
       if (document.getSelection()?.isCollapsed !== false) featureClick(event);
     });
-    this.listen(this.seqEl, "scroll", () => this.updateViewRange(), {
-      passive: true,
-    });
+    this.listen(
+      this.seqEl,
+      "scroll",
+      () => {
+        this.closeMenu();
+        this.updateViewRange();
+      },
+      { passive: true },
+    );
 
     const toggles = [
       [this.showFeatures, "features"],
@@ -1352,6 +1628,82 @@ class SequenceViewer {
     this.listen(this.copyProteinBtn, "click", () => {
       const protein = this.selected?.translation?.protein;
       if (protein) this.copy(protein.replace(/\*$/, ""), this.copyProteinBtn);
+    });
+    this.listen(this.addBtn, "click", () => this.requestAdd());
+    this.listen(this.editBtn, "click", () => {
+      if (this.selected)
+        this.sendEdit({ action: "edit", id: this.selected.id });
+    });
+    this.listen(this.deleteBtn, "click", () => {
+      if (this.selected)
+        this.sendEdit({ action: "delete", id: this.selected.id });
+    });
+
+    // Right-click a feature for its menu, or the selected bases for theirs.
+    const contextMenu = (event) => {
+      if (!this.editable || !this.data) return;
+      const holder = event.target.closest?.("[data-feature]");
+      const feature = holder
+        ? this.features.find(
+            (item) => item.id === Number(holder.dataset.feature),
+          )
+        : null;
+      // Inside the selected bases, the selection's menu; on a search match
+      // elsewhere, the match's.
+      let hit = null;
+      if (!feature && this.seqEl.contains(event.target)) {
+        const position = this.positionAt(
+          event.target,
+          event.clientX,
+          event.clientY,
+        );
+        const inSelection =
+          this.selRange &&
+          position !== null &&
+          position >= this.selRange[0] &&
+          position <= this.selRange[1];
+        if (!inSelection) hit = this.hitAt(position);
+      }
+      if (
+        !feature &&
+        hit === null &&
+        !(this.selRange && this.seqEl.contains(event.target))
+      )
+        return;
+      if (this.openMenu(event.clientX, event.clientY, feature, hit))
+        event.preventDefault();
+    };
+    this.listen(this.seqEl, "contextmenu", contextMenu);
+    this.listen(this.mapEl, "contextmenu", contextMenu);
+    this.listen(this.seqEl, "keydown", (event) => {
+      if (
+        event.key !== "ContextMenu" &&
+        !(event.shiftKey && event.key === "F10")
+      )
+        return;
+      const box = this.seqEl.getBoundingClientRect();
+      const hit =
+        !this.selected && !this.selRange && this.hits[this.hitIndex]
+          ? this.hitIndex
+          : null;
+      if (this.openMenu(box.left + 24, box.top + 24, this.selected, hit))
+        event.preventDefault();
+    });
+    this.listen(this.menu, "keydown", (event) => {
+      const buttons = [...this.menu.querySelectorAll("button:not(:disabled)")];
+      const at = buttons.indexOf(document.activeElement);
+      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+        event.preventDefault();
+        const step = event.key === "ArrowDown" ? 1 : -1;
+        buttons[(at + step + buttons.length) % buttons.length]?.focus();
+      } else if (event.key === "Escape" || event.key === "Tab") {
+        event.preventDefault();
+        this.closeMenu();
+        this.seqEl.focus({ preventScroll: true });
+      }
+    });
+    this.listen(document, "pointerdown", (event) => {
+      if (this.menuOpen && !this.menu.contains(event.target)) this.closeMenu();
     });
 
     this.listen(document, "selectionchange", () => this.onSelectionChange());

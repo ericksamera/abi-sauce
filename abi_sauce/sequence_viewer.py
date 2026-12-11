@@ -9,6 +9,7 @@ mirrored and their strands flipped.
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Mapping
 from typing import Any, Final
 
@@ -53,7 +54,12 @@ SOURCE_FORMAT_LABELS: Final[dict[str, str]] = {"genbank": "GenBank", "fasta": "F
 
 def feature_colour(feature: SequenceFeature) -> str:
     """The feature's own colour (from ApE, say), else one for its kind."""
-    return feature.colour or _FEATURE_COLOURS.get(feature.kind, _DEFAULT_FEATURE_COLOUR)
+    return feature.colour or type_colour(feature.kind)
+
+
+def type_colour(kind: str) -> str:
+    """The colour a feature of this type gets when it has none of its own."""
+    return _FEATURE_COLOURS.get(kind, _DEFAULT_FEATURE_COLOUR)
 
 
 def format_sequence_label(display_label: str, record: SequenceRecord) -> str:
@@ -76,7 +82,7 @@ def feature_dna(record: SequenceRecord, feature: SequenceFeature) -> str:
     pieces = [
         (
             record.sequence[start:end]
-            if feature.strand == 1
+            if feature.strand != -1
             else reverse_complement_sequence(record.sequence[start:end])
         )
         for start, end in feature.parts
@@ -172,6 +178,7 @@ def build_sequence_viewer_payload(
                 "end": max(part[1] for part in parts),
                 "length": sum(end - start for start, end in feature.parts),
                 "colour": feature_colour(feature),
+                "note": feature.note,
                 "translation": translate_feature(record, feature),
             }
         )
@@ -187,6 +194,10 @@ def build_sequence_viewer_payload(
         "length": length,
         "sequence": sequence,
         "features": features,
+        # Changes whenever a feature does, so the view redraws after an edit.
+        "features_key": hashlib.blake2b(
+            repr(record.features).encode("utf-8"), digest_size=8
+        ).hexdigest(),
     }
 
 
