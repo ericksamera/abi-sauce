@@ -138,6 +138,8 @@ const PROTEIN_PILL = Object.freeze({
 
 const viewers = new WeakMap();
 const viewStates = new Map();
+// Per alignment: which reads are shown ({mode: "sample"|"read"|"hide", ...}).
+const rowFilters = new Map();
 const appliedFocus = new Set();
 const AROUND = 25; // "Copy consensus around here": this many columns either side
 const prefs = loadPrefs();
@@ -269,6 +271,10 @@ const TEMPLATE = `
       </table>
     </div>
   </div>
+  <div class="abi-av-viewbar" role="status" hidden>
+    <span class="abi-av-viewbar-text"></span>
+    <button type="button" class="abi-tv-btn abi-av-showall">Show all reads</button>
+  </div>
   <div class="abi-tv-toolbar abi-av-toolbar">
     <div class="abi-av-seg" role="group" aria-label="Zoom">
       <button type="button" class="abi-av-segbtn" data-zoom="bases">Bases</button>
@@ -346,6 +352,9 @@ class AlignmentViewer {
     );
     this.ctx = this.canvas.getContext("2d");
     this.counterEl = $(".abi-av-counter");
+    this.viewBar = $(".abi-av-viewbar");
+    this.viewBarText = $(".abi-av-viewbar-text");
+    this.showAllBtn = $(".abi-av-showall");
     this.stepGroup = $(".abi-av-step");
     this.stepBtns = [...this.root.querySelectorAll(".abi-av-stepbtn")];
     this.prevBtn = $(".abi-av-prev");
@@ -390,6 +399,10 @@ class AlignmentViewer {
     this.skippedColumns = new Set();
     this.canStep = false;
     this.judged = null;
+    this.hiddenRows = new Set();
+    this.hiddenOnly = 0;
+    this.rowFilter = null;
+    this.removeInfo = null;
     this.frame = 0;
     this.listeners = [];
     this.drag = null;
@@ -553,6 +566,11 @@ class AlignmentViewer {
     this.samples.forEach((sample, index) => {
       for (const row of sample.rows) this.sampleOfRow[row] = index;
     });
+    // Removing a read: {label, min_reads}, when the page offers it.
+    this.removeInfo = data.remove || null;
+    this.rowFilter = rowFilters.get(data.id) || null;
+    this.applyHidden();
+    this.filterDisagreements();
     this.sampleProteins = data.sample_proteins || [];
     this.sampleFrames = (data.sample_frames || [])
       .map((entry) => ({ ...entry, feature: featureById.get(entry.feature) }))
@@ -777,8 +795,9 @@ class AlignmentViewer {
     y += ROW.consensus;
     tops.identity = y;
     y += ROW.identity + 4;
-    tops.rows = this.rows.map(() => {
+    tops.rows = this.rows.map((_row, index) => {
       const top = y;
+      if (this.hiddenRows.has(index)) return top;
       y +=
         ROW.gap +
         tops.strip +
@@ -827,9 +846,9 @@ class AlignmentViewer {
     y += WHOLE.coverage + 6;
     tops.consensus = y;
     y += WHOLE.consensus + 6;
-    tops.rows = this.rows.map(() => {
+    tops.rows = this.rows.map((_row, index) => {
       const top = y;
-      y += WHOLE.read;
+      if (!this.hiddenRows.has(index)) y += WHOLE.read;
       return top;
     });
     tops.height = y + WHOLE.pad;
@@ -1002,6 +1021,7 @@ class AlignmentViewer {
 
     const traceOn = this.showTraceFor();
     this.rows.forEach((row, index) => {
+      if (this.hiddenRows.has(index)) return;
       let top = tops.rows[index] + ROW.gap;
       if (tops.strip) {
         if (prefs.sampleProtein && this.sampleFrames.length)
@@ -1521,6 +1541,7 @@ class AlignmentViewer {
     label("Consensus", tops.consensus + ROW.consensus / 2);
     const traceOn = this.showTraceFor();
     this.rows.forEach((row, index) => {
+      if (this.hiddenRows.has(index)) return;
       const top = tops.rows[index] + ROW.gap;
       const height = tops.strip + (traceOn ? ROW.trace : 0) + ROW.bases;
       const arrow = row.strand === "forward" ? "→" : "←";
@@ -1641,6 +1662,7 @@ class AlignmentViewer {
     }
 
     this.rows.forEach((row, index) => {
+      if (this.hiddenRows.has(index)) return;
       const y = tops.rows[index] + 5;
       const h = WHOLE.read - 10;
       if (row.span) {
@@ -1718,13 +1740,14 @@ class AlignmentViewer {
       label("Features", tops.features + (this.laneCount * WHOLE.lane) / 2);
     label(`Coverage (up to ${maxDepth})`, tops.coverage + WHOLE.coverage / 2);
     label("Consensus", tops.consensus + WHOLE.consensus / 2);
-    this.rows.forEach((row, index) =>
+    this.rows.forEach((row, index) => {
+      if (this.hiddenRows.has(index)) return;
       label(
         `${row.strand === "forward" ? "→" : "←"} ${row.label}`,
         tops.rows[index] + WHOLE.read / 2,
         p.text,
-      ),
-    );
+      );
+    });
   }
 
   // A read bar coloured by its frame inside coding features: green in frame,
@@ -1784,15 +1807,19 @@ class AlignmentViewer {
     const rowsTop = 20;
     const rowStep = Math.max(
       2,
-      Math.min(5, (height - rowsTop - 4) / Math.max(1, this.rows.length)),
+      Math.min(5, (height - rowsTop - 4) / Math.max(1, this.shownCount())),
     );
+    let slot = 0;
     this.rows.forEach((row, index) => {
+      if (this.hiddenRows.has(index)) return;
+      const place = slot;
+      slot += 1;
       if (!row.span) return;
       const [a, b] = row.span;
       ctx.fillStyle = p.soft;
       ctx.fillRect(
         ox(a),
-        rowsTop + index * rowStep,
+        rowsTop + place * rowStep,
         (b - a + 1) * scale,
         Math.max(1.5, rowStep - 1.5),
       );
@@ -1840,10 +1867,107 @@ class AlignmentViewer {
 
   // ---- status, counter and table -------------------------------------------
 
+  // ---- showing and hiding reads (view only) -------------------------------
+
+  applyHidden() {
+    const filter = this.rowFilter;
+    const hidden = new Set();
+    if (filter) {
+      if (filter.mode === "sample") {
+        const sample = this.samples.findIndex(
+          (entry) => entry.name === filter.sample,
+        );
+        if (sample >= 0)
+          this.rows.forEach((_row, index) => {
+            if (this.sampleOfRow[index] !== sample) hidden.add(index);
+          });
+      } else if (filter.mode === "read") {
+        if (this.rows.some((row) => filter.sources.includes(row.source)))
+          this.rows.forEach((row, index) => {
+            if (!filter.sources.includes(row.source)) hidden.add(index);
+          });
+      } else {
+        this.rows.forEach((row, index) => {
+          if (filter.sources.includes(row.source)) hidden.add(index);
+        });
+      }
+      // Nothing left to show, or nothing hidden (the reads changed): drop it.
+      if (!hidden.size || hidden.size >= this.rows.length) {
+        hidden.clear();
+        this.rowFilter = null;
+        if (this.data) rowFilters.delete(this.data.id);
+      }
+    }
+    this.hiddenRows = hidden;
+    this.updateViewBar();
+  }
+
+  isShown(index) {
+    return !this.hiddenRows.has(index);
+  }
+
+  shownCount() {
+    return this.rows.length - this.hiddenRows.size;
+  }
+
+  setRowFilter(filter) {
+    let next = filter;
+    if (next && next.mode === "hide" && this.rowFilter?.mode === "hide")
+      next = {
+        mode: "hide",
+        sources: [...new Set([...this.rowFilter.sources, ...next.sources])],
+      };
+    const item = this.disagreements[this.current] || null;
+    this.rowFilter = next;
+    if (next) rowFilters.set(this.data.id, next);
+    else rowFilters.delete(this.data.id);
+    this.applyHidden();
+    this.filterDisagreements();
+    this.current = item ? this.disagreements.indexOf(item) : -1;
+    this.applyZoom();
+    this.renderTable();
+    this.updateStatus();
+    this.requestDraw();
+  }
+
+  updateViewBar() {
+    const filter = this.rowFilter;
+    this.viewBar.hidden = !filter;
+    if (!filter) return;
+    const total = this.rows.length;
+    const shown = this.shownCount();
+    const names = this.rows
+      .filter(
+        (_row, index) =>
+          this.hiddenRows.has(index) === (filter.mode === "hide"),
+      )
+      .map((row) => row.label);
+    const counted = "The consensus and the calls still count every read.";
+    if (filter.mode === "sample")
+      this.viewBarText.textContent = `Showing ${filter.sample}: ${shown} of ${total} reads. ${counted}`;
+    else if (filter.mode === "read")
+      this.viewBarText.textContent = `Showing ${names.join(", ")}: ${shown} of ${total} reads. ${counted}`;
+    else
+      this.viewBarText.textContent = `Hiding ${names.join(", ")}: ${shown} of ${total} reads shown. ${names.length === 1 ? "It still counts" : "They still count"} in the consensus and the calls.`;
+  }
+
+  requestRemove(index) {
+    const row = this.rows[index];
+    if (!this.setTrigger || !row) return;
+    this.setTrigger("remove_read", { source: row.source });
+    this.feedback(`Removing ${row.label}…`);
+  }
+
   // "Worth a look" leaves out an assembly's outvoted and non-voting columns;
   // they stay dimmed in the reads and as short ticks in the overview.
   filterDisagreements() {
-    const all = this.allDisagreements;
+    const hidden = this.hiddenRows;
+    const all = hidden.size
+      ? this.allDisagreements.filter((item) =>
+          item.rows.some((row) => !hidden.has(row)),
+        )
+      : this.allDisagreements;
+    this.hiddenOnly = this.allDisagreements.length - all.length;
     const skipping = this.canStep && !prefs.stepAll;
     this.disagreements = skipping
       ? all.filter((item) => !SKIPPED.has(item.kind))
@@ -1906,6 +2030,10 @@ class AlignmentViewer {
         );
       parts.push(`Not listed: ${left.join(", ")}.`);
     }
+    if (this.hiddenOnly)
+      parts.push(
+        `${fmt(this.hiddenOnly)} more only in hidden reads, not listed.`,
+      );
     const trimmed = this.trimmedDisagreements;
     if (trimmed)
       parts.push(
@@ -2000,7 +2128,9 @@ class AlignmentViewer {
       const parts = Object.entries(counts).map(([kind, count]) =>
         kindCount(kind, count),
       );
-      this.whereEl.textContent = `${this.rows.length} read${this.rows.length === 1 ? "" : "s"}`;
+      this.whereEl.textContent = this.hiddenRows.size
+        ? `${this.shownCount()} of ${this.rows.length} reads shown`
+        : `${this.rows.length} read${this.rows.length === 1 ? "" : "s"}`;
       this.detailEl.textContent = parts.length
         ? parts.join(" · ")
         : "No disagreements";
@@ -2020,6 +2150,7 @@ class AlignmentViewer {
     const covering = this.rows
       .map((row, index) => index)
       .filter((index) => {
+        if (!this.isShown(index)) return false;
         for (let column = start; column <= end; column += 1)
           if (this.rows[index].bases[column] !== " ") return true;
         return false;
@@ -2563,6 +2694,7 @@ class AlignmentViewer {
     this.matrixHead.replaceChildren(head);
     const body = this.samples.map((sample, sampleIndex) => {
       const tr = el("tr");
+      tr.dataset.sample = String(sampleIndex);
       const name = el("th", "abi-av-matrix-name");
       name.scope = "row";
       name.textContent = sample.name;
@@ -2822,7 +2954,9 @@ class AlignmentViewer {
     };
 
     let column;
-    if (target.kind === "item") {
+    if (target.kind === "name" || target.kind === "sample") {
+      this.fillRowMenu(target, { title, sub, add, rule });
+    } else if (target.kind === "item") {
       const item = target.item;
       column = item.start;
       const kind = KIND[item.kind];
@@ -3000,26 +3134,28 @@ class AlignmentViewer {
       fill(list(), choices, column, false);
     }
 
-    rule();
-    const position = this.positions[column];
-    add(
-      "Copy position",
-      position === null ? this.positionText(column, column) : fmt(position),
-      () =>
-        this.copy(
-          position === null
-            ? this.positionText(column, column)
-            : String(position),
-          position === null ? "the position" : fmt(position),
-        ),
-    );
-    const around = this.consensusAround(column);
-    add(
-      "Copy consensus around here",
-      around.span,
-      () => this.copy(around.bases, `${around.bases.length} bp`),
-      { disabled: !around.bases },
-    );
+    if (column !== undefined) {
+      rule();
+      const position = this.positions[column];
+      add(
+        "Copy position",
+        position === null ? this.positionText(column, column) : fmt(position),
+        () =>
+          this.copy(
+            position === null
+              ? this.positionText(column, column)
+              : String(position),
+            position === null ? "the position" : fmt(position),
+          ),
+      );
+      const around = this.consensusAround(column);
+      add(
+        "Copy consensus around here",
+        around.span,
+        () => this.copy(around.bases, `${around.bases.length} bp`),
+        { disabled: !around.bases },
+      );
+    }
 
     this.menu.replaceChildren(...items);
     this.menu.hidden = false;
@@ -3043,6 +3179,101 @@ class AlignmentViewer {
     focusTarget?.focus({ preventScroll: true });
   }
 
+  // A read's own menu (its name), or a sample's (Alleles by sample).
+  fillRowMenu(target, { title, sub, add, rule }) {
+    const filtered = Boolean(this.rowFilter);
+    const showAll = () => {
+      if (!filtered) return;
+      rule();
+      add("Show all reads", "", () => this.setRowFilter(null));
+    };
+    if (target.kind === "sample") {
+      const sample = this.samples[target.sample];
+      const rows = sample.rows;
+      title.append(el("span", "", sample.name));
+      sub.textContent = `${rows.length} read${rows.length === 1 ? "" : "s"}: ${rows.map((index) => this.rows[index].label).join(", ")}`;
+      add(`Show only ${sample.name}`, "view only", () =>
+        this.setRowFilter({ mode: "sample", sample: sample.name }),
+      );
+      add(
+        `Hide ${sample.name}`,
+        "view only",
+        () =>
+          this.setRowFilter({
+            mode: "hide",
+            sources: rows.map((index) => this.rows[index].source),
+          }),
+        { disabled: rows.length >= this.shownCount() },
+      );
+      showAll();
+      return;
+    }
+    const index = target.row;
+    const row = this.rows[index];
+    const sampleIndex = this.sampleOfRow[index];
+    const sample = this.samples[sampleIndex];
+    const qualities = [];
+    for (const quality of row.qual)
+      if (quality !== 255) qualities.push(quality);
+    const meanQ = qualities.length
+      ? Math.round(qualities.reduce((a, b) => a + b, 0) / qualities.length)
+      : null;
+    const kept = row.read ? row.read.kept[1] - row.read.kept[0] : null;
+    title.append(
+      el("span", "", `${row.strand === "forward" ? "→" : "←"} ${row.label}`),
+    );
+    sub.textContent = [
+      this.samples.length > 1 && sample ? sample.name : null,
+      row.strand === "forward" ? "forward" : "reverse",
+      kept === null ? null : `${fmt(kept)} bp kept`,
+      meanQ === null ? null : `mean Q${meanQ}`,
+    ]
+      .filter(Boolean)
+      .join(" · ");
+    const alone = this.shownCount() <= 1;
+    // A sample of more reads than this one: show them all.
+    if (this.samples.length > 1 && sample && sample.rows.length > 1)
+      add(
+        `Show only ${sample.name}`,
+        `its ${sample.rows.length} read${sample.rows.length === 1 ? "" : "s"}`,
+        () => this.setRowFilter({ mode: "sample", sample: sample.name }),
+      );
+    add(
+      "Show only this read",
+      "view only",
+      () => this.setRowFilter({ mode: "read", sources: [row.source] }),
+      { disabled: alone },
+    );
+    add(
+      "Hide this read",
+      "view only",
+      () => this.setRowFilter({ mode: "hide", sources: [row.source] }),
+      { disabled: alone },
+    );
+    if (this.removeInfo) {
+      rule();
+      const min = this.removeInfo.min_reads ?? 1;
+      const allowed = this.rows.length > min;
+      add(
+        this.removeInfo.label || "Remove",
+        allowed
+          ? this.removeInfo.note || "recomputes the calls"
+          : `needs ${min} read${min === 1 ? "" : "s"}`,
+        () => this.requestRemove(index),
+        { disabled: !allowed },
+      ).classList.add("abi-av-danger");
+    }
+    rule();
+    const first = row.span ? row.span[0] : 0;
+    add(
+      "Open in Sequence Viewer",
+      kept === null ? "O" : `${fmt(kept)} bp`,
+      () => this.requestOpen(index, first),
+      { strong: true },
+    );
+    showAll();
+  }
+
   closeMenu() {
     if (!this.menu || this.menu.hidden) return;
     this.menu.hidden = true;
@@ -3055,7 +3286,19 @@ class AlignmentViewer {
     const box = this.canvas.getBoundingClientRect();
     const x = clientX - box.left;
     const y = clientY - box.top;
-    if (x < GUTTER) return null;
+    if (x < GUTTER) {
+      // A read's name: its own menu.
+      const whole = prefs.zoom === "whole";
+      const tops = whole ? this.wholeLayout() : this.layout();
+      const index = tops.rows.findIndex(
+        (top, i) =>
+          this.isShown(i) &&
+          y >= top &&
+          y <
+            (whole ? top + WHOLE.read : (this.nextTop(tops, i) ?? tops.height)),
+      );
+      return index >= 0 ? { kind: "name", row: index } : null;
+    }
     if (prefs.zoom === "whole") {
       if (!this.wholeScale) return null;
       const column = clamp(
@@ -3065,7 +3308,7 @@ class AlignmentViewer {
       );
       const tops = this.wholeLayout();
       const index = tops.rows.findIndex(
-        (top) => y >= top && y < top + WHOLE.read,
+        (top, i) => this.isShown(i) && y >= top && y < top + WHOLE.read,
       );
       if (index < 0) return { kind: "column", column, whole: true };
       // A mark within a few pixels wins: marks are hard to hit at this zoom.
@@ -3087,11 +3330,21 @@ class AlignmentViewer {
       return null;
     const tops = this.layout();
     const index = tops.rows.findIndex(
-      (top, i) => y >= top && y < (tops.rows[i + 1] ?? tops.height),
+      (top, i) =>
+        this.isShown(i) &&
+        y >= top &&
+        y < (this.nextTop(tops, i) ?? tops.height),
     );
     if (index >= 0 && this.rows[index].bases[column] !== " ")
       return { kind: "read", row: index, column };
     return { kind: "column", column };
+  }
+
+  // The top of the next shown row after row i, if any.
+  nextTop(tops, i) {
+    for (let next = i + 1; next < this.rows.length; next += 1)
+      if (this.isShown(next)) return tops.rows[next];
+    return null;
   }
 
   // Shift+F10, the menu key or the ⋯ button: the menu for the selected column
@@ -3103,7 +3356,10 @@ class AlignmentViewer {
     if (column === null) return;
     const covering = this.rows
       .map((_row, index) => index)
-      .filter((index) => this.rows[index].bases[column] !== " ");
+      .filter(
+        (index) =>
+          this.isShown(index) && this.rows[index].bases[column] !== " ",
+      );
     const rowIndex =
       item?.rows?.find((index) => covering.includes(index)) ?? covering[0];
     if (prefs.zoom === "whole") {
@@ -3147,7 +3403,10 @@ class AlignmentViewer {
     if (column === null) return;
     const covering = this.rows
       .map((_row, index) => index)
-      .filter((index) => this.rows[index].bases[column] !== " ");
+      .filter(
+        (index) =>
+          this.isShown(index) && this.rows[index].bases[column] !== " ",
+      );
     const rowIndex =
       item?.rows?.find((index) => covering.includes(index)) ?? covering[0];
     if (rowIndex !== undefined) this.requestOpen(rowIndex, column);
@@ -3267,12 +3526,27 @@ class AlignmentViewer {
       const target = this.targetAt(event.clientX, event.clientY);
       if (!target) return;
       event.preventDefault();
-      if (target.kind !== "item" && prefs.zoom !== "whole")
+      if (
+        target.kind !== "item" &&
+        target.kind !== "name" &&
+        prefs.zoom !== "whole"
+      )
         this.selectColumn(target.column);
       this.openMenu(target, event.clientX, event.clientY, {
         showBases: Boolean(target.whole),
       });
     });
+    this.listen(this.matrixBody, "contextmenu", (event) => {
+      const tr = event.target.closest?.("tr[data-sample]");
+      if (!tr || !this.setTrigger) return;
+      event.preventDefault();
+      this.openMenu(
+        { kind: "sample", sample: Number(tr.dataset.sample) },
+        event.clientX,
+        event.clientY,
+      );
+    });
+    this.listen(this.showAllBtn, "click", () => this.setRowFilter(null));
     this.listen(this.tableBody, "contextmenu", (event) => {
       const tr = event.target.closest?.("tr[data-index]");
       if (!tr || !this.setTrigger) return;
@@ -3352,6 +3626,13 @@ class AlignmentViewer {
       const drag = this.drag;
       this.drag = null;
       if (!drag || drag.moved || !this.data) return;
+      const box = this.canvas.getBoundingClientRect();
+      if (event.clientX - box.left < GUTTER) {
+        const target = this.targetAt(event.clientX, event.clientY);
+        if (target?.kind === "name")
+          this.openMenu(target, event.clientX, event.clientY);
+        return;
+      }
       if (prefs.zoom === "whole") {
         const box = this.canvas.getBoundingClientRect();
         const x = event.clientX - box.left;

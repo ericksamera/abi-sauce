@@ -6,7 +6,10 @@ menu and status bar. The viewer sends two triggers:
 - ``open_read`` when the user asks to open a read in the Sequence Viewer, at a
   base when the request names one; read it with ``read_open_read_request``;
 - ``trim_read`` when the user trims a read before or after a base from the
-  base menu; read it with ``read_trim_read_request``.
+  base menu; read it with ``read_trim_read_request``;
+- ``remove_read`` (``{"source"}``) when the user removes a read from the
+  alignment or assembly, from the menu on its name; read it with
+  ``read_remove_read_request``.
 
 Coordinates are explained in ``abi_sauce.read_navigation``.
 """
@@ -47,16 +50,23 @@ def render_alignment_viewer(
     on_open_read: Callable[[], None] | None = None,
     on_trim_read: Callable[[], None] | None = None,
     focus: Mapping[str, Any] | None = None,
+    on_remove_read: Callable[[], None] | None = None,
+    remove: Mapping[str, Any] | None = None,
 ) -> None:
     """Mount the alignment viewer for one alignment.
 
     ``focus`` (``{"column", "position", "nonce"}``) selects and centres a column
     once per nonce: the column with that reference position when there is one,
     otherwise the column itself.
+
+    ``remove`` (``{"label", "note", "min_reads"}``) offers "Remove" in the menu
+    on a read's name, with ``on_remove_read`` to do it.
     """
     data = dict(payload)
     if focus is not None:
         data["focus"] = dict(focus)
+    if remove is not None and on_remove_read is not None:
+        data["remove"] = dict(remove)
     _alignment_viewer(
         key=key,
         data=data,
@@ -64,6 +74,7 @@ def render_alignment_viewer(
         height="content",
         on_open_read_change=on_open_read,
         on_trim_read_change=on_trim_read,
+        on_remove_read_change=on_remove_read,
     )
 
 
@@ -86,9 +97,19 @@ def read_trim_read_request(key: str) -> TrimReadRequest | None:
     return parse_trim_read_request(_read_trigger(key, "trim_read"))
 
 
+def read_remove_read_request(key: str) -> str | None:
+    """The file name of the read the user asked to remove, if that caused the rerun."""
+    value = _read_trigger(key, "remove_read")
+    if not isinstance(value, Mapping):
+        return None
+    source = value.get("source")
+    return source if isinstance(source, str) and source else None
+
+
 __all__ = [
     "parse_open_read_request",
     "read_open_read_request",
+    "read_remove_read_request",
     "read_trim_read_request",
     "render_alignment_viewer",
 ]

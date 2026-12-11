@@ -1,19 +1,35 @@
-"""What the alignment viewer's base menu does, for any page that shows it.
+"""What the alignment viewer's menus do, for any page that shows them.
 
 "Open in Sequence Viewer" stores where the read came from (an alignment or an
 assembly) so that the Sequence Viewer can offer a way back; the page then
 switches to the Sequence Viewer on its next run. "Trim before/after this
 base" changes the read's trim like a trim made in the Sequence Viewer, so it
-can be undone there.
+can be undone there. "Remove from alignment/assembly" (the menu on a read's
+name) saves the alignment or assembly without the read, as its Edit dialog
+would, and leaves a notice with Undo.
 """
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from typing import Any
+
 import streamlit as st
 
+from abi_sauce.alignment_planning import engine_for
+from abi_sauce.alignment_state import (
+    read_alignment_session_state,
+    update_alignment_definition,
+)
 from abi_sauce.alignment_viewer_component import (
     read_open_read_request,
+    read_remove_read_request,
     read_trim_read_request,
+)
+from abi_sauce.assembly_planning import engine_for_reads
+from abi_sauce.assembly_state import (
+    read_assembly_session_state,
+    update_assembly_definition,
 )
 from abi_sauce.read_navigation import (
     ViewerPage,
@@ -117,3 +133,197 @@ def apply_trim_read(viewer_key: str, *, notice_key: str) -> None:
 
 
 __all__ = ["apply_open_read", "apply_trim_read"]
+
+
+# ---- removing a read ----------------------------------------------------------------
+
+
+def apply_remove_read(
+    viewer_key: str,
+    *,
+    page: ViewerPage,
+    item_id: str,
+    notice_key: str,
+    labels: Mapping[str, str] | None = None,
+    display_strands: Mapping[str, str] | None = None,
+) -> None:
+    """Save the alignment (or assembly) without the read the user removed.
+
+    The engine follows the count, as in the Edit dialog. An assembly keeps
+    showing the same strand: it reads on the strand of its first read, so when
+    the first read goes and the next one is shown on the other strand, the
+    assembly's reverse-complement setting flips to make up for it.
+    ``display_strands`` is each shown read's strand in the viewer.
+    """
+    source = read_remove_read_request(viewer_key)
+    if source is None:
+        return
+    label = (labels or {}).get(source, source)
+    if page == "alignments":
+        alignment = read_alignment_session_state(st.session_state).alignments_by_id.get(
+            item_id
+        )
+        if alignment is None or source not in alignment.source_filenames:
+            return
+        remaining = tuple(n for n in alignment.source_filenames if n != source)
+        engine = engine_for(
+            len(remaining), with_reference=alignment.engine_kind != "pairwise"
+        )
+        if engine is None:
+            return
+        update_alignment_definition(
+            st.session_state,
+            alignment_id=alignment.alignment_id,
+            name=alignment.name,
+            source_filenames=remaining,
+            engine_kind=engine,
+            assembly_config=alignment.assembly_config,
+            reference_name=alignment.reference_name,
+            reference_text=alignment.reference_text,
+            strand_policy=alignment.strand_policy,
+        )
+        st.session_state[notice_key] = {
+            "page": page,
+            "item_id": item_id,
+            "item_name": alignment.name,
+            "label": label,
+            "previous": list(alignment.source_filenames),
+            "previous_engine": alignment.engine_kind,
+            "remaining": list(remaining),
+        }
+        return
+    assembly = read_assembly_session_state(st.session_state).assemblies_by_id.get(
+        item_id
+    )
+    if assembly is None or source not in assembly.source_filenames:
+        return
+    remaining = tuple(n for n in assembly.source_filenames if n != source)
+    assembly_engine = engine_for_reads(len(remaining))
+    if assembly_engine is None:
+        return
+    reverse_complement = assembly.reverse_complement
+    strands = display_strands or {}
+    first_before = next((n for n in assembly.source_filenames if n in strands), None)
+    first_after = next((n for n in remaining if n in strands), None)
+    if (
+        first_before is not None
+        and first_after is not None
+        and first_before != first_after
+        and strands[first_before] != strands[first_after]
+    ):
+        reverse_complement = not reverse_complement
+    update_assembly_definition(
+        st.session_state,
+        assembly_id=assembly.assembly_id,
+        name=assembly.name,
+        source_filenames=remaining,
+        config=assembly.config,
+        engine_kind=assembly_engine,
+        reverse_complement=reverse_complement,
+    )
+    st.session_state[notice_key] = {
+        "page": page,
+        "item_id": item_id,
+        "item_name": assembly.name,
+        "label": label,
+        "previous": list(assembly.source_filenames),
+        "previous_engine": assembly.engine_kind,
+        "previous_reverse_complement": assembly.reverse_complement,
+        "remaining": list(remaining),
+    }
+
+
+def removal_notice(notice_key: str, item_id: str) -> dict[str, Any] | None:
+    """The last removal from this alignment or assembly, while it still stands.
+
+    A notice goes once the item's reads no longer match what the removal left
+    (an edit since, say).
+    """
+    notice = st.session_state.get(notice_key)
+    if not isinstance(notice, dict) or notice.get("item_id") != item_id:
+        return None
+    sources: tuple[str, ...] | None
+    if notice.get("page") == "alignments":
+        alignment = read_alignment_session_state(st.session_state).alignments_by_id.get(
+            item_id
+        )
+        sources = None if alignment is None else alignment.source_filenames
+    else:
+        assembly = read_assembly_session_state(st.session_state).assemblies_by_id.get(
+            item_id
+        )
+        sources = None if assembly is None else assembly.source_filenames
+    if sources is None or list(sources) != notice.get("remaining"):
+        st.session_state.pop(notice_key, None)
+        return None
+    return notice
+
+
+def undo_remove_read(notice_key: str) -> None:
+    """Put the removed read back, as the alignment or assembly was."""
+    notice = st.session_state.pop(notice_key, None)
+    if not isinstance(notice, dict):
+        return
+    item_id = notice["item_id"]
+    if notice["page"] == "alignments":
+        alignment = read_alignment_session_state(st.session_state).alignments_by_id.get(
+            item_id
+        )
+        if alignment is None:
+            return
+        update_alignment_definition(
+            st.session_state,
+            alignment_id=item_id,
+            name=alignment.name,
+            source_filenames=notice["previous"],
+            engine_kind=notice["previous_engine"],
+            assembly_config=alignment.assembly_config,
+            reference_name=alignment.reference_name,
+            reference_text=alignment.reference_text,
+            strand_policy=alignment.strand_policy,
+        )
+        return
+    assembly = read_assembly_session_state(st.session_state).assemblies_by_id.get(
+        item_id
+    )
+    if assembly is None:
+        return
+    update_assembly_definition(
+        st.session_state,
+        assembly_id=item_id,
+        name=assembly.name,
+        source_filenames=notice["previous"],
+        config=assembly.config,
+        engine_kind=notice["previous_engine"],
+        reverse_complement=notice.get(
+            "previous_reverse_complement", assembly.reverse_complement
+        ),
+    )
+
+
+def render_removal_notice(notice_key: str, item_id: str) -> None:
+    """ "Removed … · Undo", above the viewer, after a read was removed."""
+    notice = removal_notice(notice_key, item_id)
+    if notice is None:
+        return
+    count = len(notice["remaining"])
+    recomputed = (
+        f"the consensus and the calls are recomputed from {count} read"
+        f"{'' if count == 1 else 's'}"
+        if notice["page"] == "alignments"
+        else f"the consensus is rebuilt from {count} reads"
+    )
+    text_col, undo_col = st.columns([9, 1], vertical_alignment="center")
+    with text_col:
+        st.success(
+            f"Removed {notice['label']} from {notice['item_name']}: {recomputed}.",
+            icon=":material/remove_circle_outline:",
+        )
+    with undo_col:
+        st.button(
+            "Undo",
+            key=f"{notice_key}.undo",
+            on_click=undo_remove_read,
+            args=(notice_key,),
+            width="stretch",
+        )

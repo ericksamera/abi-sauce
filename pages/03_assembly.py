@@ -14,7 +14,12 @@ import streamlit as st
 from streamlit.delta_generator import DeltaGenerator
 
 from abi_sauce.alignment_planning import suggest_base_name
-from abi_sauce.alignment_viewer_actions import apply_open_read, apply_trim_read
+from abi_sauce.alignment_viewer_actions import (
+    apply_open_read,
+    apply_remove_read,
+    apply_trim_read,
+    render_removal_notice,
+)
 from abi_sauce.alignment_viewer_component import render_alignment_viewer
 from abi_sauce.assembly_exports import (
     format_assembly_alignment_fasta,
@@ -115,6 +120,7 @@ _REVERSE_COMPLEMENT_KEY_PREFIX = "assembly.reverse_complement"
 _VIEWER_KEY_PREFIX = "assembly.viewer"
 _OPEN_READ_REQUEST_KEY = "assembly.open_read_request"
 _TRIM_NOTICE_KEY = "assembly.trim_notice"
+_REMOVE_NOTICE_KEY = "assembly.remove_notice"
 
 _CONSENSUS_QUALITY_HELP = (
     "Each read votes for its base, or for a gap where it runs through a column "
@@ -561,6 +567,7 @@ def _render_assembly_section(
             if part
         )
     )
+    render_removal_notice(_REMOVE_NOTICE_KEY, definition.assembly_id)
     if use_classic_chart:
         if computed_assembly.flipped:
             st.caption(
@@ -594,6 +601,20 @@ def _render_assembly_section(
         ),
         on_trim_read=partial(apply_trim_read, viewer_key, notice_key=_TRIM_NOTICE_KEY),
         focus=focus,
+        on_remove_read=partial(
+            apply_remove_read,
+            viewer_key,
+            page="assembly",
+            item_id=definition.assembly_id,
+            notice_key=_REMOVE_NOTICE_KEY,
+            labels={row["source"]: row["name"] for row in payload["rows"]},
+            display_strands={row["source"]: row["strand"] for row in payload["rows"]},
+        ),
+        remove={
+            "label": "Remove from assembly",
+            "note": "rebuilds the consensus",
+            "min_reads": 2,
+        },
     )
     if focus is not None:
         clear_alignment_focus(st.session_state)

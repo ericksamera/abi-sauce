@@ -203,6 +203,9 @@ def test_alignments_judge_which_differences_are_worth_a_look() -> None:
     assert definition.assembly_config.disagreement_min_quality == 25
     payload = _component_payload(app, "abi_sauce_alignment_viewer")
     assert payload["judged"] == 25
+    # The menu on a read's name can remove it, down to the last read.
+    assert payload["remove"]["label"] == "Remove from alignment"
+    assert payload["remove"]["min_reads"] == 1
     [weak] = payload["disagreements"]
     assert weak["kind"] == "outvoted"
     assert "Q12, below Q25" in weak["why"]

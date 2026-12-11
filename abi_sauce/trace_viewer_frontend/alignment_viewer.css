@@ -449,3 +449,28 @@
   gap: 6px;
   flex-wrap: nowrap;
 }
+
+/* Showing or hiding reads: what the viewer shows, and the way back. */
+.abi-av-viewbar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin: 0 0 8px;
+  padding: 8px 12px;
+  border-radius: var(--st-base-radius, 0.5rem);
+  background: color-mix(in srgb, #3b82f6 13%, transparent);
+  font-size: 14px;
+}
+
+.abi-av-viewbar[hidden] {
+  display: none;
+}
+
+.abi-av-viewbar-text {
+  flex: 1 1 320px;
+}
+
+.abi-tv-menu-item.abi-av-danger > span:first-child {
+  color: color-mix(in srgb, #dc2626 70%, var(--st-text-color));
+}

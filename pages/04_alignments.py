@@ -29,7 +29,12 @@ from abi_sauce.alignment_state import (
     sync_alignment_session_state,
     update_alignment_definition,
 )
-from abi_sauce.alignment_viewer_actions import apply_open_read, apply_trim_read
+from abi_sauce.alignment_viewer_actions import (
+    apply_open_read,
+    apply_remove_read,
+    apply_trim_read,
+    render_removal_notice,
+)
 from abi_sauce.alignment_viewer_component import render_alignment_viewer
 from abi_sauce.assembly_exports import format_assembly_alignment_fasta
 from abi_sauce.assembly_presenters import (
@@ -99,6 +104,7 @@ _ALIGNMENT_SELECT_WIDGET_KEY = "alignments.selected_alignment_widget"
 _CLASSIC_CHART_KEY = "alignments.classic_chart"
 _OPEN_READ_REQUEST_KEY = "alignments.open_read_request"
 _TRIM_NOTICE_KEY = "alignments.trim_notice"
+_REMOVE_NOTICE_KEY = "alignments.remove_notice"
 _VIEWER_KEY_PREFIX = "alignments.viewer"
 _SELECTED_EVENT_WIDGET_KEY = "alignments.selected_event_widget"
 
@@ -599,6 +605,7 @@ def _render_alignment_section(
             key=_CLASSIC_CHART_KEY,
             help="Show the previous Plotly chart instead of the alignment viewer.",
         )
+    render_removal_notice(_REMOVE_NOTICE_KEY, definition.alignment_id)
     if use_classic_chart:
         render_classic()
         return
@@ -618,6 +625,20 @@ def _render_alignment_section(
         on_open_read=partial(_apply_open_read, viewer_key, definition),
         on_trim_read=partial(_apply_trim_read, viewer_key),
         focus=focus,
+        on_remove_read=partial(
+            apply_remove_read,
+            viewer_key,
+            page="alignments",
+            item_id=definition.alignment_id,
+            notice_key=_REMOVE_NOTICE_KEY,
+            labels={row["source"]: row["name"] for row in payload["rows"]},
+        ),
+        remove={
+            "label": "Remove from alignment",
+            "note": "recomputes the calls",
+            # Joining two reads needs both; a reference alignment one read.
+            "min_reads": 2 if definition.engine_kind == "pairwise" else 1,
+        },
     )
     if focus is not None:
         clear_alignment_focus(st.session_state)
