@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import json
 import random
+import re
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -382,6 +383,53 @@ def test_alignments_page_shows_the_viewer_and_keeps_the_classic_chart() -> None:
     app.toggle(key="alignments.classic_chart").set_value(True).run()
     assert not app.exception
     assert [element for element in app.main if element.type == "plotly_chart"]
+
+
+def test_alignments_header_is_one_row_with_a_summary_and_a_menu() -> None:
+    batch, reference = _alignment_batch()
+    state: dict[str, object] = {}
+    set_active_parsed_batch(state, batch)
+    app = AppTest.from_file(_ALIGNMENTS_PAGE, default_timeout=30)
+    for key, value in state.items():
+        app.session_state[key] = value
+    app.run()
+    create_alignment_definition(
+        app.session_state,
+        name="both",
+        source_filenames=("a.ab1", "b.ab1"),
+        engine_kind="reference_multi",
+        reference_name="ref",
+        reference_text=f">ref\n{reference}",
+    )
+    app.run()
+
+    assert not app.exception
+    # No page title, metrics, "Aligned reads" heading or success banner.
+    assert not app.title
+    assert not app.metric
+    assert not app.subheader
+    assert not app.success
+    summaries = [
+        caption.value for caption in app.caption if " · reference " in caption.value
+    ]
+    assert len(summaries) == 1
+    assert re.fullmatch(
+        rf"2 reads · reference {len(reference):,} bp · consensus [\d,]+ bp · 0 ambiguous",
+        summaries[0],
+    ), summaries
+    downloads = [element.proto.label for element in app.get("download_button")]  # type: ignore[attr-defined]
+    assert downloads == ["Consensus FASTA", "Alignment FASTA"]
+    # The tables that sat under the viewer are tabs of a dialog now.
+    assert not app.dataframe
+    [details] = [button for button in app.button if button.label == "Details…"]
+    details.click().run()
+    assert not app.exception
+    assert [tab.label for tab in app.tabs] == [
+        "Read placement",
+        "Support and variants",
+        "Consensus",
+    ]
+    assert app.dataframe
 
 
 # ---- frames, runs and proteins ----------------------------------------------------

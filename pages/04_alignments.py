@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
@@ -9,6 +9,7 @@ from typing import Literal, Protocol, cast
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
+from streamlit.delta_generator import DeltaGenerator
 
 from abi_sauce.alignment_planning import (
     PLACEMENT_IDENTITY,
@@ -56,13 +57,13 @@ from abi_sauce.reference_alignment_multi_exports import (
     consensus_record_from_reference_multi_result,
     format_reference_multi_alignment_fasta,
 )
-from abi_sauce.reference_alignment_multi_presenters import (
-    format_reference_multi_alignment_block,
-)
 from abi_sauce.reference_alignment_multi_trace_figure import (
     build_reference_multi_alignment_trace_figure,
 )
-from abi_sauce.reference_alignment_presenters import format_alignment_block
+from abi_sauce.reference_alignment_presenters import (
+    covered_span_summary,
+    format_alignment_block,
+)
 from abi_sauce.reference_alignment_trace_figure import (
     build_reference_alignment_trace_figure,
 )
@@ -159,12 +160,6 @@ if isinstance(_open_read, str):
 _trim_notice = st.session_state.pop(_TRIM_NOTICE_KEY, None)
 if isinstance(_trim_notice, str):
     st.toast(_trim_notice, icon=":material/content_cut:")
-
-st.title("Alignments")
-st.caption(
-    "Manage saved pairwise and reference-guided alignment definitions, "
-    "recompute them against the current trimmed batch, and inspect the results."
-)
 
 
 def _engine_label(engine_kind: AlignmentEngineKind) -> str:
@@ -588,23 +583,91 @@ def _apply_trim_read(viewer_key: str) -> None:
     apply_trim_read(viewer_key, notice_key=_TRIM_NOTICE_KEY)
 
 
+@dataclass(frozen=True, slots=True)
+class _Download:
+    label: str
+    data: str
+    file_name: str
+
+
+# A tab of the details dialog: its label and what draws it.
+_DetailsTab = tuple[str, Callable[[], object]]
+
+
+@st.dialog("Details", width="large")
+def _details_dialog(name: str, tabs: Sequence[_DetailsTab]) -> None:
+    """The tables and text that used to sit under the viewer, one tab each."""
+    st.caption(name)
+    for tab, (_label, render) in zip(
+        st.tabs([label for label, _render in tabs]), tabs, strict=True
+    ):
+        with tab:
+            render()
+
+
+def _render_header_tools(
+    header: DeltaGenerator,
+    *,
+    name: str,
+    summary: str | None,
+    downloads: Sequence[_Download] = (),
+    details: Sequence[_DetailsTab] = (),
+) -> bool:
+    """The rest of the header row: a one-line summary, then a ⋯ menu with the
+    downloads, the details dialog and Classic chart. Returns whether Classic
+    chart is on."""
+    with header:
+        # The summary takes the room left in the row (and wraps inside it on a
+        # narrow window), which keeps the ⋯ menu at the row's end.
+        if summary:
+            with st.container(width="stretch"):
+                st.caption(summary)
+        else:
+            st.space("stretch")
+        with st.popover(
+            "",
+            icon=":material/more_vert:",
+            help="Downloads, details and the classic chart",
+        ):
+            for download in downloads:
+                st.download_button(
+                    download.label,
+                    data=download.data,
+                    file_name=download.file_name,
+                    mime="text/plain",
+                    icon=":material/download:",
+                    on_click="ignore",
+                    width="stretch",
+                )
+            open_details = bool(details) and st.button(
+                "Details…",
+                icon=":material/table_view:",
+                help=", ".join(label for label, _render in details),
+                width="stretch",
+            )
+            use_classic_chart = st.toggle(
+                "Classic chart",
+                key=_CLASSIC_CHART_KEY,
+                help="Show the previous Plotly chart instead of the alignment viewer.",
+            )
+    if open_details:
+        _details_dialog(name, details)
+    return use_classic_chart
+
+
+def _plural(count: int, noun: str) -> str:
+    return f"{count:,} {noun}{'' if count == 1 else 's'}"
+
+
 def _render_alignment_section(
     *,
     computed_alignment: ComputedAlignment,
     prepared_batch: PreparedBatch,
     render_classic: Callable[[], None],
+    use_classic_chart: bool,
 ) -> None:
-    """The alignment viewer, or the previous Plotly chart behind a toggle."""
+    """The alignment viewer, or the previous Plotly chart."""
     definition = computed_alignment.definition
-    heading_col, toggle_col = st.columns([6, 1.4], vertical_alignment="bottom")
-    with heading_col:
-        st.subheader("Aligned reads")
-    with toggle_col:
-        use_classic_chart = st.toggle(
-            "Classic chart",
-            key=_CLASSIC_CHART_KEY,
-            help="Show the previous Plotly chart instead of the alignment viewer.",
-        )
     render_removal_notice(_REMOVE_NOTICE_KEY, definition.alignment_id)
     if use_classic_chart:
         render_classic()
@@ -649,6 +712,7 @@ def _render_pairwise_result(
     computed_alignment: ComputedAlignment,
     prepared_batch,
     theme_type: str,
+    header: DeltaGenerator,
 ) -> None:
     computed_assembly = computed_alignment.assembly
     if computed_assembly is None or computed_assembly.result is None:
@@ -660,23 +724,58 @@ def _render_pairwise_result(
         return
 
     result = computed_assembly.result
-    metric_col_1, metric_col_2, metric_col_3, metric_col_4, metric_col_5 = st.columns(5)
-    with metric_col_1:
-        st.metric(
-            "Right orientation",
-            result.chosen_right_orientation.replace("_", "-"),
+    summary_parts = [
+        f"overlap {result.overlap_length:,} bp",
+        f"{result.percent_identity:.1f}% identity",
+        _plural(result.conflict_count, "conflict column"),
+        f"second read {result.chosen_right_orientation.replace('_', '-')}",
+    ]
+    if result.score != float("-inf"):
+        summary_parts.append(f"score {result.score:.1f}")
+
+    conflict_rows = assembly_conflicts_to_rows(result)
+
+    def _render_gapped() -> None:
+        st.code(format_assembly_block(result), wrap_lines=False)
+
+    def _render_conflicts() -> None:
+        if conflict_rows:
+            st.dataframe(conflict_rows, hide_index=True, width="stretch")
+        else:
+            st.caption("No conflict columns were detected in this pairwise result.")
+
+    details: list[_DetailsTab] = [
+        ("Gapped alignment", _render_gapped),
+        ("Conflict columns", _render_conflicts),
+    ]
+    downloads: list[_Download] = []
+    if (
+        computed_assembly.consensus_record is not None
+        and computed_assembly.consensus_record.sequence
+    ):
+        consensus_record = computed_assembly.consensus_record
+        consensus_fasta = to_fasta(consensus_record, line_width=None)
+        filename_stem = _safe_filename_stem(consensus_record.name)
+        downloads = [
+            _Download("Consensus FASTA", consensus_fasta, f"{filename_stem}.fasta"),
+            _Download(
+                "Alignment FASTA",
+                format_assembly_alignment_fasta(
+                    result, consensus_name=consensus_record.name
+                ),
+                f"{filename_stem}.msa.fasta",
+            ),
+        ]
+        details.append(
+            ("Consensus", partial(st.code, consensus_fasta, wrap_lines=True))
         )
-    with metric_col_2:
-        st.metric(
-            "Score",
-            "NA" if result.score == float("-inf") else f"{result.score:.1f}",
-        )
-    with metric_col_3:
-        st.metric("Overlap length", result.overlap_length)
-    with metric_col_4:
-        st.metric("Identity", f"{result.percent_identity:.1f}%")
-    with metric_col_5:
-        st.metric("Conflict columns", result.conflict_count)
+    use_classic_chart = _render_header_tools(
+        header,
+        name=computed_alignment.definition.name,
+        summary=" · ".join(summary_parts),
+        downloads=downloads,
+        details=details,
+    )
 
     def _build_pairwise_figure() -> go.Figure | None:
         assembly_trace_view = build_selected_assembly_trace_view(
@@ -728,46 +827,8 @@ def _render_pairwise_result(
         computed_alignment=computed_alignment,
         prepared_batch=prepared_batch,
         render_classic=_render_classic_pairwise,
+        use_classic_chart=use_classic_chart,
     )
-
-    st.subheader("Gapped alignment")
-    st.code(format_assembly_block(result), wrap_lines=False)
-
-    conflict_rows = assembly_conflicts_to_rows(result)
-    if conflict_rows:
-        st.subheader("Conflict columns")
-        st.dataframe(conflict_rows, hide_index=True, width="stretch")
-    else:
-        st.success("No conflict columns were detected in this pairwise result.")
-
-    if (
-        computed_assembly.consensus_record is not None
-        and computed_assembly.consensus_record.sequence
-    ):
-        consensus_record = computed_assembly.consensus_record
-        consensus_fasta = to_fasta(consensus_record, line_width=None)
-        alignment_fasta = format_assembly_alignment_fasta(
-            result,
-            consensus_name=consensus_record.name,
-        )
-        st.subheader("Consensus FASTA")
-        st.code(consensus_fasta, wrap_lines=True)
-        consensus_col, alignment_col = st.columns(2)
-        filename_stem = _safe_filename_stem(consensus_record.name)
-        with consensus_col:
-            st.download_button(
-                "Download consensus FASTA",
-                data=consensus_fasta,
-                file_name=f"{filename_stem}.fasta",
-                mime="text/plain",
-            )
-        with alignment_col:
-            st.download_button(
-                "Download alignment FASTA",
-                data=alignment_fasta,
-                file_name=f"{filename_stem}.msa.fasta",
-                mime="text/plain",
-            )
 
 
 def _render_reference_single_result(
@@ -775,6 +836,7 @@ def _render_reference_single_result(
     computed_alignment: ComputedAlignment,
     prepared_batch: PreparedBatch,
     theme_type: str,
+    header: DeltaGenerator,
 ) -> None:
     reference_alignment = computed_alignment.reference_alignment
     if reference_alignment is None:
@@ -855,17 +917,23 @@ def _render_reference_single_result(
             config={"scrollZoom": False},
         )
 
+    use_classic_chart = _render_header_tools(
+        header,
+        name=computed_alignment.definition.name,
+        summary=covered_span_summary(alignment_result),
+        downloads=[
+            _Download(
+                "Gapped alignment FASTA",
+                alignment_fasta,
+                f"{filename_stem}.msa.fasta",
+            )
+        ],
+    )
     _render_alignment_section(
         computed_alignment=computed_alignment,
         prepared_batch=prepared_batch,
         render_classic=_render_classic_single,
-    )
-
-    st.download_button(
-        "Download gapped alignment FASTA",
-        data=alignment_fasta,
-        file_name=f"{filename_stem}.msa.fasta",
-        mime="text/plain",
+        use_classic_chart=use_classic_chart,
     )
 
     if debug:
@@ -920,6 +988,7 @@ def _render_reference_multi_result(
     computed_alignment: ComputedAlignment,
     prepared_batch: PreparedBatch,
     theme_type: str,
+    header: DeltaGenerator,
 ) -> None:
     reference_multi_alignment = computed_alignment.reference_multi_alignment
     if reference_multi_alignment is None:
@@ -930,17 +999,63 @@ def _render_reference_multi_result(
         return
 
     result = reference_multi_alignment.result
-    metric_col_1, metric_col_2, metric_col_3, metric_col_4, metric_col_5 = st.columns(5)
-    with metric_col_1:
-        st.metric("Included reads", result.included_member_count)
-    with metric_col_2:
-        st.metric("Excluded reads", result.excluded_member_count)
-    with metric_col_3:
-        st.metric("Reference length", len(result.reference_sequence))
-    with metric_col_4:
-        st.metric("Consensus length", len(result.consensus_sequence))
-    with metric_col_5:
-        st.metric("Ambiguous columns", result.ambiguous_column_count)
+    summary_parts = [_plural(result.included_member_count, "read")]
+    if result.excluded_member_count:
+        summary_parts.append(f"{result.excluded_member_count:,} left out")
+    summary_parts += [
+        f"reference {len(result.reference_sequence):,} bp",
+        f"consensus {len(result.consensus_sequence):,} bp",
+        f"{result.ambiguous_column_count:,} ambiguous",
+    ]
+
+    member_rows = list(reference_multi_alignment.member_rows)
+    column_rows = list(reference_multi_alignment.column_rows)
+
+    def _render_columns() -> None:
+        if column_rows:
+            st.dataframe(column_rows, hide_index=True, width="stretch")
+        else:
+            st.caption(
+                "No non-reference support columns remain after the current filters."
+            )
+
+    details: list[_DetailsTab] = []
+    if member_rows:
+        details.append(
+            (
+                "Read placement",
+                partial(st.dataframe, member_rows, hide_index=True, width="stretch"),
+            )
+        )
+    details.append(("Support and variants", _render_columns))
+    downloads: list[_Download] = []
+    if result.consensus_sequence:
+        consensus_record = consensus_record_from_reference_multi_result(
+            result,
+            name=computed_alignment.definition.name,
+        )
+        consensus_fasta = to_fasta(consensus_record, line_width=None)
+        filename_stem = _safe_filename_stem(consensus_record.name)
+        downloads = [
+            _Download("Consensus FASTA", consensus_fasta, f"{filename_stem}.fasta"),
+            _Download(
+                "Alignment FASTA",
+                format_reference_multi_alignment_fasta(
+                    result, consensus_name=consensus_record.name
+                ),
+                f"{filename_stem}.msa.fasta",
+            ),
+        ]
+        details.append(
+            ("Consensus", partial(st.code, consensus_fasta, wrap_lines=True))
+        )
+    use_classic_chart = _render_header_tools(
+        header,
+        name=computed_alignment.definition.name,
+        summary=" · ".join(summary_parts),
+        downloads=downloads,
+        details=details,
+    )
 
     trace_view = reference_multi_alignment.trace_view
 
@@ -989,56 +1104,8 @@ def _render_reference_multi_result(
         computed_alignment=computed_alignment,
         prepared_batch=prepared_batch,
         render_classic=_render_classic_multi,
+        use_classic_chart=use_classic_chart,
     )
-
-    member_rows = list(reference_multi_alignment.member_rows)
-    if member_rows:
-        st.subheader("Read placement summary")
-        st.dataframe(member_rows, hide_index=True, width="stretch")
-
-    column_rows = list(reference_multi_alignment.column_rows)
-    st.subheader("Support / variant summary")
-    if column_rows:
-        st.dataframe(column_rows, hide_index=True, width="stretch")
-    else:
-        st.success("No non-reference support columns remain after the current filters.")
-
-    if result.consensus_sequence:
-        consensus_record = consensus_record_from_reference_multi_result(
-            result,
-            name=computed_alignment.definition.name,
-        )
-        consensus_fasta = to_fasta(consensus_record, line_width=None)
-        alignment_fasta = format_reference_multi_alignment_fasta(
-            result,
-            consensus_name=consensus_record.name,
-        )
-        st.subheader("Consensus FASTA")
-        st.code(consensus_fasta, wrap_lines=True)
-        consensus_col, alignment_col = st.columns(2)
-        filename_stem = _safe_filename_stem(consensus_record.name)
-        with consensus_col:
-            st.download_button(
-                "Download consensus FASTA",
-                data=consensus_fasta,
-                file_name=f"{filename_stem}.fasta",
-                mime="text/plain",
-            )
-        with alignment_col:
-            st.download_button(
-                "Download alignment FASTA",
-                data=alignment_fasta,
-                file_name=f"{filename_stem}.msa.fasta",
-                mime="text/plain",
-            )
-
-        debug = False
-        if debug:
-            st.subheader("Gapped alignment")
-            st.code(
-                format_reference_multi_alignment_block(result),
-                wrap_lines=False,
-            )
 
 
 def _plan_references() -> list[PlanReference]:
@@ -1718,7 +1785,7 @@ def _delete_alignment_dialog(definition: AlignmentDefinition) -> None:
 
 parsed_batch = get_active_parsed_batch(st.session_state)
 if parsed_batch is None:
-    st.info("Load one or more .ab1 files from the workspace sidebar to begin.")
+    st.info("Add .ab1 files with + on the left to begin.")
     st.stop()
 
 # Plain sequences (FASTA/GenBank) are references, not reads to align: they are
@@ -1797,8 +1864,12 @@ if st.session_state.get(_ALIGNMENT_SELECT_WIDGET_KEY) not in (
     # picker follows it rather than switching back to what it showed before.
     st.session_state.pop(_ALIGNMENT_SELECT_WIDGET_KEY, None)
 
-select_col, new_col, edit_col, delete_col = st.columns([5, 1, 1, 1])
-with select_col:
+# One header row: the picker, New, Edit and Delete, then (from the result) a
+# one-line summary and a ⋯ menu with the downloads, details and Classic chart.
+alignment_header = st.container(
+    horizontal=True, vertical_alignment="center", gap="small"
+)
+with alignment_header:
     selected_alignment_id = cast(
         str,
         st.selectbox(
@@ -1811,34 +1882,36 @@ with select_col:
             ),
             key=_ALIGNMENT_SELECT_WIDGET_KEY,
             on_change=_remember_picked_alignment,
+            label_visibility="collapsed",
+            width=460,
         ),
     )
 set_selected_alignment_id(st.session_state, selected_alignment_id)
 
 selected_definition = alignment_definitions_by_id[selected_alignment_id]
 
-with new_col:
-    if st.button("New", use_container_width=True):
-        _create_alignment_dialog(
-            record_names=record_names, prepared_batch=prepared_batch
-        )
+with alignment_header:
+    new_clicked = st.button("New", icon=":material/add:")
+    edit_clicked = st.button("Edit", icon=":material/edit:")
+    delete_clicked = st.button("Delete", icon=":material/delete:")
 
-with edit_col:
-    if st.button("Edit", use_container_width=True):
-        _edit_alignment_dialog(
-            selected_definition,
-            record_names=record_names,
-            record_annotations_by_name=record_annotations.display_labels_by_record,
-            existing_names=tuple(
-                definition.name
-                for definition in alignment_definitions_by_id.values()
-                if definition.alignment_id != selected_definition.alignment_id
-            ),
-        )
+if new_clicked:
+    _create_alignment_dialog(record_names=record_names, prepared_batch=prepared_batch)
 
-with delete_col:
-    if st.button("Delete", use_container_width=True):
-        _delete_alignment_dialog(selected_definition)
+if edit_clicked:
+    _edit_alignment_dialog(
+        selected_definition,
+        record_names=record_names,
+        record_annotations_by_name=record_annotations.display_labels_by_record,
+        existing_names=tuple(
+            definition.name
+            for definition in alignment_definitions_by_id.values()
+            if definition.alignment_id != selected_definition.alignment_id
+        ),
+    )
+
+if delete_clicked:
+    _delete_alignment_dialog(selected_definition)
 
 # Only the selected alignment is rendered, so only it is computed (and cached).
 selected_computed_alignment = compute_saved_alignment_for_definition(
@@ -1846,16 +1919,13 @@ selected_computed_alignment = compute_saved_alignment_for_definition(
     selected_definition,
 )
 
+# Problems get a banner; an alignment that worked doesn't need one.
 status_message = selected_computed_alignment.status_reason
-if selected_computed_alignment.status == "ok":
-    st.success(
-        "Saved alignment resolved successfully against the current trimmed batch."
-    )
-elif selected_computed_alignment.status == "rejected":
+if selected_computed_alignment.status == "rejected":
     st.warning(status_message or "Saved alignment did not pass the current filters.")
 elif selected_computed_alignment.status == "not_implemented":
     st.info(status_message or "Saved alignment engine is not implemented yet.")
-else:
+elif selected_computed_alignment.status != "ok":
     st.error(status_message or "Saved alignment definition could not be resolved.")
 
 debug = False
@@ -1875,18 +1945,21 @@ if selected_definition.engine_kind == "pairwise":
         computed_alignment=selected_computed_alignment,
         prepared_batch=prepared_batch,
         theme_type=theme_type,
+        header=alignment_header,
     )
 elif selected_definition.engine_kind == "reference_single":
     _render_reference_single_result(
         computed_alignment=selected_computed_alignment,
         prepared_batch=prepared_batch,
         theme_type=theme_type,
+        header=alignment_header,
     )
 elif selected_definition.engine_kind == "reference_multi":
     _render_reference_multi_result(
         computed_alignment=selected_computed_alignment,
         prepared_batch=prepared_batch,
         theme_type=theme_type,
+        header=alignment_header,
     )
 else:
     st.error("Unsupported alignment engine.")

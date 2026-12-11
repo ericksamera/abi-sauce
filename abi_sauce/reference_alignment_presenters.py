@@ -48,7 +48,56 @@ def format_alignment_block(
     return "\n".join(lines).rstrip()
 
 
+def _plural(count: int, noun: str, plural: str | None = None) -> str:
+    return f"{count:,} {noun if count == 1 else (plural or noun + 's')}"
+
+
+def covered_span_summary(result: AlignmentResult) -> str:
+    """One line for a read on a reference, counted only where the read covers it.
+
+    The result's own identity and indel counts include the reference beyond
+    the read's ends (as deletions), which says more about the reference's
+    length than about the read: here the span runs from the first to the last
+    column where both have a base, and gaps inside it are the read's indels.
+    """
+    reference = result.aligned_reference
+    query = result.aligned_query
+    both = [
+        column
+        for column, (ref_base, query_base) in enumerate(zip(reference, query))
+        if ref_base != "-" and query_base != "-"
+    ]
+    strand = result.strand.replace("_", "-")
+    if not both:
+        return f"{strand} · the read doesn't overlap the reference"
+    first, last = both[0], both[-1]
+    overlap = matches = insertions = deletions = 0
+    for ref_base, query_base in zip(
+        reference[first : last + 1], query[first : last + 1]
+    ):
+        if ref_base == "-":
+            insertions += 1
+        elif query_base == "-":
+            deletions += 1
+        else:
+            overlap += 1
+            matches += ref_base.upper() == query_base.upper()
+    span_start = len(reference[:first].replace("-", "")) + 1
+    span_end = len(reference[: last + 1].replace("-", ""))
+    return " · ".join(
+        [
+            strand,
+            f"reference {span_start:,}–{span_end:,}",
+            f"{100 * matches / overlap:.1f}% identity over {overlap:,} bp",
+            _plural(overlap - matches, "mismatch", "mismatches"),
+            _plural(insertions, "insertion"),
+            _plural(deletions, "deletion"),
+        ]
+    )
+
+
 __all__ = [
     "alignment_events_to_rows",
+    "covered_span_summary",
     "format_alignment_block",
 ]
