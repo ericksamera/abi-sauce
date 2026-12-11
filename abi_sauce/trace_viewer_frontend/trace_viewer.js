@@ -17,8 +17,22 @@ const DEFAULT_PREFS = Object.freeze({
   baseColours: true,
   autoScale: true,
   textStyle: "quality",
+  bottom: null,
+  bottomOpen: true,
+  bottomTab: "sequence",
 });
 const TEXT_STYLES = ["plain", "quality", "bases"];
+// The viewer fills the window below its top, so the page itself doesn't scroll
+// (app.py trims Streamlit's padding under the last element to match FILL_GAP).
+// The trace takes the height left over; the bottom pane holds the sequence,
+// the read's details and its flagged bases.
+const FILL_GAP = 12;
+const MIN_FILL_HEIGHT = 520;
+const MIN_TRACE_HEIGHT = 200;
+const MIN_BOTTOM_HEIGHT = 96;
+const DEFAULT_BOTTOM_SHARE = 0.32;
+const BOTTOM_TABS = ["sequence", "details", "flags"];
+const MAX_FLAG_ROWS = 500;
 // Until someone drags the height, the trace takes about half the window.
 const DEFAULT_HEIGHT_SHARE = 0.48;
 const MIN_DEFAULT_HEIGHT = 380;
@@ -168,6 +182,11 @@ function loadPrefs() {
         textStyle: TEXT_STYLES.includes(stored.textStyle)
           ? stored.textStyle
           : DEFAULT_PREFS.textStyle,
+        bottom: Number(stored.bottom) > 0 ? Number(stored.bottom) : null,
+        bottomOpen: stored.bottomOpen !== false,
+        bottomTab: BOTTOM_TABS.includes(stored.bottomTab)
+          ? stored.bottomTab
+          : DEFAULT_PREFS.bottomTab,
       };
     }
   } catch (_error) {
@@ -457,7 +476,7 @@ const TEMPLATE = `
       <canvas class="abi-tv-canvas" tabindex="0" aria-label="Chromatogram trace. Arrow keys move the selection; Shift extends it; right-click a base for trim and copy actions."></canvas>
       <div class="abi-tv-tip" role="status"></div>
       <div class="abi-tv-toast" role="status" hidden></div>
-      <div class="abi-tv-grip" title="Drag down for taller, right for wider. Double-click to reset."></div>
+      <div class="abi-tv-grip" title="Drag right for wider bases. Double-click to reset."></div>
     </div>
     <div class="abi-tv-rail" title="Peak height. Scroll to change, double-click to reset.">
       <button type="button" class="abi-tv-auto" title="Auto-scale: fit peaks to the signal around them, so they stay readable as the read fades. Off: one scale for the whole read.">Auto</button>
@@ -481,24 +500,36 @@ const TEMPLATE = `
     <span class="abi-tv-keep"></span>
     <button type="button" class="abi-tv-btn abi-tv-undo" title="Undo the last trim change (Ctrl/Cmd + Z)">Undo</button>
   </div>
-  <div class="abi-tv-seqhead">
-    <span class="abi-tv-seqtitle">Sequence</span>
-    <span class="abi-tv-seg" role="group" aria-label="Sequence text colouring">
-      <button type="button" data-style="plain" title="One text colour">Plain</button>
-      <button type="button" data-style="quality" title="Underline bases under Q${Q_MID}">Quality</button>
-      <button type="button" data-style="bases" title="Colour every base">Bases</button>
-    </span>
-    <span class="abi-tv-spacer"></span>
-    <button type="button" class="abi-tv-btn abi-tv-copy-kept">Copy kept sequence</button>
-    <button type="button" class="abi-tv-btn abi-tv-copy-fasta">Copy FASTA</button>
-  </div>
-  <div class="abi-tv-seq" aria-label="Called bases"></div>
-  <div class="abi-tv-legend">
-    <span class="abi-tv-legend-mixed"><span class="abi-tv-sample abi-tv-mixed">ACG</span>mixed peak (second peak at least <span class="abi-tv-mixed-pct">35</span>% of the main one)</span>
-    <span class="abi-tv-legend-quality"><span class="abi-tv-sample abi-tv-q-lo">ACG</span>Q under ${Q_LOW}</span>
-    <span class="abi-tv-legend-quality"><span class="abi-tv-sample abi-tv-q-mid">ACG</span>Q ${Q_LOW}–${Q_MID - 1}</span>
-    <span><span class="abi-tv-sample abi-tv-cut">ACGT</span>trimmed</span>
-    <span><span class="abi-tv-sw abi-tv-sw-hatch"></span>removed by quality trimming (fixed trims apply inside it)</span>
+  <div class="abi-tv-divider" role="separator" aria-orientation="horizontal" tabindex="0" aria-label="Resize the bottom pane" title="Drag to resize the bottom pane. Double-click to hide or show it."><i></i></div>
+  <div class="abi-tv-bottom">
+    <div class="abi-tv-tabs" role="tablist" aria-label="About this read">
+      <button type="button" role="tab" class="abi-tv-tab" data-tab="sequence">Sequence</button>
+      <button type="button" role="tab" class="abi-tv-tab" data-tab="details">Read details</button>
+      <button type="button" role="tab" class="abi-tv-tab" data-tab="flags">Flagged bases</button>
+      <span class="abi-tv-spacer"></span>
+      <span class="abi-tv-seqtools">
+        <span class="abi-tv-seg" role="group" aria-label="Sequence text colouring">
+          <button type="button" data-style="plain" title="One text colour">Plain</button>
+          <button type="button" data-style="quality" title="Underline bases under Q${Q_MID}">Quality</button>
+          <button type="button" data-style="bases" title="Colour every base">Bases</button>
+        </span>
+        <button type="button" class="abi-tv-btn abi-tv-copy-kept">Copy kept sequence</button>
+        <button type="button" class="abi-tv-btn abi-tv-copy-fasta">Copy FASTA</button>
+      </span>
+      <button type="button" class="abi-tv-btn abi-tv-collapse" aria-expanded="true"></button>
+    </div>
+    <div class="abi-tv-panel" data-panel="sequence" role="tabpanel">
+      <div class="abi-tv-seq" aria-label="Called bases"></div>
+      <div class="abi-tv-legend">
+        <span class="abi-tv-legend-mixed"><span class="abi-tv-sample abi-tv-mixed">ACG</span>mixed peak (second peak at least <span class="abi-tv-mixed-pct">35</span>% of the main one)</span>
+        <span class="abi-tv-legend-quality"><span class="abi-tv-sample abi-tv-q-lo">ACG</span>Q under ${Q_LOW}</span>
+        <span class="abi-tv-legend-quality"><span class="abi-tv-sample abi-tv-q-mid">ACG</span>Q ${Q_LOW}–${Q_MID - 1}</span>
+        <span><span class="abi-tv-sample abi-tv-cut">ACGT</span>trimmed</span>
+        <span><span class="abi-tv-sw abi-tv-sw-hatch"></span>removed by quality trimming (fixed trims apply inside it)</span>
+      </div>
+    </div>
+    <div class="abi-tv-panel" data-panel="details" role="tabpanel" hidden><dl class="abi-tv-details"></dl></div>
+    <div class="abi-tv-panel" data-panel="flags" role="tabpanel" hidden><div class="abi-tv-flaglist"></div></div>
   </div>
   <div class="abi-tv-menu" role="menu" hidden></div>
   <span class="abi-tv-probe"></span>
@@ -507,7 +538,7 @@ const TEMPLATE = `
 class Viewer {
   constructor(parent) {
     this.root = document.createElement("div");
-    this.root.className = "abi-tv";
+    this.root.className = "abi-tv abi-tv-fill";
     this.root.innerHTML = TEMPLATE;
     parent.appendChild(this.root);
 
@@ -538,6 +569,18 @@ class Viewer {
     this.shortcutsEl = $(".abi-tv-shortcuts");
     this.styleButtons = [...this.root.querySelectorAll(".abi-tv-seg button")];
     this.probe = $(".abi-tv-probe");
+    this.toolbarEl = $(".abi-tv-toolbar");
+    this.overviewRowEl = $(".abi-tv-overview-row");
+    this.statusEl = $(".abi-tv-status");
+    this.dividerEl = $(".abi-tv-divider");
+    this.bottomEl = $(".abi-tv-bottom");
+    this.collapseBtn = $(".abi-tv-collapse");
+    this.tabButtons = [...this.root.querySelectorAll(".abi-tv-tab")];
+    this.flagsTab = $('.abi-tv-tab[data-tab="flags"]');
+    this.panels = [...this.root.querySelectorAll(".abi-tv-panel")];
+    this.seqToolsEl = $(".abi-tv-seqtools");
+    this.detailsEl = $(".abi-tv-details");
+    this.flagListEl = $(".abi-tv-flaglist");
 
     this.read = null;
     this.setTrigger = null;
@@ -548,6 +591,8 @@ class Viewer {
     this.hover = -1;
     this.drag = null;
     this.gripDrag = null;
+    this.dividerDrag = null;
+    this.fillHeight = 0;
     this.overviewDrag = null;
     this.keep = null;
     this.pending = false;
@@ -622,6 +667,7 @@ class Viewer {
       // trim request that Python left unchanged): just drop any pending change.
       if (this.pending) this.resetKeep();
       this.updateStatus();
+      this.fitToWindow();
       this.requestDraw();
       this.applyFocus(data.focus, data.record);
       return;
@@ -656,6 +702,8 @@ class Viewer {
     this.runFind(false);
     this.renderSequence(true);
     this.updateStatus();
+    this.fitToWindow();
+    requestAnimationFrame(() => this.fitToWindow());
     this.requestDraw();
     if (sameRead && announce) this.showToast(announce);
     this.applyFocus(data.focus, data.record);
@@ -737,6 +785,234 @@ class Viewer {
       mixed > 0 &&
       (mixed >= read.qc.mixed_min_count ||
         mixed >= read.qc.mixed_min_fraction * kept);
+    this.renderDetails();
+    this.renderFlagList();
+  }
+
+  // ---- panes ----------------------------------------------------------------
+
+  // Fill the window from the viewer's top down, less FILL_GAP. Below
+  // MIN_FILL_HEIGHT the panes keep their minimums and the page scrolls.
+  fitToWindow() {
+    if (!this.root.isConnected) return;
+    const scroller = this.root.closest('[data-testid="stMain"]');
+    const top =
+      this.root.getBoundingClientRect().top +
+      (scroller ? scroller.scrollTop : window.scrollY);
+    const height = Math.max(
+      MIN_FILL_HEIGHT,
+      Math.floor(window.innerHeight - top - FILL_GAP),
+    );
+    if (height !== this.fillHeight) {
+      this.fillHeight = height;
+      this.root.style.height = `${height}px`;
+    }
+    this.layoutBottom();
+  }
+
+  layoutBottom() {
+    const open = prefs.bottomOpen;
+    this.root.classList.toggle("abi-tv-closed", !open);
+    this.collapseBtn.textContent = open ? "▾" : "▴";
+    this.collapseBtn.setAttribute("aria-expanded", String(open));
+    this.collapseBtn.title = open
+      ? "Hide the bottom pane"
+      : "Show the bottom pane";
+    this.collapseBtn.setAttribute("aria-label", this.collapseBtn.title);
+    if (!open) {
+      this.bottomEl.style.height = "";
+      return;
+    }
+    const outer = (el) => {
+      if (el.hidden) return 0;
+      const style = getComputedStyle(el);
+      return (
+        el.offsetHeight +
+        parseFloat(style.marginTop || "0") +
+        parseFloat(style.marginBottom || "0")
+      );
+    };
+    const total = this.fillHeight || this.root.clientHeight;
+    const others = [
+      this.toolbarEl,
+      this.shortcutsEl,
+      this.overviewRowEl,
+      this.statusEl,
+      this.dividerEl,
+    ].reduce((sum, el) => sum + outer(el), 0);
+    const room = total - others;
+    const wanted = prefs.bottom ?? Math.round(room * DEFAULT_BOTTOM_SHARE);
+    const height = clamp(
+      wanted,
+      MIN_BOTTOM_HEIGHT,
+      Math.max(MIN_BOTTOM_HEIGHT, room - MIN_TRACE_HEIGHT),
+    );
+    this.bottomEl.style.height = `${height}px`;
+  }
+
+  applyTab() {
+    const tab = prefs.bottomTab;
+    for (const button of this.tabButtons) {
+      button.setAttribute("aria-selected", String(button.dataset.tab === tab));
+    }
+    for (const panel of this.panels) panel.hidden = panel.dataset.panel !== tab;
+    this.seqToolsEl.hidden = tab !== "sequence";
+  }
+
+  showTab(tab) {
+    prefs.bottomTab = tab;
+    prefs.bottomOpen = true;
+    savePrefs();
+    this.applyTab();
+    this.layoutBottom();
+    if (tab === "sequence") this.renderSequence(true);
+  }
+
+  renderDetails() {
+    const read = this.read;
+    if (!read) return;
+    const kept = this.keep.end - this.keep.start;
+    let total = 0;
+    let counted = 0;
+    let good = 0;
+    for (let col = 0; col < read.n; col += 1) {
+      const index = read.baseIndex[col];
+      if (index < this.keep.start || index >= this.keep.end) continue;
+      const quality = read.quality[col];
+      if (quality === MISSING_QUALITY) continue;
+      total += quality;
+      counted += 1;
+      if (quality >= 20) good += 1;
+    }
+    const withQuality = read.hasQuality && counted > 0;
+    const trim = read.trim;
+    const rows = [
+      ["Read", read.name],
+      ...(read.record && read.record !== read.name
+        ? [["File", read.record]]
+        : []),
+      [
+        "Shown",
+        read.orientation === "reverse_complement"
+          ? "Reverse-complemented"
+          : "As read",
+      ],
+      ["Read length", `${read.sequenceLength} bp`],
+      [
+        "Kept",
+        kept > 0
+          ? `${this.keep.start + 1}–${this.keep.end} (${kept} bp)`
+          : "Nothing kept",
+      ],
+      [
+        "Trimmed",
+        `${this.keep.start} left, ${read.sequenceLength - this.keep.end} right`,
+      ],
+      [
+        "Quality trimming",
+        trim.quality_trimmed
+          ? `keeps ${trim.quality_start + 1}–${trim.quality_end}`
+          : "removes nothing",
+      ],
+      [
+        "Mean quality, kept",
+        withQuality ? `Q${Math.round(total / counted)}` : "No qualities",
+      ],
+      [
+        "Bases at Q20 or more, kept",
+        withQuality ? `${good} of ${counted}` : "—",
+      ],
+      ["Mixed peaks, kept", String(this.mixedKept)],
+      [
+        "Minimum length",
+        `${trim.min_length} bp${trim.passed_min_length === false ? " · not met" : ""}`,
+      ],
+      [
+        "Checks",
+        read.qc.flags.length
+          ? read.qc.flags.map((flag) => flag.label).join(" · ")
+          : "No flags",
+      ],
+    ];
+    const items = rows.map(([term, value]) => {
+      const item = document.createElement("div");
+      const dt = document.createElement("dt");
+      dt.textContent = term;
+      const dd = document.createElement("dd");
+      dd.textContent = value;
+      item.append(dt, dd);
+      return item;
+    });
+    this.detailsEl.replaceChildren(...items);
+  }
+
+  flagReason(col) {
+    const read = this.read;
+    if (read.mixed[col] === 1) {
+      const second = read.secondBase[col];
+      return second && second !== " "
+        ? `Mixed peak: a second peak (${second}) at ${read.secondRatio[col]}% of the main one`
+        : "Mixed call";
+    }
+    if (read.bases[col] === "N") return "N: no base called";
+    return `Low quality (under Q${Q_LOW})`;
+  }
+
+  renderFlagList() {
+    const read = this.read;
+    if (!read) return;
+    const columns = this.flagCols;
+    this.flagsTab.textContent = `Flagged bases · ${columns.length}`;
+    if (!columns.length) {
+      const empty = document.createElement("p");
+      empty.className = "abi-tv-empty";
+      empty.textContent = "No flagged bases in the kept region.";
+      this.flagListEl.replaceChildren(empty);
+      return;
+    }
+    const table = document.createElement("table");
+    table.className = "abi-tv-flagtable";
+    const head = table.createTHead().insertRow();
+    for (const [label, numeric] of [
+      ["Base", true],
+      ["Call", false],
+      ["Quality", true],
+      ["Why", false],
+    ]) {
+      const th = document.createElement("th");
+      th.textContent = label;
+      if (numeric) th.className = "abi-tv-num";
+      head.appendChild(th);
+    }
+    const body = table.createTBody();
+    for (const col of columns.slice(0, MAX_FLAG_ROWS)) {
+      const row = body.insertRow();
+      row.dataset.col = String(col);
+      const quality = read.quality[col];
+      const cells = [
+        [String(read.baseIndex[col] + 1), true],
+        [read.bases[col], "call"],
+        [
+          quality === MISSING_QUALITY || !read.hasQuality ? "—" : `Q${quality}`,
+          true,
+        ],
+        [this.flagReason(col), false],
+      ];
+      for (const [text, kind] of cells) {
+        const cell = row.insertCell();
+        cell.textContent = text;
+        if (kind === true) cell.className = "abi-tv-num";
+        else if (kind === "call") cell.className = "abi-tv-call";
+      }
+    }
+    const parts = [table];
+    if (columns.length > MAX_FLAG_ROWS) {
+      const more = document.createElement("p");
+      more.className = "abi-tv-empty";
+      more.textContent = `The first ${MAX_FLAG_ROWS} of ${columns.length}; Next flag steps through them all.`;
+      parts.push(more);
+    }
+    this.flagListEl.replaceChildren(...parts);
   }
 
   // ---- theme ------------------------------------------------------------
@@ -788,7 +1064,7 @@ class Viewer {
   // ---- preferences --------------------------------------------------------
 
   applyPrefsToControls() {
-    this.traceEl.style.height = `${prefs.height}px`;
+    this.applyTab();
     // The slider is logarithmic, so 1x sits near the middle of the rail.
     this.gainInput.value = String(Math.log2(prefs.gain));
     this.gainOut.textContent = `${prefs.gain.toFixed(2)}×`;
@@ -2058,17 +2334,11 @@ class Viewer {
     this.listen(this.grip, "pointermove", (event) => {
       const drag = this.gripDrag;
       if (!drag) return;
-      prefs.height = clamp(
-        drag.height + event.clientY - drag.y,
-        MIN_HEIGHT,
-        MAX_HEIGHT,
-      );
       prefs.cellWidth = clamp(
         drag.cellWidth * Math.exp((event.clientX - drag.x) / 150),
         MIN_CELL,
         MAX_CELL,
       );
-      this.traceEl.style.height = `${prefs.height}px`;
       this.scrollX =
         drag.centre * prefs.cellWidth - this.canvas.clientWidth / 2;
       this.requestDraw();
@@ -2077,16 +2347,70 @@ class Viewer {
       const drag = this.gripDrag;
       if (!drag) return;
       this.gripDrag = null;
-      if (prefs.height !== drag.height) prefs.heightChosen = true;
       savePrefs();
     };
     this.listen(this.grip, "pointerup", endGrip);
     this.listen(this.grip, "pointercancel", endGrip);
     this.listen(this.grip, "dblclick", () => {
-      prefs.height = defaultHeight();
-      prefs.heightChosen = false;
-      this.traceEl.style.height = `${prefs.height}px`;
       this.setCellWidth(DEFAULT_PREFS.cellWidth);
+    });
+
+    // Bottom pane: tabs, hide or show, and the divider above it.
+    for (const button of this.tabButtons) {
+      this.listen(button, "click", () => this.showTab(button.dataset.tab));
+    }
+    this.listen(this.collapseBtn, "click", () => {
+      prefs.bottomOpen = !prefs.bottomOpen;
+      savePrefs();
+      this.layoutBottom();
+      if (prefs.bottomOpen && prefs.bottomTab === "sequence")
+        this.renderSequence(true);
+    });
+    this.listen(this.flagListEl, "click", (event) => {
+      const row = event.target.closest("tr[data-col]");
+      if (!row) return;
+      const col = Number(row.dataset.col);
+      this.selectColumns(col, col);
+      this.canvas.focus({ preventScroll: true });
+    });
+    this.listen(this.dividerEl, "mousedown", (event) => event.preventDefault());
+    this.listen(this.dividerEl, "pointerdown", (event) => {
+      if (!prefs.bottomOpen) return;
+      this.dividerDrag = {
+        y: event.clientY,
+        height: this.bottomEl.offsetHeight,
+      };
+      this.dividerEl.setPointerCapture(event.pointerId);
+    });
+    this.listen(this.dividerEl, "pointermove", (event) => {
+      const drag = this.dividerDrag;
+      if (!drag) return;
+      prefs.bottom = drag.height - (event.clientY - drag.y);
+      this.layoutBottom();
+      prefs.bottom = this.bottomEl.offsetHeight;
+    });
+    const endDivider = () => {
+      if (!this.dividerDrag) return;
+      this.dividerDrag = null;
+      savePrefs();
+      if (prefs.bottomTab === "sequence") this.renderSequence(false);
+    };
+    this.listen(this.dividerEl, "pointerup", endDivider);
+    this.listen(this.dividerEl, "pointercancel", endDivider);
+    this.listen(this.dividerEl, "dblclick", () => {
+      prefs.bottomOpen = !prefs.bottomOpen;
+      savePrefs();
+      this.layoutBottom();
+    });
+    this.listen(this.dividerEl, "keydown", (event) => {
+      if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
+      event.preventDefault();
+      if (!prefs.bottomOpen) prefs.bottomOpen = true;
+      const step = event.key === "ArrowUp" ? 24 : -24;
+      prefs.bottom = this.bottomEl.offsetHeight + step;
+      this.layoutBottom();
+      prefs.bottom = this.bottomEl.offsetHeight;
+      savePrefs();
     });
 
     // Peak-height rail.
@@ -2252,9 +2576,7 @@ class Viewer {
     });
 
     this.listen(window, "resize", () => {
-      if (prefs.heightChosen || this.gripDrag) return;
-      prefs.height = defaultHeight();
-      this.traceEl.style.height = `${prefs.height}px`;
+      this.fitToWindow();
       this.requestDraw();
     });
     this.listen(document, "selectionchange", () => this.onSelectionChange());
@@ -2269,6 +2591,7 @@ class Viewer {
     }
 
     this.resizeObserver = new ResizeObserver(() => {
+      this.fitToWindow();
       const width = this.root.clientWidth;
       if (width !== this.lastWidth) {
         this.lastWidth = width;
@@ -2278,12 +2601,16 @@ class Viewer {
     });
     this.resizeObserver.observe(this.traceEl);
     this.resizeObserver.observe(this.root);
+    // Anything above the viewer changing height moves its top.
+    const block = this.root.closest('[data-testid="stMainBlockContainer"]');
+    if (block) this.resizeObserver.observe(block);
   }
 
   toggleShortcuts(show) {
     const open = show ?? this.shortcutsEl.hidden;
     this.shortcutsEl.hidden = !open;
     this.shortcutsBtn.setAttribute("aria-expanded", String(open));
+    this.layoutBottom();
   }
 }
 

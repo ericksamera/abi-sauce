@@ -576,3 +576,234 @@
   pointer-events: none;
   white-space: pre;
 }
+
+/* ---- panes: the viewer fills the window ------------------------------------
+   The root gets its height from JS (window height less its top); the trace
+   takes what the fixed rows and the bottom pane leave. */
+.abi-tv-fill {
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+}
+
+.abi-tv-fill > * {
+  flex: none;
+}
+
+.abi-tv-fill > .abi-tv-trace {
+  flex: 1 1 0;
+  min-height: 120px;
+}
+
+.abi-tv-fill > .abi-tv-menu,
+.abi-tv-fill > .abi-tv-probe {
+  flex: none;
+}
+
+.abi-tv-fill .abi-tv-overview {
+  height: 44px;
+}
+
+.abi-tv-fill .abi-tv-overview-row,
+.abi-tv-fill .abi-tv-status {
+  margin-top: 6px;
+}
+
+.abi-tv-fill .abi-tv-status {
+  padding: 5px 12px;
+}
+
+.abi-tv-fill .abi-tv-grip {
+  cursor: ew-resize;
+}
+
+.abi-tv-divider {
+  height: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: row-resize;
+  touch-action: none;
+  outline: none;
+}
+
+.abi-tv-divider i {
+  display: block;
+  width: 44px;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--st-border-color);
+}
+
+.abi-tv-divider:hover i,
+.abi-tv-divider:focus-visible i {
+  background: var(--st-primary-color);
+}
+
+.abi-tv-closed .abi-tv-divider {
+  cursor: pointer;
+}
+
+.abi-tv-bottom {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  border: 1px solid var(--st-border-color);
+  border-radius: var(--st-base-radius, 0.5rem);
+  overflow: hidden;
+}
+
+.abi-tv-tabs {
+  flex: none;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  min-height: 38px;
+  padding: 0 6px 0 4px;
+  border-bottom: 1px solid var(--st-border-color);
+  background: var(--abi-tv-panel);
+  font-size: 13px;
+}
+
+.abi-tv-closed .abi-tv-tabs {
+  border-bottom: 0;
+}
+
+.abi-tv-tab {
+  font: inherit;
+  font-size: 13.5px;
+  color: inherit;
+  background: transparent;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  padding: 9px 10px 7px;
+  cursor: pointer;
+  opacity: 0.75;
+}
+
+.abi-tv-tab:hover {
+  opacity: 1;
+}
+
+.abi-tv-tab[aria-selected="true"] {
+  opacity: 1;
+  font-weight: 600;
+  border-bottom-color: var(--st-primary-color);
+}
+
+.abi-tv-closed .abi-tv-tab[aria-selected="true"] {
+  border-bottom-color: transparent;
+}
+
+.abi-tv-seqtools {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.abi-tv-closed .abi-tv-seqtools {
+  display: none;
+}
+
+.abi-tv-collapse {
+  width: 30px;
+  padding: 2px 0;
+  justify-content: center;
+}
+
+.abi-tv-panel {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  padding: 6px 12px 10px;
+}
+
+.abi-tv-closed .abi-tv-panel {
+  display: none !important;
+}
+
+.abi-tv-fill .abi-tv-legend {
+  margin-top: 6px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  font-size: 12.5px;
+}
+
+.abi-tv-details {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+  gap: 12px 24px;
+  margin: 4px 0;
+}
+
+.abi-tv-details div {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.abi-tv-details dt {
+  font-size: 12px;
+  font-weight: 600;
+  opacity: 0.7;
+}
+
+.abi-tv-details dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.abi-tv-flagtable {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+
+.abi-tv-flagtable th {
+  position: sticky;
+  top: -6px;
+  text-align: left;
+  font-weight: 600;
+  opacity: 0.85;
+  padding: 5px 10px;
+  border-bottom: 1px solid var(--st-border-color);
+  background: var(--st-background-color);
+}
+
+.abi-tv-flagtable td {
+  padding: 4px 10px;
+  border-bottom: 1px solid
+    color-mix(in srgb, var(--st-border-color) 60%, transparent);
+}
+
+.abi-tv-flagtable tbody tr {
+  cursor: pointer;
+}
+
+.abi-tv-flagtable tbody tr:hover {
+  background: var(--abi-tv-panel);
+}
+
+.abi-tv-flagtable .abi-tv-num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  width: 1%;
+  white-space: nowrap;
+}
+
+.abi-tv-empty {
+  margin: 6px 0;
+  opacity: 0.75;
+}
+
+.abi-tv-flagtable .abi-tv-call {
+  width: 1%;
+  font-family: var(--st-code-font);
+}
+
+.abi-tv-collapse {
+  font-size: 15px;
+}

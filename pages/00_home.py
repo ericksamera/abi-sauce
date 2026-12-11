@@ -262,14 +262,14 @@ st.caption(
 parsed_batch = get_active_parsed_batch(st.session_state)
 if parsed_batch is None:
     st.info(
-        "Use the sidebar to load ABI trace files (.ab1) and FASTA, GenBank or ApE "
+        "Use + on the left to add ABI trace files (.ab1) and FASTA, GenBank or ApE "
         "sequences into the current workspace."
     )
     st.subheader("Suggested workflow")
     st.markdown(
         "\n".join(
             [
-                "1. Load ABI trace files from the sidebar.",
+                "1. Add ABI trace files with + on the left.",
                 "2. Open **Sequence Viewer** to check and trim one trace at a time.",
                 "3. Open **Alignments** or **Assembly** to line reads up against a reference or each other.",
             ]

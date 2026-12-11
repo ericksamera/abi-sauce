@@ -369,7 +369,6 @@ def _render_trim_popover(*, orientation: SequenceOrientation) -> None:
     with st.popover(
         "Modify trimming",
         key="modify_trim",
-        width="stretch",
         icon=":material/discover_tune:",
     ):
         if orientation == "reverse_complement":
@@ -575,11 +574,10 @@ st.session_state[_SAMPLE_SELECTBOX_KEY_NAME] = sample_selectbox_key
 # Filled once the sample is known: the bar for a read opened from an alignment.
 arrival_slot = st.container()
 
-sample_col, previous_col, next_col, position_col = st.columns(
-    [30, 1.4, 1.4, 2.4],
-    vertical_alignment="bottom",
-)
-with sample_col:
+# One header row: the sample picker and, for a trace, its switches and trimming.
+# The viewer below it fills the rest of the window.
+page_header = st.container(horizontal=True, vertical_alignment="center", gap="small")
+with page_header:
     selected_record_name = cast(
         str,
         st.selectbox(
@@ -588,10 +586,12 @@ with sample_col:
             index=record_names.index(selected_record_name),
             format_func=sample_labels.__getitem__,
             key=sample_selectbox_key,
+            label_visibility="collapsed",
+            width=380,
         ),
     )
 selected_record_index = record_names.index(selected_record_name)
-with previous_col:
+with page_header:
     st.button(
         "‹",
         key="sample_viewer.previous_sample",
@@ -599,9 +599,7 @@ with previous_col:
         on_click=_step_selected_sample,
         args=(-1,),
         disabled=selected_record_index <= 0,
-        width="stretch",
     )
-with next_col:
     st.button(
         "›",
         key="sample_viewer.next_sample",
@@ -609,10 +607,8 @@ with next_col:
         on_click=_step_selected_sample,
         args=(1,),
         disabled=selected_record_index >= len(record_names) - 1,
-        width="stretch",
     )
-with position_col:
-    st.caption(f"{selected_record_index + 1} of {len(record_names)}")
+    st.caption(f"{selected_record_index + 1} of {len(record_names)}", width="content")
 set_selected_record_name(st.session_state, selected_record_name)
 record = parsed_records[selected_record_name]
 
@@ -679,11 +675,7 @@ if is_sequence_only(record):
     _render_sequence_record(selected_record_name)
     st.stop()
 
-orientation_col, classic_col, _spacer_col, trim_col = st.columns(
-    [5, 4, 15, 5],
-    vertical_alignment="center",
-)
-with orientation_col:
+with page_header:
     st.toggle(
         "Reverse-complement",
         key=_SAMPLE_ORIENTATION_WIDGET_KEY,
@@ -693,13 +685,12 @@ with orientation_col:
         ),
         on_change=_apply_orientation_toggle,
     )
-with classic_col:
     use_classic_chart = st.toggle(
         "Classic chart",
         key=_SAMPLE_CLASSIC_CHART_KEY,
         help="Show the previous Plotly chart instead of the interactive trace viewer.",
     )
-with trim_col:
+    st.space("stretch")
     _render_trim_popover(orientation=record.orientation)
 
 if not use_classic_chart:

@@ -24,7 +24,6 @@ from abi_sauce.reference_library_state import clear_reference_library_state
 
 _UPLOADER_NONCE_SESSION_KEY = "abi_sauce.uploader_nonce"
 _UPLOADER_KEY_PREFIX = "abi_sauce.active_batch_uploads"
-_SIDEBAR_DOWNLOAD_POPOVER_KEY = "abi_sauce.sidebar.download_popover"
 
 
 st.set_page_config(page_title="ABI Sauce", layout="wide")
@@ -183,24 +182,19 @@ def _build_blast_url() -> str | None:
     )
 
 
-def _render_sidebar_download_popover() -> None:
+@st.dialog("Export sequences", width="small")
+def _export_dialog() -> None:
     prepared_batch = _prepare_active_batch()
     if prepared_batch is None:
+        st.caption("Nothing to export yet.")
         return
-
-    with st.popover(
-        "Export Sequences",
-        key=_SIDEBAR_DOWNLOAD_POPOVER_KEY,
-        width="stretch",
-        icon=":material/download:",
-    ):
-        render_batch_download_controls(
-            prepared_batch=prepared_batch,
-            key_prefix="abi_sauce.sidebar_download",
-            default_filename_stem="abi-sauce-trim",
-            button_label="Export Sequences",
-            compact=True,
-        )
+    render_batch_download_controls(
+        prepared_batch=prepared_batch,
+        key_prefix="abi_sauce.sidebar_download",
+        default_filename_stem="abi-sauce-trim",
+        button_label="Export Sequences",
+        compact=True,
+    )
 
 
 active_parsed_batch = get_active_parsed_batch(st.session_state)
@@ -244,57 +238,62 @@ current_page = st.navigation(
     position="top",
 )
 
-st.sidebar.title(":apple: abi-sauce")
-st.sidebar.caption(
-    "Traces and sequences loaded here are shared across Home, Sequence Viewer, "
-    "Alignments, and Assembly."
+st.logo("🍎", size="large")
+
+# The viewers fill the window down to 12 px above its bottom (FILL_GAP in the
+# viewer's JS), so trim Streamlit's padding under the last element (160 px) to
+# match, and the sides and top with it; 8 px on the left puts the rail's icons
+# under the logo. These are Streamlit's own test ids, not a public API: check
+# this still applies after a Streamlit upgrade.
+st.html(
+    "<style>[data-testid='stMainBlockContainer']"
+    "{padding: 68px 24px 12px 8px}</style>"
 )
 
-load_button_label = "Upload Files" if active_parsed_batch is None else "Upload Files"
-with st.sidebar:
-    col_import, col_reset = st.columns([4, 1], border=False)
-
-    with col_import:
-        if st.button(load_button_label, width="stretch"):
-            _upload_batch_dialog()
-
-    with col_reset:
+is_assembly_page = current_page.title == "Assembly"
+rail_and_page = st.container(horizontal=True, gap="small")
+with rail_and_page:
+    # The session tools: an icon rail beside every page, with tooltips.
+    with st.container(
+        width=44, gap="xsmall", horizontal_alignment="center", key="session_rail"
+    ):
         if st.button(
             "",
-            type="primary",
+            icon=":material/add:",
+            help="Add files",
+            type="tertiary",
+            key="rail_add_files",
+        ):
+            _upload_batch_dialog()
+        if has_loaded_files and not is_assembly_page:
+            if st.button(
+                "",
+                icon=":material/download:",
+                help="Export sequences",
+                type="tertiary",
+                key="rail_export",
+            ):
+                _export_dialog()
+            blast_url = _build_blast_url()
+            if blast_url is not None and len(blast_url) <= 60_000:
+                st.link_button(
+                    "",
+                    blast_url,
+                    icon=":material/travel_explore:",
+                    help="BLAST trimmed sequences",
+                    type="tertiary",
+                )
+        if st.button(
+            "",
+            type="tertiary",
             key="clear_batch",
             icon=":material/delete_sweep:",
-            width="stretch",
+            help="Clear session…",
             disabled=active_parsed_batch is None,
         ):
             _restart_session_dialog()
+    page_area = st.container()
 
-    is_assembly_page = current_page.title == "Assembly"
-    if (
-        active_parsed_batch is not None
-        and active_parsed_batch.parsed_records
-        and not is_assembly_page
-    ):
-        _render_sidebar_download_popover()
-
-        st.divider()
-
-        blast_url = _build_blast_url()
-        if blast_url is None:
-            st.caption(
-                "No trimmed sequences meeting the minimum-length requirement are available for BLAST."
-            )
-        elif len(blast_url) > 60_000:
-            st.caption(
-                "Batch is too large for a reliable BLAST URL; export FASTA and paste/upload it in BLAST instead."
-            )
-        else:
-            st.link_button(
-                "BLAST Trimmed Sequences",
-                blast_url,
-                width="stretch",
-                icon=":material/rocket_launch:",
-            )
-
-show_upload_notices(st.session_state)
-current_page.run()
+with page_area:
+    show_upload_notices(st.session_state)
+    current_page.run()
