@@ -33,14 +33,6 @@ const MIN_BOTTOM_HEIGHT = 96;
 const DEFAULT_BOTTOM_SHARE = 0.32;
 const BOTTOM_TABS = ["sequence", "details", "flags"];
 const MAX_FLAG_ROWS = 500;
-// Until someone drags the height, the trace takes about half the window.
-const DEFAULT_HEIGHT_SHARE = 0.48;
-const MIN_DEFAULT_HEIGHT = 380;
-const MAX_DEFAULT_HEIGHT = 640;
-// Earlier versions stored the old fixed default even if nobody resized.
-const LEGACY_DEFAULT_HEIGHT = 260;
-const MIN_HEIGHT = 140;
-const MAX_HEIGHT = 900;
 // Auto-scale: the 85th-percentile called peak within LOCAL_WINDOW bases on
 // each side fills AUTO_SCALE_FILL of the trace area. Quiet stretches are never
 // magnified more than 1 / LOCAL_FLOOR times the whole-read scale, so noise in
@@ -135,15 +127,6 @@ const COMPLEMENT = {
 
 const clamp = (value, lo, hi) => Math.max(lo, Math.min(hi, value));
 
-function defaultHeight() {
-  const viewport = window.innerHeight || 900;
-  return clamp(
-    Math.round(viewport * DEFAULT_HEIGHT_SHARE),
-    MIN_DEFAULT_HEIGHT,
-    MAX_DEFAULT_HEIGHT,
-  );
-}
-
 const prefs = loadPrefs();
 const viewByRead = new Map();
 // Focus requests already applied (a read opened from an alignment), so that a
@@ -156,17 +139,7 @@ function loadPrefs() {
     const raw = window.localStorage.getItem(PREFS_KEY);
     if (raw) {
       const stored = JSON.parse(raw);
-      const storedHeight = Number(stored.height);
-      const heightChosen =
-        stored.heightChosen === true ||
-        (stored.heightChosen === undefined &&
-          storedHeight > 0 &&
-          storedHeight !== LEGACY_DEFAULT_HEIGHT);
       return {
-        height: heightChosen
-          ? clamp(storedHeight, MIN_HEIGHT, MAX_HEIGHT)
-          : defaultHeight(),
-        heightChosen,
         cellWidth: clamp(
           Number(stored.cellWidth) || DEFAULT_PREFS.cellWidth,
           MIN_CELL,
@@ -192,7 +165,7 @@ function loadPrefs() {
   } catch (_error) {
     // Storage can be unavailable (private mode, sandboxing); defaults are fine.
   }
-  return { ...DEFAULT_PREFS, height: defaultHeight(), heightChosen: false };
+  return { ...DEFAULT_PREFS };
 }
 
 function savePrefs() {
@@ -467,6 +440,7 @@ const TEMPLATE = `
     <input type="search" class="abi-tv-find" placeholder="Find bases, e.g. GAATTC" aria-label="Find bases" spellcheck="false" autocomplete="off">
     <span class="abi-tv-find-count" role="status"></span>
     <label class="abi-tv-ctl"><input type="checkbox" class="abi-tv-basecol">Base colours</label>
+    <label class="abi-tv-ctl abi-tv-orient" title="Show this read as its reverse complement. It is saved with the read, so exports, BLAST and alignments use it too." hidden><input type="checkbox" role="switch" class="abi-tv-switch abi-tv-rc">Reverse-complement</label>
     <span class="abi-tv-spacer"></span>
     <button type="button" class="abi-tv-btn abi-tv-shortcuts-btn" aria-expanded="false">Shortcuts</button>
   </div>
@@ -563,6 +537,8 @@ class Viewer {
     this.gainOut = $(".abi-tv-gain-out");
     this.autoBtn = $(".abi-tv-auto");
     this.baseColInput = $(".abi-tv-basecol");
+    this.orientEl = $(".abi-tv-orient");
+    this.rcInput = $(".abi-tv-rc");
     this.findInput = $(".abi-tv-find");
     this.findCount = $(".abi-tv-find-count");
     this.shortcutsBtn = $(".abi-tv-shortcuts-btn");
@@ -654,6 +630,11 @@ class Viewer {
     this.applyPalette();
     if (!data || !data.bases) return;
     this.ui = data.ui || { can_undo: false, can_redo: false };
+    // The switch shows the read as Python has it, so a request that changed
+    // nothing (or failed) puts it back.
+    this.orientEl.hidden = !this.ui.can_orient;
+    this.rcInput.checked = data.orientation === "reverse_complement";
+    this.rcInput.disabled = false;
 
     const signature = [
       data.record,
@@ -2318,14 +2299,12 @@ class Viewer {
         this.toggleShortcuts(false);
     });
 
-    // Corner grip: taller and wider.
+    // Corner grip: wider or narrower bases.
     this.listen(this.grip, "mousedown", (event) => event.preventDefault());
     this.listen(this.grip, "pointerdown", (event) => {
       event.stopPropagation();
       this.gripDrag = {
         x: event.clientX,
-        y: event.clientY,
-        height: prefs.height,
         cellWidth: prefs.cellWidth,
         centre: (this.scrollX + this.canvas.clientWidth / 2) / prefs.cellWidth,
       };
@@ -2518,6 +2497,15 @@ class Viewer {
       prefs.baseColours = this.baseColInput.checked;
       savePrefs();
       this.requestDraw();
+    });
+    this.listen(this.rcInput, "change", () => {
+      if (!this.setTrigger || !this.read) return;
+      this.rcInput.disabled = true;
+      this.setTrigger("orientation", {
+        record: this.read.record,
+        reverse_complement: this.rcInput.checked,
+        at: Date.now(),
+      });
     });
     for (const button of this.styleButtons) {
       this.listen(button, "click", () => {

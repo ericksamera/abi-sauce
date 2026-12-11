@@ -101,6 +101,33 @@ def parse_navigation_request(value: object) -> int | None:
 
 
 @dataclass(frozen=True, slots=True)
+class OrientationRequest:
+    """The viewer's Reverse-complement switch: show (and keep) a record this way."""
+
+    record: str
+    orientation: SequenceOrientation
+
+
+def parse_orientation_request(value: object) -> OrientationRequest | None:
+    """Validate the component's ``orientation`` trigger.
+
+    Expected: ``{"record": <name>, "reverse_complement": <bool>, ...}``.
+    """
+    if not isinstance(value, dict):
+        return None
+    record = value.get("record")
+    reverse_complement = value.get("reverse_complement")
+    if not isinstance(record, str) or not record:
+        return None
+    if not isinstance(reverse_complement, bool):
+        return None
+    return OrientationRequest(
+        record=record,
+        orientation="reverse_complement" if reverse_complement else "forward",
+    )
+
+
+@dataclass(frozen=True, slots=True)
 class DisplayTrimWindows:
     """Trim windows in display base-index space (half-open ``[start, end)``)."""
 
@@ -330,12 +357,14 @@ def _encode_array(array: np.ndarray) -> dict[str, str]:
 __all__ = [
     "DisplayTrimWindows",
     "MISSING_QUALITY",
+    "OrientationRequest",
     "TRACE_VIEWER_PAYLOAD_VERSION",
     "TrimWindowRequest",
     "build_trace_viewer_payload",
     "display_trim_windows",
     "parse_history_request",
     "parse_navigation_request",
+    "parse_orientation_request",
     "parse_trim_window_request",
     "trim_config_for_display_window",
 ]

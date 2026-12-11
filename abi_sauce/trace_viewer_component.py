@@ -16,9 +16,11 @@ from typing import Any, Final
 import streamlit as st
 
 from abi_sauce.trace_viewer import (
+    OrientationRequest,
     TrimWindowRequest,
     parse_history_request,
     parse_navigation_request,
+    parse_orientation_request,
     parse_trim_window_request,
 )
 
@@ -40,6 +42,7 @@ def render_trace_viewer(
     on_trim: Callable[[], None],
     on_history: Callable[[], None],
     on_navigate: Callable[[], None],
+    on_orientation: Callable[[], None] | None = None,
     can_undo: bool = False,
     can_redo: bool = False,
     focus: Mapping[str, Any] | None = None,
@@ -47,26 +50,36 @@ def render_trace_viewer(
     """Mount the trace viewer.
 
     ``on_trim`` runs when a trim drag or trim menu action ends, ``on_history``
-    on undo/redo and ``on_navigate`` on previous/next sample. Inside them, read
-    the request with ``read_trim_request``, ``read_history_request`` or
-    ``read_navigation_request``. ``focus`` (``{"record", "base", "nonce"}``)
+    on undo/redo, ``on_navigate`` on previous/next sample and ``on_orientation``
+    on the Reverse-complement switch (shown only when it is given). Inside them,
+    read the request with ``read_trim_request``, ``read_history_request``,
+    ``read_navigation_request`` or ``read_orientation_request``. ``focus`` (``{"record", "base", "nonce"}``)
     selects and centres one base of that record, once per nonce; ``base`` is a
     display base index.
     """
     data: dict[str, Any] = {
         **payload,
-        "ui": {"can_undo": can_undo, "can_redo": can_redo},
+        "ui": {
+            "can_undo": can_undo,
+            "can_redo": can_redo,
+            "can_orient": on_orientation is not None,
+        },
     }
     if focus is not None:
         data["focus"] = dict(focus)
+    callbacks: dict[str, Any] = {
+        "on_trim_change": on_trim,
+        "on_history_change": on_history,
+        "on_navigate_change": on_navigate,
+    }
+    if on_orientation is not None:
+        callbacks["on_orientation_change"] = on_orientation
     _trace_viewer(
         key=key,
         data=data,
-        on_trim_change=on_trim,
-        on_history_change=on_history,
-        on_navigate_change=on_navigate,
         width="stretch",
         height="content",
+        **callbacks,
     )
 
 
@@ -89,6 +102,11 @@ def read_navigation_request(key: str) -> int | None:
     return parse_navigation_request(_read_trigger(key, "navigate"))
 
 
+def read_orientation_request(key: str) -> OrientationRequest | None:
+    """Return the Reverse-complement switch's request if it triggered the rerun."""
+    return parse_orientation_request(_read_trigger(key, "orientation"))
+
+
 def read_trim_request(key: str) -> TrimWindowRequest | None:
     """Return the trim change that triggered the current rerun, if any."""
     return parse_trim_window_request(_read_trigger(key, "trim"))
@@ -97,6 +115,7 @@ def read_trim_request(key: str) -> TrimWindowRequest | None:
 __all__ = [
     "read_history_request",
     "read_navigation_request",
+    "read_orientation_request",
     "read_trim_request",
     "render_trace_viewer",
 ]

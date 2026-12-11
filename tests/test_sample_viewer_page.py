@@ -6,6 +6,7 @@ from pathlib import Path
 from streamlit.testing.v1 import AppTest
 
 from abi_sauce.models import SequenceUpload
+from abi_sauce.orientation_state import set_shown_orientation
 from abi_sauce.parsers.sequence_files import parse_sequence_upload
 from abi_sauce.services.batch_parse import parse_uploads
 from abi_sauce.upload_state import set_active_parsed_batch
@@ -51,20 +52,25 @@ def test_sample_viewer_mounts_trace_viewer_by_default() -> None:
     assert (payload["trim"]["keep_start"], payload["trim"]["keep_end"]) == (6, 51)
 
 
-def test_sample_viewer_classic_chart_toggle_restores_plotly() -> None:
+def test_trace_header_has_no_toggles_and_offers_the_viewer_switch() -> None:
     app = _sample_viewer().run()
-    app.toggle(key="sample_viewer.classic_chart").set_value(True).run()
 
     assert not app.exception
-    assert len(_elements_of_type(app, "plotly_chart")) == 1
-    assert not _elements_of_type(app, "bidi_component")
+    # Reverse-complement moved into the viewer's toolbar; Classic chart is gone.
+    assert not app.toggle
+    assert not _elements_of_type(app, "plotly_chart")
+    (component,) = _elements_of_type(app, "bidi_component")
+    payload = json.loads(component.proto.json)  # type: ignore[attr-defined]
+    assert payload["ui"]["can_orient"] is True
 
 
 def test_sample_viewer_payload_follows_reverse_complement() -> None:
-    app = _sample_viewer().run()
-    app.toggle(key="sample_viewer.orientation_is_reverse_complement").set_value(
-        True
-    ).run()
+    app = _sample_viewer()
+    # What the viewer's switch does (through set_shown_orientation).
+    assert set_shown_orientation(
+        app.session_state, record_name="a.ab1", orientation="reverse_complement"
+    )
+    app.run()
 
     assert not app.exception
     (component,) = _elements_of_type(app, "bidi_component")
@@ -85,7 +91,7 @@ def test_sample_viewer_lists_kept_length_in_sample_labels() -> None:
     ]
     (component,) = _elements_of_type(app, "bidi_component")
     payload = json.loads(component.proto.json)  # type: ignore[attr-defined]
-    assert payload["ui"] == {"can_undo": False, "can_redo": False}
+    assert payload["ui"] == {"can_undo": False, "can_redo": False, "can_orient": True}
     assert payload["qc"]["flags"] == []
     assert len(payload["second_base"]) == 60
 

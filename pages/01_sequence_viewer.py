@@ -12,13 +12,10 @@ from functools import partial
 import hashlib
 from typing import Any, cast
 
-import plotly.graph_objects as go
 import streamlit as st
 
 from abi_sauce.alignment_state import set_selected_alignment_id
 from abi_sauce.assembly_state import set_selected_assembly_id
-from abi_sauce.chromatogram_figure import build_chromatogram_column_figure
-from abi_sauce.export import to_fasta
 from abi_sauce.feature_editor import (
     features_changed_here,
     handle_edit_trigger,
@@ -27,14 +24,13 @@ from abi_sauce.feature_editor import (
 )
 from abi_sauce.models import SequenceOrientation, SequenceRecord, is_sequence_only
 from abi_sauce.orientation import (
-    orient_left_right_values,
     orient_trim_config_for_display,
     raw_trim_config_from_display,
 )
+from abi_sauce.orientation_state import set_shown_orientation
 from abi_sauce.read_navigation import (
     ReadArrival,
     clear_read_arrival,
-    keep_arrival_orientation_only,
     read_read_arrival,
     shown_orientation,
     store_alignment_focus,
@@ -46,8 +42,6 @@ from abi_sauce.trim_state import (
     with_record_trim_config,
 )
 from abi_sauce.streamlit_cache import (
-    build_cached_figure,
-    build_chromatogram_cache_key,
     build_chromatogram_views,
     build_trace_viewer_payload_for_record,
     read_qc_by_record,
@@ -70,6 +64,7 @@ from abi_sauce.trace_viewer import trim_config_for_display_window
 from abi_sauce.trace_viewer_component import (
     read_history_request,
     read_navigation_request,
+    read_orientation_request,
     read_trim_request,
     render_trace_viewer,
 )
@@ -83,7 +78,6 @@ from abi_sauce.trim_history import (
 from abi_sauce.trimming import TrimConfig, trim_sequence_record
 from abi_sauce.upload_state import (
     get_active_parsed_batch,
-    update_active_parsed_record,
 )
 from abi_sauce.viewer_state import (
     get_batch_trim_state,
@@ -107,7 +101,6 @@ _SAMPLE_TRIM_FORM_ORIENTATION_KEY = "sample_viewer.trim_form_orientation"
 _SAMPLE_ORIENTATION_WIDGET_KEY = "sample_viewer.orientation_is_reverse_complement"
 _SAMPLE_ORIENTATION_RECORD_NAME_KEY = "sample_viewer.orientation_record_name"
 _SAMPLE_TRACE_VIEWER_KEY = "sample_viewer.trace_viewer"
-_SAMPLE_CLASSIC_CHART_KEY = "sample_viewer.classic_chart"
 _SAMPLE_SEQUENCE_VIEWER_KEY = "sample_viewer.sequence_viewer"
 _SAMPLE_FEATURES_DIALOG_VIEWER_KEY = "sample_viewer.features_dialog_viewer"
 _SAMPLE_FEATURE_SELECTION_KEY = "sample_viewer.feature_selection"
@@ -292,30 +285,31 @@ def _apply_trace_viewer_navigation() -> None:
 
 
 def _apply_orientation_toggle() -> None:
-    parsed_batch = get_active_parsed_batch(st.session_state)
+    """The Reverse-complement toggle of a plain sequence (FASTA, GenBank, ApE)."""
     selected_record_name = get_selected_record_name(st.session_state)
-    if parsed_batch is None or selected_record_name is None:
+    if selected_record_name is None:
         return
-
-    record = parsed_batch.parsed_records.get(selected_record_name)
-    if record is None:
-        return
-    # A read opened from an alignment may be shown the other way round; the
-    # switch then says how to show it from now on.
-    keep_arrival_orientation_only(st.session_state)
-
-    next_orientation: SequenceOrientation = (
-        "reverse_complement"
-        if bool(st.session_state.get(_SAMPLE_ORIENTATION_WIDGET_KEY))
-        else "forward"
-    )
-    if record.orientation == next_orientation:
-        return
-
-    update_active_parsed_record(
+    set_shown_orientation(
         st.session_state,
-        source_filename=selected_record_name,
-        record=replace(record, orientation=next_orientation),
+        record_name=selected_record_name,
+        orientation=(
+            "reverse_complement"
+            if bool(st.session_state.get(_SAMPLE_ORIENTATION_WIDGET_KEY))
+            else "forward"
+        ),
+    )
+
+
+def _apply_trace_viewer_orientation() -> None:
+    """The Reverse-complement switch in the trace viewer's toolbar."""
+    request = read_orientation_request(_SAMPLE_TRACE_VIEWER_KEY)
+    selected_record_name = get_selected_record_name(st.session_state)
+    if request is None or request.record != selected_record_name:
+        return
+    set_shown_orientation(
+        st.session_state,
+        record_name=selected_record_name,
+        orientation=request.orientation,
     )
 
 
@@ -665,111 +659,42 @@ effective_trim_config = resolve_active_trim_config(
     trim_state,
     selected_record_name=selected_record_name,
 )
-display_bases_removed_left, display_bases_removed_right = orient_left_right_values(
-    trim_result.bases_removed_left,
-    trim_result.bases_removed_right,
-    record.orientation,
-)
-
 if is_sequence_only(record):
     _render_sequence_record(selected_record_name)
     st.stop()
 
+# Reverse-complement is in the viewer's toolbar (beside Base colours); the
+# classic Plotly chart is gone from this page for now.
 with page_header:
-    st.toggle(
-        "Reverse-complement",
-        key=_SAMPLE_ORIENTATION_WIDGET_KEY,
-        help=(
-            "Persist this sample in reverse-complement orientation for "
-            "sequence preview, export output, and chromatogram display."
-        ),
-        on_change=_apply_orientation_toggle,
-    )
-    use_classic_chart = st.toggle(
-        "Classic chart",
-        key=_SAMPLE_CLASSIC_CHART_KEY,
-        help="Show the previous Plotly chart instead of the interactive trace viewer.",
-    )
     st.space("stretch")
     _render_trim_popover(orientation=record.orientation)
 
-if not use_classic_chart:
-    # The payload depends only on the record and its trim; it is cached, and the
-    # browser handles zoom, resize, selection, search and colouring without reruns.
-    trace_viewer_payload, trace_viewer_failure_reason = (
-        build_trace_viewer_payload_for_record(
-            record,
-            trim_result,
-            record_name=selected_record_name,
-            min_length=effective_trim_config.min_length,
-        )
+# The payload depends only on the record and its trim; it is cached, and the
+# browser handles zoom, resize, selection, search and colouring without reruns.
+trace_viewer_payload, trace_viewer_failure_reason = (
+    build_trace_viewer_payload_for_record(
+        record,
+        trim_result,
+        record_name=selected_record_name,
+        min_length=effective_trim_config.min_length,
     )
-    if trace_viewer_payload is None:
-        st.warning("Selected record does not have enough trace data to render a chart.")
-        st.write({"render_failure_reason": trace_viewer_failure_reason})
-    else:
-        render_trace_viewer(
-            trace_viewer_payload,
-            key=_SAMPLE_TRACE_VIEWER_KEY,
-            on_trim=_apply_trace_viewer_trim,
-            on_history=_apply_trace_viewer_history,
-            on_navigate=_apply_trace_viewer_navigation,
-            can_undo=can_undo(st.session_state, trim_state),
-            can_redo=can_redo(st.session_state, trim_state),
-            focus=trace_focus,
-        )
+)
+if trace_viewer_payload is None:
+    st.warning("Selected record does not have enough trace data to render a chart.")
+    st.write({"render_failure_reason": trace_viewer_failure_reason})
 else:
-    # Views and figure depend only on the record, its trim and the theme; cache them
-    # so clicks elsewhere on the page do not resample every base of the trace again.
-    _raw_view, column_chromatogram_view = build_chromatogram_views(record, trim_result)
-    if not column_chromatogram_view.is_renderable:
-        st.warning("Selected record does not have enough trace data to render a chart.")
-        st.write(
-            {
-                "render_failure_reason": column_chromatogram_view.render_failure_reason,
-            }
-        )
-    else:
-        theme_type = str(getattr(getattr(st.context, "theme", None), "type", "light"))
+    render_trace_viewer(
+        trace_viewer_payload,
+        key=_SAMPLE_TRACE_VIEWER_KEY,
+        on_trim=_apply_trace_viewer_trim,
+        on_history=_apply_trace_viewer_history,
+        on_navigate=_apply_trace_viewer_navigation,
+        on_orientation=_apply_trace_viewer_orientation,
+        can_undo=can_undo(st.session_state, trim_state),
+        can_redo=can_redo(st.session_state, trim_state),
+        focus=trace_focus,
+    )
 
-        def _build_sample_figure() -> go.Figure:
-            sample_figure = build_chromatogram_column_figure(
-                column_chromatogram_view,
-                theme_type=theme_type,
-            )
-            sample_figure.update_layout(
-                height=500,
-                margin={"l": 24, "r": 24, "t": 24, "b": 24},
-            )
-            return sample_figure
-
-        figure = build_cached_figure(
-            figure_key=(
-                "chromatogram_columns",
-                build_chromatogram_cache_key(record, trim_result),
-                theme_type,
-            ),
-            build=_build_sample_figure,
-        )
-        st.plotly_chart(
-            figure,
-            width="stretch",
-            config={"scrollZoom": False},
-        )
-
-    # The interactive viewer shows these in its own status bar and copy buttons.
-    metric_col_1, metric_col_2, metric_col_3, metric_col_4 = st.columns(4)
-    with metric_col_1:
-        st.metric("Original length", trim_result.original_length)
-    with metric_col_2:
-        st.metric("Trimmed length", trim_result.trimmed_length)
-    with metric_col_3:
-        st.metric("Bases removed left", display_bases_removed_left)
-    with metric_col_4:
-        st.metric("Bases removed right", display_bases_removed_right)
-
-    trimmed_fasta = to_fasta(trim_result.record, line_width=None)
-    st.code(trimmed_fasta, wrap_lines=True)
 
 debug = False
 if debug:
