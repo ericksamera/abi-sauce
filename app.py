@@ -205,18 +205,25 @@ def _render_sidebar_download_popover() -> None:
 
 active_parsed_batch = get_active_parsed_batch(st.session_state)
 
+has_loaded_files = active_parsed_batch is not None and bool(
+    active_parsed_batch.parsed_records
+)
 pages = [
     st.Page("pages/00_home.py", title="Home", icon=":material/home:"),
-    # One viewer for traces and plain sequences. Always listed: with nothing
-    # loaded it has its own file picker.
+    # One viewer for traces and plain sequences. Its tab shows once files are
+    # loaded. Until then it stays registered but hidden, so a reload or a saved
+    # link to it opens its own file picker instead of "Page not found".
     st.Page(
         "pages/01_sequence_viewer.py",
         title="Sequence Viewer",
         icon=":material/genetics:",
+        visibility="visible" if has_loaded_files else "hidden",
     ),
 ]
 
-if active_parsed_batch is not None and active_parsed_batch.parsed_records:
+# Alignments and Assembly need loaded files, so they are listed only then.
+# With every other page hidden, Streamlit shows no page tabs at all.
+if has_loaded_files:
     pages.extend(
         [
             st.Page(

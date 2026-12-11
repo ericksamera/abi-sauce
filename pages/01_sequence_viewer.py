@@ -7,7 +7,6 @@ sequence, with its features (and, for a circular record, its map) in a dialog.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 from dataclasses import replace
 from functools import partial
 import hashlib
@@ -55,7 +54,6 @@ from abi_sauce.streamlit_cache import (
     prepare_batch_for_trim_state,
 )
 from abi_sauce.read_qc import format_sample_label
-from abi_sauce.parsers.sequence_files import SEQUENCE_FILE_SUFFIXES
 from abi_sauce.sequence_viewer import (
     build_sequence_viewer_payload,
     feature_selection_for,
@@ -68,7 +66,6 @@ from abi_sauce.sequence_viewer_component import (
     read_feature_request,
     render_sequence_viewer,
 )
-from abi_sauce.services.batch_parse import TRACE_FILE_SUFFIXES, UploadedFileLike
 from abi_sauce.trace_viewer import trim_config_for_display_window
 from abi_sauce.trace_viewer_component import (
     read_history_request,
@@ -84,9 +81,7 @@ from abi_sauce.trim_history import (
     undo_trim_change,
 )
 from abi_sauce.trimming import TrimConfig, trim_sequence_record
-from abi_sauce.upload_notices import queue_upload_notices
 from abi_sauce.upload_state import (
-    add_uploaded_files_to_active_batch,
     get_active_parsed_batch,
     update_active_parsed_record,
 )
@@ -116,8 +111,13 @@ _SAMPLE_CLASSIC_CHART_KEY = "sample_viewer.classic_chart"
 _SAMPLE_SEQUENCE_VIEWER_KEY = "sample_viewer.sequence_viewer"
 _SAMPLE_FEATURES_DIALOG_VIEWER_KEY = "sample_viewer.features_dialog_viewer"
 _SAMPLE_FEATURE_SELECTION_KEY = "sample_viewer.feature_selection"
-_SAMPLE_UPLOADER_NONCE_KEY = "sample_viewer.uploader_nonce"
-_SAMPLE_UPLOADER_KEY_PREFIX = "sample_viewer.uploader"
+
+# The page is hidden until files are loaded (app.py), but a reload or a saved link
+# can still land here with nothing to show. Go Home, where files are added, before
+# this page collapses the sidebar.
+_loaded_batch = get_active_parsed_batch(st.session_state)
+if _loaded_batch is None or not _loaded_batch.parsed_records:
+    st.switch_page("pages/00_home.py")
 
 # The viewer wants the full window width, so the workspace sidebar starts collapsed
 # here; the arrow at the top left opens it.
@@ -424,38 +424,6 @@ def _render_trim_popover(*, orientation: SequenceOrientation) -> None:
         )
 
 
-def _add_files_from_page(uploaded_files: Sequence[UploadedFileLike]) -> None:
-    """Add files picked on this page to the session batch and show the first one."""
-    outcome = add_uploaded_files_to_active_batch(st.session_state, uploaded_files)
-    queue_upload_notices(st.session_state, outcome)
-    if outcome.added_record_names:
-        set_selected_record_name(st.session_state, outcome.added_record_names[0])
-    # A fresh widget key empties the picker.
-    st.session_state[_SAMPLE_UPLOADER_NONCE_KEY] = (
-        int(st.session_state.get(_SAMPLE_UPLOADER_NONCE_KEY, 0)) + 1
-    )
-
-
-def _render_empty_state() -> None:
-    st.subheader("Sequence Viewer")
-    st.markdown(
-        "Open ABI traces (.ab1) to check and trim them, or FASTA, GenBank and ApE "
-        "files to see their features and annotated sequence. Files opened here "
-        "join the session, like those loaded from the sidebar."
-    )
-    nonce = int(st.session_state.get(_SAMPLE_UPLOADER_NONCE_KEY, 0))
-    uploaded_files = st.file_uploader(
-        "Choose trace or sequence files",
-        type=[*TRACE_FILE_SUFFIXES, *SEQUENCE_FILE_SUFFIXES],
-        accept_multiple_files=True,
-        key=f"{_SAMPLE_UPLOADER_KEY_PREFIX}.{nonce}",
-    )
-    if uploaded_files:
-        with st.spinner("Reading files..."):
-            _add_files_from_page(uploaded_files)
-        st.rerun()
-
-
 def _apply_feature_pick(record_name: str) -> None:
     feature_id = read_feature_request(_SAMPLE_FEATURES_DIALOG_VIEWER_KEY)
     if feature_id is None:
@@ -560,18 +528,9 @@ def _render_sequence_record(record_name: str) -> None:
         )
 
 
-parsed_batch = get_active_parsed_batch(st.session_state)
-if parsed_batch is None:
-    _render_empty_state()
-    st.stop()
-
+parsed_batch = _loaded_batch
 parsed_records = parsed_batch.parsed_records
 parse_errors = parsed_batch.parse_errors
-
-
-if not parsed_records:
-    st.error("No files could be parsed from this batch.")
-    st.stop()
 
 viewer_state = sync_viewer_session_state(
     st.session_state,

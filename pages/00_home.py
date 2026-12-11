@@ -279,10 +279,9 @@ if parsed_batch is None:
         "Only have a sequence? FASTA, GenBank and ApE files open in the "
         "**Sequence Viewer** too, with their features and annotated sequence."
     )
-    st.page_link(
-        "pages/01_sequence_viewer.py",
-        label="Open the Sequence Viewer",
-        icon=":material/genetics:",
+    st.caption(
+        "The Sequence Viewer, Alignments and Assembly pages appear at the top "
+        "once files are loaded."
     )
 
     demo_available = can_load_demo_sample()

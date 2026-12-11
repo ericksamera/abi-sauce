@@ -43,6 +43,8 @@ const WHOLE = Object.freeze({
   pad: 10,
 });
 const OVERVIEW_HEIGHT = 46;
+// The ⋯ at the end of a read's name, which opens its menu: this wide.
+const MENU_DOTS = 22;
 const LOW_QUALITY_DEFAULT = 20;
 
 const LIGHT_TRACE = {
@@ -348,7 +350,7 @@ class AlignmentViewer {
     this.canvas = $(".abi-av-canvas");
     this.canvas.setAttribute(
       "aria-label",
-      "Alignment: click a column for its details, drag to move, arrow keys to step, Shift+F10 for the base menu",
+      "Alignment: click a base to pick its read and column, drag to move, left and right arrows for columns, up and down for reads, Escape to clear, Shift+F10 for the base menu",
     );
     this.ctx = this.canvas.getContext("2d");
     this.counterEl = $(".abi-av-counter");
@@ -406,6 +408,11 @@ class AlignmentViewer {
     this.frame = 0;
     this.listeners = [];
     this.drag = null;
+    // Which read you're on: the one pointed at, the one picked, and a sample
+    // pointed at in Alleles by sample.
+    this.hoverRow = null;
+    this.selectedRow = null;
+    this.hoverSample = null;
 
     this.showTraces.checked = prefs.traces;
     this.showTranslation.checked = prefs.translation;
@@ -449,6 +456,11 @@ class AlignmentViewer {
         this.positions[centre] ?? this.neighbourPosition(centre, -1),
       selectedPosition:
         this.selected === null ? null : this.positions[this.selected],
+      // The picked read, by file: rows can come back in another order.
+      selectedSource:
+        this.selectedRow === null
+          ? null
+          : (this.rows[this.selectedRow]?.source ?? null),
     });
   }
 
@@ -611,6 +623,14 @@ class AlignmentViewer {
       this.selected = null;
       this.offset = data.covered ? data.covered[0] : 0;
     }
+    const pickedSource = saved?.selectedSource ?? null;
+    const picked =
+      pickedSource === null
+        ? -1
+        : this.rows.findIndex((row) => row.source === pickedSource);
+    this.selectedRow = picked >= 0 && this.isShown(picked) ? picked : null;
+    this.hoverRow = null;
+    this.hoverSample = null;
     this.closeMenu();
     this.renderTable();
     this.renderMatrix();
@@ -731,6 +751,18 @@ class AlignmentViewer {
       weak: dark ? "rgba(234, 179, 8, 0.24)" : "rgba(202, 138, 4, 0.18)",
       trimmed: dark ? "rgba(14, 17, 23, 0.62)" : "rgba(255, 255, 255, 0.64)",
       keptEdge: dark ? "#fbbf24" : "#d97706",
+      // Which read you're on.
+      accent: dark ? "#60a5fa" : "#2563eb",
+      accentSoft: dark ? "rgba(96, 165, 250, 0.45)" : "rgba(37, 99, 235, 0.4)",
+      pickedBand: dark
+        ? "rgba(96, 165, 250, 0.11)"
+        : "rgba(37, 99, 235, 0.085)",
+      pickedHover: dark
+        ? "rgba(96, 165, 250, 0.15)"
+        : "rgba(37, 99, 235, 0.12)",
+      hoverBand: alpha(dark ? 0.05 : 0.045),
+      mateBand: alpha(0.022),
+      hoverBar: alpha(0.32),
       font: getComputedStyle(this.root).fontFamily,
       codeFont,
     };
@@ -881,6 +913,7 @@ class AlignmentViewer {
         this.draw();
         this.drawOverview();
       }
+      this.markMatrixRows();
       this.updateCounter();
     });
   }
@@ -926,6 +959,8 @@ class AlignmentViewer {
     ctx.beginPath();
     ctx.rect(GUTTER, 0, width - GUTTER, tops.height);
     ctx.clip();
+
+    this.drawLaneBands(ctx, tops, GUTTER, width, false);
 
     // Current disagreement and selected column bands.
     const current = this.disagreements[this.current];
@@ -1058,9 +1093,237 @@ class AlignmentViewer {
       );
     });
     this.drawTrimmedEnds(ctx, tops.consensus, tops.height, first, last);
+    this.drawCrossing(ctx, tops);
     ctx.restore();
 
     this.drawGutter(ctx, tops);
+  }
+
+  // ---- which read you're on ------------------------------------------------
+
+  // "picked", "hover", "mate" (another read of the picked or pointed-at
+  // read's sample, when there are several samples) or null.
+  laneRole(index) {
+    if (!this.isShown(index)) return null;
+    if (index === this.selectedRow) return "picked";
+    if (
+      index === this.hoverRow ||
+      (this.hoverSample !== null &&
+        this.sampleOfRow[index] === this.hoverSample)
+    )
+      return "hover";
+    if (this.samples.length > 1)
+      for (const other of [this.selectedRow, this.hoverRow])
+        if (
+          other !== null &&
+          other !== index &&
+          this.sampleOfRow[other] === this.sampleOfRow[index]
+        )
+          return "mate";
+    return null;
+  }
+
+  // A read's lane, top to bottom, half of each gap included so lanes meet.
+  laneBox(tops, index, whole) {
+    const top = tops.rows[index];
+    if (whole) return [top, top + WHOLE.read];
+    const next = this.nextTop(tops, index) ?? tops.height - ROW.pad;
+    return [top + ROW.gap / 2, next + ROW.gap / 2];
+  }
+
+  laneFill(role, index) {
+    const p = this.palette;
+    if (role === "picked")
+      return index === this.hoverRow ? p.pickedHover : p.pickedBand;
+    if (role === "hover") return p.hoverBand;
+    if (role === "mate") return p.mateBand;
+    return null;
+  }
+
+  drawLaneBands(ctx, tops, x0, x1, whole) {
+    this.rows.forEach((_row, index) => {
+      const fill = this.laneFill(this.laneRole(index), index);
+      if (!fill) return;
+      const [top, bottom] = this.laneBox(tops, index, whole);
+      ctx.fillStyle = fill;
+      ctx.fillRect(x0, top, x1 - x0, bottom - top);
+    });
+  }
+
+  // The gutter's side of a lane: the same tint, a bar at the edge, and ⋯ for
+  // the read's menu on the one pointed at or picked.
+  drawLaneGutter(ctx, tops, whole) {
+    const p = this.palette;
+    this.rows.forEach((_row, index) => {
+      const role = this.laneRole(index);
+      if (!role) return;
+      const [top, bottom] = this.laneBox(tops, index, whole);
+      const fill = this.laneFill(role, index);
+      ctx.fillStyle = fill;
+      ctx.fillRect(0, top, GUTTER - 1, bottom - top);
+      ctx.fillStyle =
+        role === "picked"
+          ? p.accent
+          : role === "hover"
+            ? p.hoverBar
+            : p.accentSoft;
+      ctx.fillRect(0, top, 3, bottom - top);
+      if ((role === "picked" || index === this.hoverRow) && this.setTrigger) {
+        ctx.font = `700 14px ${p.font}`;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillStyle = p.muted;
+        ctx.fillText("⋯", GUTTER - MENU_DOTS / 2, (top + bottom) / 2);
+        ctx.textAlign = "left";
+      }
+    });
+  }
+
+  // The picked read's base in the picked column, outlined.
+  drawCrossing(ctx, tops) {
+    const index = this.selectedRow;
+    const column = this.selected;
+    if (index === null || column === null || !this.isShown(index)) return;
+    if (this.rows[index].bases[column] === " ") return;
+    const top =
+      tops.rows[index] +
+      ROW.gap +
+      tops.strip +
+      (this.showTraceFor() ? ROW.trace : 0);
+    const cw = this.colWidth();
+    ctx.strokeStyle = this.palette.accent;
+    ctx.lineWidth = 2;
+    ctx.strokeRect(this.x(column) + 1, top + 1, cw - 2, ROW.bases - 2);
+    ctx.lineWidth = 1;
+  }
+
+  // The shown read under a point on the canvas (its lane, or its name).
+  rowAtY(clientY) {
+    const box = this.canvas.getBoundingClientRect();
+    const y = clientY - box.top;
+    const whole = prefs.zoom === "whole";
+    const tops = whole ? this.wholeLayout() : this.layout();
+    const index = tops.rows.findIndex(
+      (top, i) =>
+        this.isShown(i) &&
+        y >= top &&
+        y < (whole ? top + WHOLE.read : (this.nextTop(tops, i) ?? tops.height)),
+    );
+    return index >= 0 ? index : null;
+  }
+
+  hoverAt(clientX, clientY) {
+    const row = this.rowAtY(clientY);
+    const box = this.canvas.getBoundingClientRect();
+    // A read's name is a button: it picks the read (its ⋯ opens the menu).
+    this.canvas.style.cursor =
+      row !== null && clientX - box.left < GUTTER ? "pointer" : "";
+    if (row === this.hoverRow) return;
+    this.hoverRow = row;
+    this.requestDraw();
+  }
+
+  selectRow(index, reveal = false) {
+    this.selectedRow = index !== null && this.isShown(index) ? index : null;
+    this.updateStatus();
+    this.requestDraw();
+    if (reveal && this.selectedRow !== null) this.revealRow(this.selectedRow);
+  }
+
+  // Up and down: the previous or next shown read.
+  stepRow(direction) {
+    const shown = this.rows
+      .map((_row, index) => index)
+      .filter((index) => this.isShown(index));
+    if (!shown.length) return;
+    const at = shown.indexOf(this.selectedRow);
+    const next =
+      at < 0
+        ? shown[direction > 0 ? 0 : shown.length - 1]
+        : shown[clamp(at + direction, 0, shown.length - 1)];
+    this.selectRow(next, true);
+  }
+
+  // Scroll the page just enough to show a read's lane.
+  revealRow(index) {
+    const whole = prefs.zoom === "whole";
+    const tops = whole ? this.wholeLayout() : this.layout();
+    const [top, bottom] = this.laneBox(tops, index, whole);
+    const box = this.canvas.getBoundingClientRect();
+    let scroller = null;
+    for (let node = this.root.parentElement; node; node = node.parentElement) {
+      const overflow = getComputedStyle(node).overflowY;
+      if (
+        (overflow === "auto" || overflow === "scroll") &&
+        node.scrollHeight > node.clientHeight
+      ) {
+        scroller = node;
+        break;
+      }
+    }
+    const view = scroller
+      ? scroller.getBoundingClientRect()
+      : { top: 0, bottom: window.innerHeight };
+    // Room for Streamlit's header at the top.
+    const y0 = box.top + top - (view.top + 64);
+    const y1 = box.top + bottom - (view.bottom - 16);
+    const delta = y0 < 0 ? y0 : y1 > 0 ? y1 : 0;
+    if (delta) (scroller || window).scrollBy({ top: delta });
+  }
+
+  // Alleles by sample: the picked read's sample, and the pointed-at read's.
+  markMatrixRows() {
+    if (!this.matrixBody || this.samplesEl.hidden) return;
+    const picked =
+      this.selectedRow === null ? null : this.sampleOfRow[this.selectedRow];
+    const pointed =
+      this.hoverRow === null ? null : this.sampleOfRow[this.hoverRow];
+    for (const tr of this.matrixBody.querySelectorAll("tr[data-sample]")) {
+      const sample = Number(tr.dataset.sample);
+      tr.classList.toggle("abi-av-row-picked", sample === picked);
+      tr.classList.toggle(
+        "abi-av-row-pointed",
+        sample === pointed && sample !== picked,
+      );
+    }
+  }
+
+  // "→ EM8_F: G (Q45) · sample EM8, with EM8_R", for the status line; with
+  // no column, a nudge to pick one.
+  pickedText(index, start, end) {
+    const row = this.rows[index];
+    const arrow = row.strand === "forward" ? "→" : "←";
+    let head = `${arrow} ${row.label}`;
+    if (start !== null) {
+      // Outside the read, cellsText gives "–", which would read as a gap.
+      let covers = false;
+      for (let column = start; column <= end; column += 1)
+        if (row.bases[column] !== " ") covers = true;
+      const [cell] = this.cellsText(start, end, [index]);
+      head += covers
+        ? `: ${cell.bases.replaceAll("-", "–")}${cell.quality === null ? "" : ` (Q${cell.quality})`}`
+        : ": no base here";
+    }
+    const parts = [head];
+    if (this.samples.length > 1) {
+      const sample = this.samples[this.sampleOfRow[index]];
+      const mates = sample.rows
+        .filter((other) => other !== index)
+        .map((other) => this.rows[other].label);
+      parts.push(
+        `sample ${sample.name}${mates.length ? `, with ${mates.join(", ")}` : ""}`,
+      );
+    }
+    if (start === null) parts.push("click one of its bases for the column");
+    return parts.join(" · ");
+  }
+
+  // The picked read, if it is shown and (with a column) covers it.
+  pickedCovering(column) {
+    const index = this.selectedRow;
+    if (index === null || !this.isShown(index)) return null;
+    if (column !== null && this.rows[index].bases[column] === " ") return null;
+    return index;
   }
 
   // Consensus ends trimmed off: greyed over the consensus and reads, with the
@@ -1509,12 +1772,20 @@ class AlignmentViewer {
     ctx.fillRect(0, 0, GUTTER, tops.height);
     ctx.fillStyle = p.faint;
     ctx.fillRect(GUTTER - 1, 0, 1, tops.height);
+    this.drawLaneGutter(ctx, tops, false);
     ctx.textAlign = "left";
     ctx.textBaseline = "middle";
-    const label = (text, y, size = 12, colour = p.muted, weight = "") => {
+    const label = (
+      text,
+      y,
+      size = 12,
+      colour = p.muted,
+      weight = "",
+      room = GUTTER - 26,
+    ) => {
       ctx.font = `${weight}${size}px ${p.font}`;
       ctx.fillStyle = colour;
-      ctx.fillText(this.ellipsize(ctx, text, GUTTER - 26), 12, y);
+      ctx.fillText(this.ellipsize(ctx, text, room), 12, y);
     };
     if (this.laneCount)
       label("Features", tops.features + (this.laneCount * ROW.lane) / 2);
@@ -1548,11 +1819,15 @@ class AlignmentViewer {
       const height = tops.strip + (traceOn ? ROW.trace : 0) + ROW.bases;
       const arrow = row.strand === "forward" ? "→" : "←";
       const middle = top + height / 2;
+      // The picked read's name in bold; room left for its ⋯.
+      const weight = index === this.selectedRow ? "700 " : "";
+      const room = GUTTER - 12 - MENU_DOTS - 4;
       if (traceOn) {
-        label(`${arrow} ${row.name}`, middle - 7, 12, p.text);
-        if (row.source !== row.name) label(row.source, middle + 8, 11, p.muted);
+        label(`${arrow} ${row.name}`, middle - 7, 12, p.text, weight, room);
+        if (row.source !== row.name)
+          label(row.source, middle + 8, 11, p.muted, "", room);
       } else {
-        label(`${arrow} ${row.label}`, middle, 12, p.text);
+        label(`${arrow} ${row.label}`, middle, 12, p.text, weight, room);
       }
     });
   }
@@ -1663,6 +1938,7 @@ class AlignmentViewer {
       );
     }
 
+    this.drawLaneBands(ctx, tops, GUTTER, width, true);
     this.rows.forEach((row, index) => {
       if (this.hiddenRows.has(index)) return;
       const y = tops.rows[index] + 5;
@@ -1731,12 +2007,19 @@ class AlignmentViewer {
 
     ctx.fillStyle = p.background;
     ctx.fillRect(0, 0, GUTTER, tops.height);
+    this.drawLaneGutter(ctx, tops, true);
     ctx.textAlign = "left";
     ctx.textBaseline = "middle";
-    const label = (text, y, colour = p.muted) => {
-      ctx.font = `12px ${p.font}`;
+    const label = (
+      text,
+      y,
+      colour = p.muted,
+      weight = "",
+      room = GUTTER - 24,
+    ) => {
+      ctx.font = `${weight}12px ${p.font}`;
       ctx.fillStyle = colour;
-      ctx.fillText(this.ellipsize(ctx, text, GUTTER - 24), 12, y);
+      ctx.fillText(this.ellipsize(ctx, text, room), 12, y);
     };
     if (this.laneCount)
       label("Features", tops.features + (this.laneCount * WHOLE.lane) / 2);
@@ -1748,6 +2031,8 @@ class AlignmentViewer {
         `${row.strand === "forward" ? "→" : "←"} ${row.label}`,
         tops.rows[index] + WHOLE.read / 2,
         p.text,
+        index === this.selectedRow ? "700 " : "",
+        GUTTER - 12 - MENU_DOTS - 4,
       );
     });
   }
@@ -1818,7 +2103,9 @@ class AlignmentViewer {
       slot += 1;
       if (!row.span) return;
       const [a, b] = row.span;
-      ctx.fillStyle = p.soft;
+      const role = this.laneRole(index);
+      ctx.fillStyle =
+        role === "picked" ? p.accent : role === "hover" ? p.muted : p.soft;
       ctx.fillRect(
         ox(a),
         rowsTop + place * rowStep,
@@ -1924,6 +2211,9 @@ class AlignmentViewer {
     if (next) rowFilters.set(this.data.id, next);
     else rowFilters.delete(this.data.id);
     this.applyHidden();
+    if (this.selectedRow !== null && !this.isShown(this.selectedRow))
+      this.selectedRow = null;
+    this.hoverRow = null;
     this.filterDisagreements();
     this.current = item ? this.disagreements.indexOf(item) : -1;
     this.applyZoom();
@@ -2133,9 +2423,12 @@ class AlignmentViewer {
       this.whereEl.textContent = this.hiddenRows.size
         ? `${this.shownCount()} of ${this.rows.length} reads shown`
         : `${this.rows.length} read${this.rows.length === 1 ? "" : "s"}`;
-      this.detailEl.textContent = parts.length
-        ? parts.join(" · ")
-        : "No disagreements";
+      this.detailEl.textContent =
+        this.pickedCovering(null) !== null
+          ? this.pickedText(this.selectedRow, null, null)
+          : parts.length
+            ? parts.join(" · ")
+            : "No disagreements";
       this.renderAlleles(null, null);
       return;
     }
@@ -2158,6 +2451,9 @@ class AlignmentViewer {
         return false;
       });
     const parts = [];
+    // The picked read first, with its call here.
+    const picked = this.pickedCovering(null);
+    if (picked !== null) parts.push(this.pickedText(picked, start, end));
     if (this.reference) {
       const reference = this.reference.slice(start, end + 1);
       parts.push(`reference ${reference.replaceAll("-", "–") || "–"}`);
@@ -2173,7 +2469,7 @@ class AlignmentViewer {
       for (const { row, bases, quality } of this.cellsText(
         start,
         end,
-        covering,
+        covering.filter((index) => index !== picked),
       ))
         parts.push(
           `${row.label} ${bases.replaceAll("-", "–")}${quality === null ? "" : ` (Q${quality})`}`,
@@ -2182,7 +2478,14 @@ class AlignmentViewer {
     if (item?.feature) parts.push(`${item.feature}: ${this.effectText(item)}`);
     if (item?.why) parts.push(item.why);
     this.detailEl.textContent = parts.join(" · ");
-    const target = item?.rows?.length ? item.rows[0] : covering[0];
+    // Open the picked read when it covers the column, else the one that
+    // disagrees, else the first.
+    const target =
+      picked !== null && covering.includes(picked)
+        ? picked
+        : item?.rows?.length
+          ? item.rows[0]
+          : covering[0];
     if (target !== undefined && this.setTrigger) {
       const info = this.readAt(target, start);
       this.openTarget = { row: target, column: start };
@@ -3363,7 +3666,9 @@ class AlignmentViewer {
           this.isShown(index) && this.rows[index].bases[column] !== " ",
       );
     const rowIndex =
-      item?.rows?.find((index) => covering.includes(index)) ?? covering[0];
+      this.pickedCovering(column) ??
+      item?.rows?.find((index) => covering.includes(index)) ??
+      covering[0];
     if (prefs.zoom === "whole") {
       prefs.zoom = "bases";
       savePrefs();
@@ -3410,7 +3715,9 @@ class AlignmentViewer {
           this.isShown(index) && this.rows[index].bases[column] !== " ",
       );
     const rowIndex =
-      item?.rows?.find((index) => covering.includes(index)) ?? covering[0];
+      this.pickedCovering(column) ??
+      item?.rows?.find((index) => covering.includes(index)) ??
+      covering[0];
     if (rowIndex !== undefined) this.requestOpen(rowIndex, column);
   }
 
@@ -3528,12 +3835,19 @@ class AlignmentViewer {
       const target = this.targetAt(event.clientX, event.clientY);
       if (!target) return;
       event.preventDefault();
+      // Right-clicking a read's base or name picks that read too.
+      if (target.kind === "read" || target.kind === "name")
+        this.selectedRow = target.row;
       if (
         target.kind !== "item" &&
         target.kind !== "name" &&
         prefs.zoom !== "whole"
       )
         this.selectColumn(target.column);
+      else if (target.kind === "name") {
+        this.updateStatus();
+        this.requestDraw();
+      }
       this.openMenu(target, event.clientX, event.clientY, {
         showBases: Boolean(target.whole),
       });
@@ -3591,7 +3905,28 @@ class AlignmentViewer {
     });
     this.listen(this.samplesEl, "click", (event) => {
       const cell = event.target.closest?.("[data-site]");
-      if (cell) this.goToSite(Number(cell.dataset.site));
+      if (cell) {
+        this.goToSite(Number(cell.dataset.site));
+        return;
+      }
+      // A sample's name picks its first shown read.
+      const name = event.target.closest?.("tbody th.abi-av-matrix-name");
+      if (!name) return;
+      const sample = this.samples[Number(name.parentElement.dataset.sample)];
+      const first = sample?.rows.find((index) => this.isShown(index));
+      if (first !== undefined) this.selectRow(first, true);
+    });
+    this.listen(this.matrixBody, "pointerover", (event) => {
+      const tr = event.target.closest?.("tr[data-sample]");
+      const sample = tr ? Number(tr.dataset.sample) : null;
+      if (sample === this.hoverSample) return;
+      this.hoverSample = sample;
+      this.requestDraw();
+    });
+    this.listen(this.matrixBody, "pointerleave", () => {
+      if (this.hoverSample === null) return;
+      this.hoverSample = null;
+      this.requestDraw();
     });
     this.listen(this.samplesEl, "keydown", (event) => {
       const cell = event.target.closest?.("th[data-site]");
@@ -3616,7 +3951,11 @@ class AlignmentViewer {
       this.canvas.setPointerCapture(event.pointerId);
     });
     this.listen(this.canvas, "pointermove", (event) => {
-      if (!this.drag || prefs.zoom === "whole") return;
+      if (!this.drag) {
+        if (this.data) this.hoverAt(event.clientX, event.clientY);
+        return;
+      }
+      if (prefs.zoom === "whole") return;
       const dx = event.clientX - this.drag.x;
       if (Math.abs(dx) > 3) this.drag.moved = true;
       if (!this.drag.moved) return;
@@ -3630,25 +3969,40 @@ class AlignmentViewer {
       if (!drag || drag.moved || !this.data) return;
       const box = this.canvas.getBoundingClientRect();
       if (event.clientX - box.left < GUTTER) {
+        // A read's name picks it; the ⋯ at its end opens its menu.
         const target = this.targetAt(event.clientX, event.clientY);
-        if (target?.kind === "name")
+        if (target?.kind !== "name") return;
+        if (this.setTrigger && event.clientX - box.left >= GUTTER - MENU_DOTS)
           this.openMenu(target, event.clientX, event.clientY);
+        else this.selectRow(target.row);
         return;
       }
       if (prefs.zoom === "whole") {
-        const box = this.canvas.getBoundingClientRect();
         const x = event.clientX - box.left;
         if (x < GUTTER || !this.wholeScale) return;
         const column = Math.floor((x - GUTTER) / this.wholeScale);
+        const row = this.rowAtY(event.clientY);
         prefs.zoom = "bases";
         savePrefs();
         this.applyZoom();
+        if (row !== null) this.selectedRow = row;
         this.selectColumn(column);
         this.centreOn(column);
         return;
       }
+      // A base picks its column and its read; the reference or the consensus
+      // picks the column and keeps the read.
       const column = this.columnAt(event.clientX);
-      if (column !== null) this.selectColumn(column);
+      if (column === null) return;
+      const row = this.rowAtY(event.clientY);
+      if (row !== null) this.selectedRow = row;
+      this.selectColumn(column);
+    });
+    this.listen(this.canvas, "pointerleave", () => {
+      this.canvas.style.cursor = "";
+      if (this.hoverRow === null) return;
+      this.hoverRow = null;
+      this.requestDraw();
     });
     this.listen(
       this.canvas,
@@ -3695,6 +4049,19 @@ class AlignmentViewer {
           this.selectColumn((this.selected ?? Math.round(this.offset)) - 1),
         ArrowRight: () =>
           this.selectColumn((this.selected ?? Math.round(this.offset)) + 1),
+        ArrowUp: () => this.stepRow(-1),
+        ArrowDown: () => this.stepRow(1),
+        // The read first, then the column.
+        Escape: () => {
+          if (this.selectedRow !== null) this.selectRow(null);
+          else if (this.selected !== null) {
+            this.selected = null;
+            this.markTable();
+            this.markMatrix();
+            this.updateStatus();
+            this.requestDraw();
+          }
+        },
         n: () => this.step(1),
         p: () => this.step(-1),
         "+": () => this.setColumnWidth(prefs.col + 2),

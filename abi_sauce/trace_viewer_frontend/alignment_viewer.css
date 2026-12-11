@@ -474,3 +474,28 @@
 .abi-tv-menu-item.abi-av-danger > span:first-child {
   color: color-mix(in srgb, #dc2626 70%, var(--st-text-color));
 }
+
+/* Which read you're on: the picked read's sample, and the pointed-at read's.
+   An overlay image keeps the sticky name cell's own background solid. */
+.abi-av-matrix tbody .abi-av-matrix-name {
+  cursor: pointer;
+}
+
+.abi-av-matrix tbody tr:hover > *,
+.abi-av-matrix tr.abi-av-row-pointed > * {
+  background-image: linear-gradient(
+    color-mix(in srgb, var(--st-text-color) 5%, transparent),
+    color-mix(in srgb, var(--st-text-color) 5%, transparent)
+  );
+}
+
+.abi-av-matrix tr.abi-av-row-picked > * {
+  background-image: linear-gradient(
+    color-mix(in srgb, #3b82f6 13%, transparent),
+    color-mix(in srgb, #3b82f6 13%, transparent)
+  );
+}
+
+.abi-av-matrix tr.abi-av-row-picked > .abi-av-matrix-name {
+  box-shadow: inset 3px 0 0 #3b82f6;
+}

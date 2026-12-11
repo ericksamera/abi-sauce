@@ -36,17 +36,6 @@ def _payloads(app: AppTest) -> list[dict[str, object]]:
     ]
 
 
-def test_sequence_viewer_offers_a_file_picker_when_nothing_is_loaded() -> None:
-    app = _sequence_viewer().run()
-
-    assert not app.exception
-    assert [heading.value for heading in app.subheader] == ["Sequence Viewer"]
-    assert "FASTA, GenBank and ApE" in app.markdown[0].value
-    assert len(app.get("file_uploader")) == 1
-    assert not _payloads(app)
-    assert not app.selectbox
-
-
 def test_plain_fasta_has_no_features_button() -> None:
     app = _sequence_viewer(
         SequenceUpload("insert.fasta", _FASTA),
