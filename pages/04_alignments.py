@@ -688,6 +688,7 @@ def _render_alignment_section(
         on_open_read=partial(_apply_open_read, viewer_key, definition),
         on_trim_read=partial(_apply_trim_read, viewer_key),
         focus=focus,
+        panes=True,
         on_remove_read=partial(
             apply_remove_read,
             viewer_key,

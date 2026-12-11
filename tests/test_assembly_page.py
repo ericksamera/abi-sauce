@@ -127,6 +127,8 @@ def test_the_viewer_shows_an_assemblys_reads_as_one_sample() -> None:
     # The walk's last read doesn't overlap the longest: it is left out, and said so.
     assert payload["kind"] == "assembly"
     assert payload["reference"] is None
+    # The Assembly page keeps the viewer as tall as its rows, tables below.
+    assert "panes" not in payload
     assert [row["name"] for row in payload["rows"]] == ["EM6_F", "EM6_midF"]
     assert payload["samples"] == [{"name": "EM6", "rows": [0, 1]}]
     assert payload["disagreements"] == []

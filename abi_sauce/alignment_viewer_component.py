@@ -52,6 +52,7 @@ def render_alignment_viewer(
     focus: Mapping[str, Any] | None = None,
     on_remove_read: Callable[[], None] | None = None,
     remove: Mapping[str, Any] | None = None,
+    panes: bool = False,
 ) -> None:
     """Mount the alignment viewer for one alignment.
 
@@ -61,8 +62,15 @@ def render_alignment_viewer(
 
     ``remove`` (``{"label", "note", "min_reads"}``) offers "Remove" in the menu
     on a read's name, with ``on_remove_read`` to do it.
+
+    ``panes`` makes the viewer fill the window below its top: the reads
+    scroll in the main pane under the reference and consensus, and Protein by
+    sample, the disagreements and Alleles by sample become tabs in a bottom
+    pane. Nothing may follow the viewer on the page.
     """
     data = dict(payload)
+    if panes:
+        data["panes"] = True
     if focus is not None:
         data["focus"] = dict(focus)
     if remove is not None and on_remove_read is not None:

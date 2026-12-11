@@ -499,3 +499,119 @@
 .abi-av-matrix tr.abi-av-row-picked > .abi-av-matrix-name {
   box-shadow: inset 3px 0 0 #3b82f6;
 }
+
+/* ---- panes (the Alignments page) --------------------------------------------
+   The root gets its height from JS (window height less its top). The main
+   pane takes what the fixed rows and the bottom pane leave, and scrolls: the
+   canvas stays in view (sticky) and draws the reads scrolled under the ruler,
+   features, reference and consensus; a spacer gives the pane its height. */
+.abi-av-spacer {
+  display: none;
+}
+
+.abi-av-panes {
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+}
+
+.abi-av-panes > * {
+  flex: none;
+}
+
+.abi-av-panes > .abi-av-main {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--st-text-color) 35%, transparent)
+    transparent;
+}
+
+.abi-av-panes .abi-av-canvas {
+  position: sticky;
+  top: 0;
+}
+
+.abi-av-panes .abi-av-spacer {
+  display: block;
+}
+
+.abi-av-panes .abi-av-overview {
+  margin-bottom: 6px;
+}
+
+.abi-av-panes .abi-av-status {
+  margin-top: 6px;
+  padding: 5px 12px;
+}
+
+.abi-av-divider[hidden],
+.abi-av-bottom[hidden],
+.abi-av-bottom .abi-tv-tab[hidden] {
+  display: none;
+}
+
+/* The tables in the bottom pane's tabs: each table scrolls in its own box,
+   under a note that stays put. */
+.abi-av-panes .abi-tv-panel:not([hidden]) {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.abi-av-panes .abi-tv-panel > * {
+  flex: none;
+}
+
+.abi-av-panes .abi-tv-panel .abi-av-tablewrap {
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: none;
+  margin: 0;
+}
+
+.abi-av-panes .abi-av-proteins:not([hidden]),
+.abi-av-panes .abi-av-samples:not([hidden]) {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex: 0 1 auto;
+  min-height: 0;
+  margin: 0;
+}
+
+.abi-av-panes .abi-av-proteins-name,
+.abi-av-panes .abi-av-samples-head .abi-av-proteins-title {
+  display: none;
+}
+
+.abi-av-panes .abi-av-proteins-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 400;
+}
+
+.abi-av-panes .abi-av-proteins-title:has(.abi-av-proteins-note:empty) {
+  display: none;
+}
+
+.abi-av-panes .abi-av-trimmed-note {
+  margin: 0;
+}
+
+.abi-av-panes .abi-av-alleles {
+  margin: 0;
+  max-height: 45%;
+  overflow: auto;
+}
+
+.abi-av-panes .abi-av-samples-head {
+  align-items: center;
+}
+
+.abi-av-panes .abi-av-samples-head .abi-av-samples-note {
+  flex: 0 1 auto;
+}

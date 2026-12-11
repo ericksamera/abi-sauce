@@ -379,6 +379,9 @@ def test_alignments_page_shows_the_viewer_and_keeps_the_classic_chart() -> None:
     assert payload["title"] == "both"
     assert len(payload["rows"]) == 2
     assert not [element for element in app.main if element.type == "plotly_chart"]
+    # The viewer fills the window as panes, so nothing may follow it.
+    assert payload["panes"] is True
+    assert list(app.main)[-1] is viewers[0]
 
     app.toggle(key="alignments.classic_chart").set_value(True).run()
     assert not app.exception

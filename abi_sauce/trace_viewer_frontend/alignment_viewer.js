@@ -43,6 +43,18 @@ const WHOLE = Object.freeze({
   pad: 10,
 });
 const OVERVIEW_HEIGHT = 46;
+// Panes (the Alignments page): the viewer fills the window below its top, as
+// the trace viewer does, so the page itself doesn't scroll. The reads scroll
+// in the main pane under the ruler, features, reference and consensus, which
+// stay put; a bottom pane holds Protein by sample, the disagreements and
+// Alleles by sample as tabs. Without panes (the Assembly page) the canvas is
+// as tall as its rows and the tables follow it.
+const FILL_GAP = 12;
+const MIN_FILL_HEIGHT = 560;
+const MIN_MAIN_HEIGHT = 200;
+const MIN_BOTTOM_HEIGHT = 96;
+const DEFAULT_BOTTOM_SHARE = 0.32;
+const BOTTOM_TABS = ["proteins", "disagreements", "alleles"];
 // The ⋯ at the end of a read's name, which opens its menu: this wide.
 const MENU_DOTS = 22;
 const LOW_QUALITY_DEFAULT = 20;
@@ -156,9 +168,13 @@ function loadPrefs() {
     col: 12,
     zoom: "bases",
     stepAll: false,
+    bottom: null,
+    bottomOpen: true,
+    bottomTab: "proteins",
   };
   try {
     const stored = JSON.parse(localStorage.getItem(PREFS_KEY) || "{}");
+    const bottom = Number(stored.bottom);
     return {
       traces: stored.traces !== false,
       translation: stored.translation !== false,
@@ -168,6 +184,11 @@ function loadPrefs() {
       col: clamp(Number(stored.col) || defaults.col, MIN_COL, MAX_COL),
       zoom: stored.zoom === "whole" ? "whole" : "bases",
       stepAll: stored.stepAll === true,
+      bottom: Number.isFinite(bottom) && bottom > 0 ? bottom : null,
+      bottomOpen: stored.bottomOpen !== false,
+      bottomTab: BOTTOM_TABS.includes(stored.bottomTab)
+        ? stored.bottomTab
+        : defaults.bottomTab,
     };
   } catch {
     return defaults;
@@ -265,7 +286,7 @@ function niceStep(pixelsPerUnit, minPixels) {
 
 const TEMPLATE = `
   <div class="abi-av-proteins" hidden>
-    <div class="abi-av-proteins-title">Protein by sample <span class="abi-av-sub abi-av-proteins-note"></span></div>
+    <div class="abi-av-proteins-title"><span class="abi-av-proteins-name">Protein by sample </span><span class="abi-av-sub abi-av-proteins-note"></span></div>
     <div class="abi-av-tablewrap">
       <table class="abi-av-table">
         <thead><tr><th scope="col">Samples</th><th scope="col">Feature</th><th scope="col">Protein change</th><th scope="col">Protein</th><th scope="col">Caused by</th></tr></thead>
@@ -302,6 +323,7 @@ const TEMPLATE = `
   <canvas class="abi-av-overview" aria-label="Overview: drag to move along the alignment"></canvas>
   <div class="abi-av-main">
     <canvas class="abi-av-canvas" tabindex="0" aria-label="Alignment: click a column for its details, drag to move, arrow keys to step"></canvas>
+    <div class="abi-av-spacer"></div>
   </div>
   <div class="abi-tv-status abi-av-status">
     <span class="abi-av-badge"></span>
@@ -333,6 +355,19 @@ const TEMPLATE = `
         <tbody></tbody>
       </table>
     </div>
+  </div>
+  <div class="abi-tv-divider abi-av-divider" role="separator" aria-orientation="horizontal" tabindex="0" aria-label="Resize the bottom pane" title="Drag to resize the bottom pane. Double-click to hide or show it." hidden><i></i></div>
+  <div class="abi-tv-bottom abi-av-bottom" hidden>
+    <div class="abi-tv-tabs" role="tablist" aria-label="About this alignment">
+      <button type="button" role="tab" class="abi-tv-tab" data-tab="proteins">Protein by sample</button>
+      <button type="button" role="tab" class="abi-tv-tab" data-tab="disagreements">Disagreements</button>
+      <button type="button" role="tab" class="abi-tv-tab" data-tab="alleles">Alleles by sample</button>
+      <span class="abi-tv-spacer"></span>
+      <button type="button" class="abi-tv-btn abi-tv-collapse" aria-expanded="true"></button>
+    </div>
+    <div class="abi-tv-panel" data-panel="proteins" role="tabpanel"></div>
+    <div class="abi-tv-panel" data-panel="disagreements" role="tabpanel"></div>
+    <div class="abi-tv-panel" data-panel="alleles" role="tabpanel"></div>
   </div>
   <div class="abi-tv-menu abi-av-menu" role="menu" hidden></div>
   <span class="abi-tv-probe"></span>
@@ -381,6 +416,7 @@ class AlignmentViewer {
     this.allelesEl = $(".abi-av-alleles");
     this.samplesEl = $(".abi-av-samples");
     this.samplesNote = $(".abi-av-samples-note");
+    this.samplesHead = $(".abi-av-samples-head");
     this.onlyVarying = $(".abi-av-only-varying");
     this.matrixHead = $(".abi-av-matrix thead");
     this.matrixBody = $(".abi-av-matrix tbody");
@@ -388,6 +424,30 @@ class AlignmentViewer {
     this.proteinBody = $(".abi-av-proteins tbody");
     this.proteinNote = $(".abi-av-proteins-note");
     this.probe = $(".abi-tv-probe");
+    this.toolbarEl = $(".abi-av-toolbar");
+    this.statusEl = $(".abi-av-status");
+    this.spacerEl = $(".abi-av-spacer");
+    this.disagreementsWrap = this.tableBody.closest(".abi-av-tablewrap");
+    this.dividerEl = $(".abi-av-divider");
+    this.bottomEl = $(".abi-av-bottom");
+    this.collapseBtn = $(".abi-av-bottom .abi-tv-collapse");
+    this.tabButtons = [
+      ...this.root.querySelectorAll(".abi-av-bottom .abi-tv-tab"),
+    ];
+    this.panels = Object.fromEntries(
+      [...this.root.querySelectorAll(".abi-av-bottom .abi-tv-panel")].map(
+        (panel) => [panel.dataset.panel, panel],
+      ),
+    );
+    // Panes: set from the payload (see setPanes).
+    this.panes = false;
+    this.fillHeight = 0;
+    this.viewHeight = 0;
+    this.scrollY = 0;
+    this.bottomWanted = null;
+    this.proteinCount = 0;
+    this.dividerDrag = null;
+    this.lastPointer = null;
 
     this.data = null;
     this.signature = null;
@@ -469,6 +529,7 @@ class AlignmentViewer {
   update(data, setTriggerValue) {
     this.setTrigger = setTriggerValue || null;
     if (!data || !Array.isArray(data.rows)) return;
+    this.setPanes(data.panes === true);
     const signature = [
       data.id,
       data.length,
@@ -489,8 +550,204 @@ class AlignmentViewer {
       this.saveView();
       this.signature = signature;
       this.load(data);
+    } else if (this.panes) {
+      // A rerun can change what sits above the viewer (a notice, say).
+      this.fitToWindow();
     }
     this.applyFocus(data.focus);
+    // On a first mount the page may not have laid out yet.
+    if (this.panes) requestAnimationFrame(() => this.fitToWindow());
+  }
+
+  // ---- panes ----------------------------------------------------------------
+
+  // Move the tables into the bottom pane's tabs (or back under the viewer).
+  setPanes(on) {
+    if (on === this.panes) return;
+    this.panes = on;
+    this.root.classList.toggle("abi-av-panes", on);
+    this.dividerEl.hidden = !on;
+    this.bottomEl.hidden = !on;
+    if (on) {
+      this.panels.proteins.append(this.proteinsEl);
+      this.panels.disagreements.append(
+        this.trimmedNote,
+        this.disagreementsWrap,
+      );
+      this.panels.alleles.append(this.allelesEl, this.samplesEl);
+      // The table's note and its filter on one line.
+      this.samplesHead.insertBefore(
+        this.samplesNote,
+        this.samplesHead.querySelector(".abi-tv-spacer"),
+      );
+      // Anything above the viewer changing height moves its top.
+      const block = this.root.closest('[data-testid="stMainBlockContainer"]');
+      if (block) this.resizeObserver?.observe(block);
+    } else {
+      this.root.insertBefore(this.proteinsEl, this.viewBar);
+      this.statusEl.after(
+        this.allelesEl,
+        this.trimmedNote,
+        this.disagreementsWrap,
+        this.samplesEl,
+      );
+      this.samplesHead.after(this.samplesNote);
+      this.root.style.height = "";
+      this.bottomEl.style.height = "";
+      this.fillHeight = 0;
+      this.viewHeight = 0;
+      this.scrollY = 0;
+      this.spacerEl.style.height = "";
+      this.root.classList.remove("abi-tv-closed");
+    }
+  }
+
+  // Fill the window from the viewer's top down, less FILL_GAP. Below
+  // MIN_FILL_HEIGHT the panes keep their minimums and the page scrolls.
+  fitToWindow() {
+    if (!this.panes || !this.data || !this.root.isConnected) return;
+    const scroller = this.root.closest('[data-testid="stMain"]');
+    const top =
+      this.root.getBoundingClientRect().top +
+      (scroller ? scroller.scrollTop : window.scrollY);
+    const height = Math.max(
+      MIN_FILL_HEIGHT,
+      Math.floor(window.innerHeight - top - FILL_GAP),
+    );
+    if (height !== this.fillHeight) {
+      this.fillHeight = height;
+      this.root.style.height = `${height}px`;
+    }
+    this.layoutPanes();
+  }
+
+  // The bottom pane's height; the main pane takes the rest. When every read
+  // fits with room to spare, the main pane stops at the last read and the
+  // bottom pane gets what's left.
+  layoutPanes() {
+    if (!this.panes || !this.data) return;
+    const open = prefs.bottomOpen;
+    this.root.classList.toggle("abi-tv-closed", !open);
+    this.collapseBtn.textContent = open ? "▾" : "▴";
+    this.collapseBtn.setAttribute("aria-expanded", String(open));
+    this.collapseBtn.title = open
+      ? "Hide the bottom pane"
+      : "Show the bottom pane";
+    this.collapseBtn.setAttribute("aria-label", this.collapseBtn.title);
+    if (!open) {
+      this.bottomEl.style.height = "";
+    } else {
+      const outer = (node) => {
+        if (node.hidden) return 0;
+        const style = getComputedStyle(node);
+        return (
+          node.offsetHeight +
+          parseFloat(style.marginTop || "0") +
+          parseFloat(style.marginBottom || "0")
+        );
+      };
+      const total = this.fillHeight || this.root.clientHeight;
+      const others = [
+        this.viewBar,
+        this.toolbarEl,
+        this.overview,
+        this.statusEl,
+        this.dividerEl,
+      ].reduce((sum, node) => sum + outer(node), 0);
+      const borders = this.mainEl.offsetHeight - this.mainEl.clientHeight;
+      const room = total - others - borders;
+      const wanted = prefs.bottom ?? Math.round(room * DEFAULT_BOTTOM_SHARE);
+      const height = clamp(
+        wanted,
+        MIN_BOTTOM_HEIGHT,
+        Math.max(MIN_BOTTOM_HEIGHT, room - MIN_MAIN_HEIGHT),
+      );
+      this.bottomWanted = height;
+      const content = this.contentHeight();
+      const bottom = room - height > content ? room - content : height;
+      this.bottomEl.style.height = `${Math.floor(bottom)}px`;
+    }
+    this.sizeCanvas();
+  }
+
+  // The canvas: as tall as its rows, or (panes) as tall as the main pane,
+  // held in view while a spacer under it gives the pane its scroll height.
+  sizeCanvas() {
+    const content = this.contentHeight();
+    if (!this.panes) {
+      this.canvas.style.height = `${content}px`;
+      return;
+    }
+    const view = this.mainEl.clientHeight;
+    if (view !== this.viewHeight) {
+      this.viewHeight = view;
+      this.canvas.style.height = `${view}px`;
+    }
+    const extra = Math.max(0, content - view);
+    this.spacerEl.style.height = `${extra}px`;
+    if (this.mainEl.scrollTop > extra) this.mainEl.scrollTop = extra;
+    this.scrollY = Math.min(this.mainEl.scrollTop, extra);
+  }
+
+  contentHeight() {
+    const tops = prefs.zoom === "whole" ? this.wholeLayout() : this.layout();
+    return tops.content;
+  }
+
+  availableTabs() {
+    const tabs = [];
+    if (this.proteinCount) tabs.push("proteins");
+    tabs.push("disagreements");
+    // Alleles by sample needs two samples and a site where they could differ.
+    if (this.samples.length > 1 && !this.samplesEl.hidden) tabs.push("alleles");
+    return tabs;
+  }
+
+  applyTab() {
+    if (!this.panes || !this.data) return;
+    const tabs = this.availableTabs();
+    const tab = tabs.includes(prefs.bottomTab) ? prefs.bottomTab : tabs[0];
+    const labels = {
+      proteins: `Protein by sample · ${fmt(this.proteinCount)}`,
+      disagreements: `Disagreements · ${fmt(this.disagreements.length)}`,
+      alleles: "Alleles by sample",
+    };
+    for (const button of this.tabButtons) {
+      const name = button.dataset.tab;
+      button.hidden = !tabs.includes(name);
+      button.textContent = labels[name];
+      button.setAttribute("aria-selected", String(name === tab));
+    }
+    for (const [name, panel] of Object.entries(this.panels))
+      panel.hidden = name !== tab;
+  }
+
+  showTab(tab) {
+    prefs.bottomTab = tab;
+    prefs.bottomOpen = true;
+    savePrefs();
+    this.applyTab();
+    this.layoutPanes();
+    this.requestDraw();
+  }
+
+  toggleBottom() {
+    prefs.bottomOpen = !prefs.bottomOpen;
+    savePrefs();
+    this.layoutPanes();
+    this.requestDraw();
+  }
+
+  // The main pane scrolled: the reads move under the fixed rows.
+  onScroll() {
+    const extra = Math.max(0, this.contentHeight() - this.viewHeight);
+    const scrollY = Math.min(this.mainEl.scrollTop, extra);
+    if (scrollY === this.scrollY) return;
+    this.scrollY = scrollY;
+    if (this.menuOpen) this.closeMenu();
+    if (this.lastPointer)
+      this.hoverAt(this.lastPointer.clientX, this.lastPointer.clientY);
+    this.requestDraw();
   }
 
   // Back from the Sequence Viewer: select and centre the column a read was
@@ -635,6 +892,7 @@ class AlignmentViewer {
     this.renderTable();
     this.renderMatrix();
     this.renderProteins();
+    this.applyTab();
     this.applyZoom();
     this.updateStatus();
     this.requestDraw();
@@ -738,6 +996,8 @@ class AlignmentViewer {
       muted: alpha(0.55),
       soft: alpha(0.35),
       faint: alpha(0.1),
+      // The shadow where reads scroll under the fixed rows.
+      edgeShade: dark ? "rgba(0, 0, 0, 0.45)" : "rgba(0, 0, 0, 0.1)",
       band: alpha(0.07),
       bandEdge: alpha(0.3),
       trace: dark ? DARK_TRACE : LIGHT_TRACE,
@@ -827,8 +1087,13 @@ class AlignmentViewer {
     y += ROW.consensus;
     tops.identity = y;
     y += ROW.identity + 4;
+    // The reads start here. With panes they scroll under the rows above, so
+    // their tops (and tops.end, where the last one ends) are where they are
+    // drawn: scrollY higher up than in the whole canvas.
+    tops.rowsTop = y;
+    const shift = this.panes ? this.scrollY : 0;
     tops.rows = this.rows.map((_row, index) => {
-      const top = y;
+      const top = y - shift;
       if (this.hiddenRows.has(index)) return top;
       y +=
         ROW.gap +
@@ -837,7 +1102,10 @@ class AlignmentViewer {
         ROW.bases;
       return top;
     });
-    tops.height = y + ROW.pad;
+    tops.end = y - shift;
+    tops.content = y + ROW.pad;
+    tops.height =
+      this.panes && this.viewHeight ? this.viewHeight : tops.content;
     return tops;
   }
 
@@ -878,12 +1146,17 @@ class AlignmentViewer {
     y += WHOLE.coverage + 6;
     tops.consensus = y;
     y += WHOLE.consensus + 6;
+    tops.rowsTop = y;
+    const shift = this.panes ? this.scrollY : 0;
     tops.rows = this.rows.map((_row, index) => {
-      const top = y;
+      const top = y - shift;
       if (!this.hiddenRows.has(index)) y += WHOLE.read;
       return top;
     });
-    tops.height = y + WHOLE.pad;
+    tops.end = y - shift;
+    tops.content = y + WHOLE.pad;
+    tops.height =
+      this.panes && this.viewHeight ? this.viewHeight : tops.content;
     return tops;
   }
 
@@ -897,8 +1170,8 @@ class AlignmentViewer {
     this.overview.hidden = whole;
     this.narrowerBtn.disabled = whole || prefs.col <= MIN_COL;
     this.widerBtn.disabled = whole || prefs.col >= MAX_COL;
-    const height = whole ? this.wholeLayout().height : this.layout().height;
-    this.canvas.style.height = `${height}px`;
+    if (this.panes) this.fitToWindow();
+    else this.sizeCanvas();
   }
 
   // ---- drawing ------------------------------------------------------------
@@ -960,7 +1233,9 @@ class AlignmentViewer {
     ctx.rect(GUTTER, 0, width - GUTTER, tops.height);
     ctx.clip();
 
-    this.drawLaneBands(ctx, tops, GUTTER, width, false);
+    this.clipRows(ctx, tops, GUTTER, width, () =>
+      this.drawLaneBands(ctx, tops, GUTTER, width, false),
+    );
 
     // Current disagreement and selected column bands.
     const current = this.disagreements[this.current];
@@ -1055,8 +1330,10 @@ class AlignmentViewer {
     }
 
     const traceOn = this.showTraceFor();
+    ctx.save();
+    this.clipToRows(ctx, tops, GUTTER, width);
     this.rows.forEach((row, index) => {
-      if (this.hiddenRows.has(index)) return;
+      if (this.hiddenRows.has(index) || !this.rowInView(tops, index)) return;
       let top = tops.rows[index] + ROW.gap;
       if (tops.strip) {
         if (prefs.sampleProtein && this.sampleFrames.length)
@@ -1092,11 +1369,59 @@ class AlignmentViewer {
         codeSize,
       );
     });
+    ctx.restore();
     this.drawTrimmedEnds(ctx, tops.consensus, tops.height, first, last);
-    this.drawCrossing(ctx, tops);
+    this.clipRows(ctx, tops, GUTTER, width, () => this.drawCrossing(ctx, tops));
     ctx.restore();
 
     this.drawGutter(ctx, tops);
+    this.drawRowsEdge(ctx, tops, width);
+  }
+
+  // ---- panes: reads under the fixed rows --------------------------------------
+
+  // Clip to where the reads are drawn: below the rows that stay put.
+  clipToRows(ctx, tops, x0, x1) {
+    ctx.beginPath();
+    ctx.rect(
+      x0,
+      tops.rowsTop,
+      x1 - x0,
+      Math.max(0, tops.height - tops.rowsTop),
+    );
+    ctx.clip();
+  }
+
+  clipRows(ctx, tops, x0, x1, paint) {
+    ctx.save();
+    this.clipToRows(ctx, tops, x0, x1);
+    paint();
+    ctx.restore();
+  }
+
+  // Whether any of a read's lane is in view (bases view).
+  rowInView(tops, index) {
+    const top = tops.rows[index];
+    const bottom = this.nextTop(tops, index) ?? tops.end;
+    return bottom >= tops.rowsTop && top <= tops.height;
+  }
+
+  // Reads scrolled under the fixed rows: a line where they go under.
+  drawRowsEdge(ctx, tops, width) {
+    if (!this.panes || this.scrollY <= 0) return;
+    const p = this.palette;
+    ctx.fillStyle = p.faint;
+    ctx.fillRect(0, tops.rowsTop - 1, width, 1);
+    const shade = ctx.createLinearGradient(
+      0,
+      tops.rowsTop,
+      0,
+      tops.rowsTop + 6,
+    );
+    shade.addColorStop(0, p.edgeShade);
+    shade.addColorStop(1, "rgba(0, 0, 0, 0)");
+    ctx.fillStyle = shade;
+    ctx.fillRect(0, tops.rowsTop, width, 6);
   }
 
   // ---- which read you're on ------------------------------------------------
@@ -1127,7 +1452,7 @@ class AlignmentViewer {
   laneBox(tops, index, whole) {
     const top = tops.rows[index];
     if (whole) return [top, top + WHOLE.read];
-    const next = this.nextTop(tops, index) ?? tops.height - ROW.pad;
+    const next = this.nextTop(tops, index) ?? tops.end;
     return [top + ROW.gap / 2, next + ROW.gap / 2];
   }
 
@@ -1203,11 +1528,15 @@ class AlignmentViewer {
     const y = clientY - box.top;
     const whole = prefs.zoom === "whole";
     const tops = whole ? this.wholeLayout() : this.layout();
+    if (y < tops.rowsTop) return null;
     const index = tops.rows.findIndex(
       (top, i) =>
         this.isShown(i) &&
         y >= top &&
-        y < (whole ? top + WHOLE.read : (this.nextTop(tops, i) ?? tops.height)),
+        y <
+          (whole
+            ? top + WHOLE.read
+            : (this.nextTop(tops, i) ?? tops.end + ROW.pad)),
     );
     return index >= 0 ? index : null;
   }
@@ -1249,6 +1578,21 @@ class AlignmentViewer {
     const whole = prefs.zoom === "whole";
     const tops = whole ? this.wholeLayout() : this.layout();
     const [top, bottom] = this.laneBox(tops, index, whole);
+    if (this.panes) {
+      // Scroll the main pane, keeping the read below the fixed rows.
+      const delta =
+        top < tops.rowsTop
+          ? tops.rows[index] - tops.rowsTop
+          : bottom > tops.height
+            ? Math.min(bottom - tops.height, top - tops.rowsTop)
+            : 0;
+      if (delta) {
+        this.mainEl.scrollTop += delta;
+        this.scrollY = this.mainEl.scrollTop;
+        this.requestDraw();
+      }
+      return;
+    }
     const box = this.canvas.getBoundingClientRect();
     let scroller = null;
     for (let node = this.root.parentElement; node; node = node.parentElement) {
@@ -1772,7 +2116,9 @@ class AlignmentViewer {
     ctx.fillRect(0, 0, GUTTER, tops.height);
     ctx.fillStyle = p.faint;
     ctx.fillRect(GUTTER - 1, 0, 1, tops.height);
-    this.drawLaneGutter(ctx, tops, false);
+    this.clipRows(ctx, tops, 0, GUTTER, () =>
+      this.drawLaneGutter(ctx, tops, false),
+    );
     ctx.textAlign = "left";
     ctx.textBaseline = "middle";
     const label = (
@@ -1813,8 +2159,10 @@ class AlignmentViewer {
       );
     label("Consensus", tops.consensus + ROW.consensus / 2);
     const traceOn = this.showTraceFor();
+    ctx.save();
+    this.clipToRows(ctx, tops, 0, GUTTER);
     this.rows.forEach((row, index) => {
-      if (this.hiddenRows.has(index)) return;
+      if (this.hiddenRows.has(index) || !this.rowInView(tops, index)) return;
       const top = tops.rows[index] + ROW.gap;
       const height = tops.strip + (traceOn ? ROW.trace : 0) + ROW.bases;
       const arrow = row.strand === "forward" ? "→" : "←";
@@ -1830,6 +2178,7 @@ class AlignmentViewer {
         label(`${arrow} ${row.label}`, middle, 12, p.text, weight, room);
       }
     });
+    ctx.restore();
   }
 
   ellipsize(ctx, text, width) {
@@ -1938,10 +2287,14 @@ class AlignmentViewer {
       );
     }
 
+    ctx.save();
+    this.clipToRows(ctx, tops, GUTTER, width);
     this.drawLaneBands(ctx, tops, GUTTER, width, true);
     this.rows.forEach((row, index) => {
       if (this.hiddenRows.has(index)) return;
-      const y = tops.rows[index] + 5;
+      const top = tops.rows[index];
+      if (top + WHOLE.read < tops.rowsTop || top > tops.height) return;
+      const y = top + 5;
       const h = WHOLE.read - 10;
       if (row.span) {
         const [a, b] = row.span;
@@ -1978,6 +2331,7 @@ class AlignmentViewer {
         );
       }
     });
+    ctx.restore();
 
     if (this.kept) {
       // The consensus ends trimmed off, greyed; the kept part's edges marked.
@@ -2007,7 +2361,10 @@ class AlignmentViewer {
 
     ctx.fillStyle = p.background;
     ctx.fillRect(0, 0, GUTTER, tops.height);
+    ctx.save();
+    this.clipToRows(ctx, tops, 0, GUTTER);
     this.drawLaneGutter(ctx, tops, true);
+    ctx.restore();
     ctx.textAlign = "left";
     ctx.textBaseline = "middle";
     const label = (
@@ -2025,6 +2382,8 @@ class AlignmentViewer {
       label("Features", tops.features + (this.laneCount * WHOLE.lane) / 2);
     label(`Coverage (up to ${maxDepth})`, tops.coverage + WHOLE.coverage / 2);
     label("Consensus", tops.consensus + WHOLE.consensus / 2);
+    ctx.save();
+    this.clipToRows(ctx, tops, 0, GUTTER);
     this.rows.forEach((row, index) => {
       if (this.hiddenRows.has(index)) return;
       label(
@@ -2035,6 +2394,8 @@ class AlignmentViewer {
         GUTTER - 12 - MENU_DOTS - 4,
       );
     });
+    ctx.restore();
+    this.drawRowsEdge(ctx, tops, width);
   }
 
   // A read bar coloured by its frame inside coding features: green in frame,
@@ -2619,6 +2980,7 @@ class AlignmentViewer {
     this.trimmedNote.textContent = note;
     this.tableBody.replaceChildren(...rows);
     this.markTable();
+    this.applyTab();
   }
 
   // One row per protein a group of samples makes from a coding feature, each
@@ -2667,10 +3029,13 @@ class AlignmentViewer {
     }
     this.proteinBody.replaceChildren(...rows);
     this.proteinsEl.hidden = !rows.length;
-    this.proteinNote.textContent =
+    this.proteinCount = rows.length;
+    // In the bottom pane the tab names the table.
+    const note =
       this.samples.length > 1
-        ? `· ${this.samples.length} samples, each read in its own frame`
+        ? `${this.samples.length} samples, each read in its own frame`
         : "";
+    this.proteinNote.textContent = note && !this.panes ? `· ${note}` : note;
   }
 
   proteinLabel(group) {
@@ -3595,12 +3960,15 @@ class AlignmentViewer {
       // A read's name: its own menu.
       const whole = prefs.zoom === "whole";
       const tops = whole ? this.wholeLayout() : this.layout();
+      if (y < tops.rowsTop) return null;
       const index = tops.rows.findIndex(
         (top, i) =>
           this.isShown(i) &&
           y >= top &&
           y <
-            (whole ? top + WHOLE.read : (this.nextTop(tops, i) ?? tops.height)),
+            (whole
+              ? top + WHOLE.read
+              : (this.nextTop(tops, i) ?? tops.end + ROW.pad)),
       );
       return index >= 0 ? { kind: "name", row: index } : null;
     }
@@ -3612,9 +3980,12 @@ class AlignmentViewer {
         this.data.length - 1,
       );
       const tops = this.wholeLayout();
-      const index = tops.rows.findIndex(
-        (top, i) => this.isShown(i) && y >= top && y < top + WHOLE.read,
-      );
+      const index =
+        y < tops.rowsTop
+          ? -1
+          : tops.rows.findIndex(
+              (top, i) => this.isShown(i) && y >= top && y < top + WHOLE.read,
+            );
       if (index < 0) return { kind: "column", column, whole: true };
       // A mark within a few pixels wins: marks are hard to hit at this zoom.
       const slack = 5 / this.wholeScale;
@@ -3634,12 +4005,15 @@ class AlignmentViewer {
     if (column === null || column < 0 || column >= this.data.length)
       return null;
     const tops = this.layout();
-    const index = tops.rows.findIndex(
-      (top, i) =>
-        this.isShown(i) &&
-        y >= top &&
-        y < (this.nextTop(tops, i) ?? tops.height),
-    );
+    const index =
+      y < tops.rowsTop
+        ? -1
+        : tops.rows.findIndex(
+            (top, i) =>
+              this.isShown(i) &&
+              y >= top &&
+              y < (this.nextTop(tops, i) ?? tops.end + ROW.pad),
+          );
     if (index >= 0 && this.rows[index].bases[column] !== " ")
       return { kind: "read", row: index, column };
     return { kind: "column", column };
@@ -3684,6 +4058,7 @@ class AlignmentViewer {
       clientX = box.left;
       clientY = box.bottom;
     } else {
+      if (rowIndex !== undefined) this.revealRow(rowIndex);
       const box = this.canvas.getBoundingClientRect();
       const tops = this.layout();
       clientX = box.left + this.x(column) + this.colWidth();
@@ -3691,7 +4066,7 @@ class AlignmentViewer {
         box.top +
         (rowIndex === undefined
           ? (tops.reference ?? tops.consensus) + ROW.reference
-          : (tops.rows[rowIndex + 1] ?? tops.height));
+          : (tops.rows[rowIndex + 1] ?? tops.end + ROW.pad));
     }
     this.openMenu(
       rowIndex === undefined
@@ -3951,6 +4326,7 @@ class AlignmentViewer {
       this.canvas.setPointerCapture(event.pointerId);
     });
     this.listen(this.canvas, "pointermove", (event) => {
+      this.lastPointer = { clientX: event.clientX, clientY: event.clientY };
       if (!this.drag) {
         if (this.data) this.hoverAt(event.clientX, event.clientY);
         return;
@@ -3999,6 +4375,7 @@ class AlignmentViewer {
       this.selectColumn(column);
     });
     this.listen(this.canvas, "pointerleave", () => {
+      this.lastPointer = null;
       this.canvas.style.cursor = "";
       if (this.hoverRow === null) return;
       this.hoverRow = null;
@@ -4118,12 +4495,67 @@ class AlignmentViewer {
       this.overviewDrag = false;
     });
 
+    // Panes: the reads scroll in the main pane; tabs, hide or show, and the
+    // divider above the bottom pane.
+    this.listen(this.mainEl, "scroll", () => this.onScroll(), {
+      passive: true,
+    });
+    for (const button of this.tabButtons)
+      this.listen(button, "click", () => this.showTab(button.dataset.tab));
+    this.listen(this.collapseBtn, "click", () => this.toggleBottom());
+    this.listen(this.dividerEl, "mousedown", (event) => event.preventDefault());
+    this.listen(this.dividerEl, "pointerdown", (event) => {
+      if (!prefs.bottomOpen) return;
+      this.dividerDrag = {
+        y: event.clientY,
+        height: this.bottomEl.offsetHeight,
+      };
+      this.dividerEl.setPointerCapture(event.pointerId);
+    });
+    this.listen(this.dividerEl, "pointermove", (event) => {
+      const drag = this.dividerDrag;
+      if (!drag) return;
+      prefs.bottom = drag.height - (event.clientY - drag.y);
+      this.layoutPanes();
+      prefs.bottom = this.bottomWanted;
+      this.requestDraw();
+    });
+    const endDivider = () => {
+      if (!this.dividerDrag) return;
+      this.dividerDrag = null;
+      savePrefs();
+    };
+    this.listen(this.dividerEl, "pointerup", endDivider);
+    this.listen(this.dividerEl, "pointercancel", endDivider);
+    this.listen(this.dividerEl, "dblclick", () => this.toggleBottom());
+    this.listen(this.dividerEl, "keydown", (event) => {
+      if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
+      event.preventDefault();
+      prefs.bottomOpen = true;
+      const step = event.key === "ArrowUp" ? 24 : -24;
+      prefs.bottom = this.bottomEl.offsetHeight + step;
+      this.layoutPanes();
+      prefs.bottom = this.bottomWanted;
+      savePrefs();
+      this.requestDraw();
+    });
+    this.listen(window, "resize", () => {
+      if (!this.panes) return;
+      this.fitToWindow();
+      this.requestDraw();
+    });
+
     this.resizeObserver = new ResizeObserver(() => {
       if (!this.data) return;
-      this.applyZoom();
+      if (this.panes) this.fitToWindow();
+      else this.applyZoom();
       this.requestDraw();
     });
     this.resizeObserver.observe(this.root);
+    // Panes: the toolbar or status bar wrapping changes the main pane.
+    this.resizeObserver.observe(this.mainEl);
+    this.resizeObserver.observe(this.statusEl);
+    this.resizeObserver.observe(this.toolbarEl);
   }
 }
 
