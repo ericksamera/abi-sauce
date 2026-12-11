@@ -119,7 +119,10 @@ def test_adding_a_cds_from_the_dialog_then_undoing_it() -> None:
     features = payload["features"]
     assert isinstance(features, list)
     assert [item["name"] for item in features] == ["hisD"]
-    assert "download GenBank to keep them" in app.caption[-1].value
+    # The viewer's status bar says so (nothing follows the viewer on the page).
+    assert payload["unsaved"] == (
+        "Features changed here: download GenBank to keep them"
+    )
 
     _button(app, "Undo").click().run()
     assert not app.exception

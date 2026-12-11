@@ -375,3 +375,97 @@
 .abi-tv-menu-item.abi-sv-danger > span:first-child {
   color: color-mix(in srgb, #dc2626 70%, var(--st-text-color));
 }
+
+/* Where a circular record's sequence joins its start again. */
+.abi-sv-origin {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 22px;
+  margin: 2px 0 10px;
+  font-family: var(--st-font);
+  font-size: 12px;
+  opacity: 0.6;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.abi-sv-origin::before,
+.abi-sv-origin::after {
+  content: "";
+  flex: 1;
+  border-top: 1px dashed var(--st-border-color);
+}
+
+/* ---- panes (the Sequence Viewer page) ---------------------------------------
+   The root gets its height from JS (window height less its top). The sequence
+   takes what the toolbar, the status bar and the bottom pane leave; the map,
+   the circular map and the feature table are the bottom pane's tabs. */
+.abi-sv-panes {
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+}
+
+.abi-sv-panes > .abi-sv-layout {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  flex: 1 1 0;
+  min-height: 0;
+  gap: 0;
+}
+
+.abi-sv-panes .abi-sv-layout > * {
+  flex: none;
+}
+
+.abi-sv-panes .abi-sv-layout > .abi-sv-seqpanel {
+  flex: 1 1 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.abi-sv-panes .abi-sv-seqpanel > * {
+  flex: none;
+}
+
+.abi-sv-panes .abi-sv-seqpanel > .abi-sv-seq {
+  flex: 1 1 0;
+  min-height: 0;
+  max-height: none;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--st-text-color) 35%, transparent)
+    transparent;
+}
+
+.abi-sv-panes .abi-sv-status {
+  margin-top: 6px;
+  padding: 5px 12px;
+}
+
+.abi-sv-panes .abi-tv-panel .abi-sv-map,
+.abi-sv-panes .abi-tv-panel .abi-sv-table-wrap {
+  display: block;
+  max-height: none;
+  border: 0;
+  border-radius: 0;
+}
+
+.abi-sv-panes .abi-tv-panel .abi-sv-table-wrap {
+  overflow: visible;
+}
+
+.abi-sv-panes .abi-tv-panel .abi-sv-table th {
+  top: -6px;
+}
+
+/* The circular map, as big as the pane allows. */
+.abi-sv-panes .abi-sv-circmap svg {
+  width: auto;
+  max-width: 100%;
+  height: var(--abi-sv-circ-height, 420px);
+  margin: 0 auto;
+}

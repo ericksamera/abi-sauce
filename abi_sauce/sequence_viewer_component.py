@@ -13,6 +13,12 @@ The component has two modes:
 In the viewer, ``on_edit`` turns on Add feature (for the selected bases), Edit
 and Delete, in the status bar and a right-click menu. Each sends the
 ``edit_feature`` trigger; read it with ``read_edit_request``.
+
+With ``panes``, the viewer fills the window below its top: the sequence is the
+main pane (a circular record's loops when scrolled past either end), and the
+map, the circular map and the feature table are tabs of a bottom pane. With
+``on_orientation`` its toolbar has a Reverse-complement switch, which sends
+the ``orientation`` trigger; read it with ``read_sequence_orientation_request``.
 """
 
 from __future__ import annotations
@@ -25,6 +31,7 @@ import streamlit as st
 
 from abi_sauce.feature_editing import DIRECTIONS as _DIRECTIONS
 from abi_sauce.sequence_viewer import parse_feature_request
+from abi_sauce.trace_viewer import OrientationRequest, parse_orientation_request
 
 _FRONTEND_DIR: Final[Path] = Path(__file__).with_name("trace_viewer_frontend")
 # The most search matches that become features in one go (as in the viewer).
@@ -53,11 +60,16 @@ def render_sequence_viewer(
     selected_id: int | None = None,
     on_feature: Callable[[], None] | None = None,
     on_edit: Callable[[], None] | None = None,
+    panes: bool = False,
+    on_orientation: Callable[[], None] | None = None,
+    unsaved: str | None = None,
 ) -> None:
     """Mount the sequence view for one plain sequence record.
 
     With ``on_edit``, the viewer offers Add feature, Edit and Delete, and
     calls it with the request readable through ``read_edit_request``.
+    ``unsaved`` is shown in the status bar (features changed here, say).
+    Nothing may follow a viewer with ``panes`` on the page.
     """
     data = {
         **payload,
@@ -65,14 +77,22 @@ def render_sequence_viewer(
         "select": dict(select) if select is not None else None,
         "selected_id": selected_id,
         "editable": on_edit is not None,
+        "panes": panes and mode == "viewer",
+        "can_orient": on_orientation is not None and mode == "viewer",
+        "unsaved": unsaved,
     }
+    callbacks: dict[str, Any] = {
+        "on_feature_change": on_feature,
+        "on_edit_feature_change": on_edit,
+    }
+    if on_orientation is not None:
+        callbacks["on_orientation_change"] = on_orientation
     _sequence_viewer(
         key=key,
         data=data,
         width="stretch",
         height="content",
-        on_feature_change=on_feature,
-        on_edit_feature_change=on_edit,
+        **callbacks,
     )
 
 
@@ -86,6 +106,18 @@ def read_feature_request(key: str) -> int | None:
     else:
         value = getattr(component_state, "feature", None)
     return parse_feature_request(value)
+
+
+def read_sequence_orientation_request(key: str) -> OrientationRequest | None:
+    """Return the Reverse-complement switch's request if it caused the rerun."""
+    component_state = st.session_state.get(key)
+    if component_state is None:
+        return None
+    if isinstance(component_state, Mapping):
+        value = component_state.get("orientation")
+    else:
+        value = getattr(component_state, "orientation", None)
+    return parse_orientation_request(value)
 
 
 def read_edit_request(key: str) -> dict[str, Any] | None:
@@ -174,5 +206,6 @@ __all__ = [
     "parse_edit_request",
     "read_edit_request",
     "read_feature_request",
+    "read_sequence_orientation_request",
     "render_sequence_viewer",
 ]

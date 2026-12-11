@@ -108,3 +108,31 @@ def test_choosing_an_orientation_ends_the_alignments_one_but_keeps_the_way_back(
         shown_orientation(state, record_name="a.ab1", record_orientation="forward")
         == "forward"
     )
+
+
+def test_the_sequence_viewers_switch_is_read_like_the_trace_viewers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import streamlit as st
+
+    from abi_sauce.sequence_viewer_component import read_sequence_orientation_request
+
+    monkeypatch.setattr(
+        st,
+        "session_state",
+        {
+            "viewer": {
+                "orientation": {
+                    "record": "p.gb",
+                    "reverse_complement": True,
+                    "at": 1,
+                }
+            },
+            "other": {"orientation": {"record": "", "reverse_complement": True}},
+        },
+    )
+    assert read_sequence_orientation_request("viewer") == OrientationRequest(
+        "p.gb", "reverse_complement"
+    )
+    assert read_sequence_orientation_request("other") is None
+    assert read_sequence_orientation_request("missing") is None

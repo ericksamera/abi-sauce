@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Callable, Mapping
-from dataclasses import replace
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 from typing import cast
@@ -50,7 +50,6 @@ from abi_sauce.assembly_state import (
 )
 from abi_sauce.assembly_trace_figure import build_assembly_trace_figure
 from abi_sauce.assembly_types import (
-    AssemblyComputationResult,
     AssemblyConfig,
     AssemblyResult,
     MultiAssemblyResult,
@@ -61,7 +60,7 @@ from abi_sauce.chromatogram_figure import build_chromatogram_figure
 from abi_sauce.consensus_calling import DEFAULT_MIN_CONSENSUS_QUALITY, MIXED_CODES
 from abi_sauce.exceptions import ExportError
 from abi_sauce.export import to_fasta, to_fastq
-from abi_sauce.models import SequenceRecord, is_sequence_only
+from abi_sauce.models import is_sequence_only
 from abi_sauce.read_navigation import clear_alignment_focus, read_alignment_focus
 from abi_sauce.services.assembly_compute import ComputedAssembly
 from abi_sauce.services.assembly_export import prepare_assembly_download
@@ -197,11 +196,6 @@ if isinstance(_open_read, str):
 _trim_notice = st.session_state.pop(_TRIM_NOTICE_KEY, None)
 if isinstance(_trim_notice, str):
     st.toast(_trim_notice, icon=":material/content_cut:")
-st.title("Assembly")
-st.caption(
-    "Join the reads of one template (forward and reverse, or a primer walk) "
-    "into one sequence. Assemblies follow the current trims."
-)
 
 
 def _average_base_spacing(view: ChromatogramView) -> float:
@@ -375,34 +369,11 @@ def _read_name(prepared_batch: PreparedBatch, filename: str) -> str:
     return (record.name.strip() if record is not None else "") or Path(filename).stem
 
 
-def _render_status(computed_assembly: ComputedAssembly) -> None:
-    """One line: what was joined, and how long the consensus is; or why not."""
+def _render_problems(computed_assembly: ComputedAssembly) -> None:
+    """Banners only for what went wrong: reads left out, or nothing joined.
+    What was joined goes in the header's summary line."""
     result = computed_assembly.result
-    consensus = computed_assembly.consensus_record
-    length = len(consensus.sequence) if consensus is not None else 0
-    text = consensus.sequence.upper() if consensus is not None else ""
-    unresolved = text.count("N")
-    mixed = sum(text.count(code) for code in MIXED_CODES)
-    tail = (
-        _consensus_summary(computed_assembly, length)
-        + (
-            f", {unresolved} N where reads disagree without a clear winner"
-            if unresolved
-            else ""
-        )
-        + (
-            f", {mixed} mixed base{'' if mixed == 1 else 's'} "
-            f"({', '.join(sorted({code for code in text if code in MIXED_CODES}))})"
-            if mixed
-            else ""
-        )
-    )
     if computed_assembly.status == "ok" and isinstance(result, MultiAssemblyResult):
-        total = len(result.members)
-        st.success(
-            f"{result.included_member_count} of {total} reads joined · {tail}",
-            icon=":material/merge:",
-        )
         left_out = [member for member in result.members if not member.included]
         if left_out:
             st.warning(
@@ -416,12 +387,6 @@ def _render_status(computed_assembly: ComputedAssembly) -> None:
                 "a read that doesn't overlap it is left out.",
                 icon=":material/link_off:",
             )
-    elif computed_assembly.status == "ok" and isinstance(result, AssemblyResult):
-        st.success(
-            f"2 reads joined, overlapping {result.overlap_length:,} bp at "
-            f"{result.percent_identity:.1f}% identity · {tail}",
-            icon=":material/merge:",
-        )
     elif computed_assembly.status == "rejected":
         st.warning(
             "Not joined: "
@@ -431,11 +396,60 @@ def _render_status(computed_assembly: ComputedAssembly) -> None:
         )
     elif computed_assembly.status == "not_implemented":
         st.info(computed_assembly.status_reason or "Not available yet.")
-    else:
+    elif computed_assembly.status != "ok":
         st.error(
             computed_assembly.status_reason
             or "This assembly could not be computed from the current reads."
         )
+
+
+def _assembly_summary(computed_assembly: ComputedAssembly) -> str:
+    """One line for the header: what was joined, and the consensus."""
+    result = computed_assembly.result
+    consensus = computed_assembly.consensus_record
+    parts: list[str] = []
+    if computed_assembly.status == "ok" and isinstance(result, MultiAssemblyResult):
+        parts.append(
+            f"{result.included_member_count} of {len(result.members)} reads joined"
+        )
+    elif computed_assembly.status == "ok" and isinstance(result, AssemblyResult):
+        parts.append(
+            f"2 reads joined, overlapping {result.overlap_length:,} bp at "
+            f"{result.percent_identity:.1f}% identity"
+        )
+    elif computed_assembly.status == "rejected":
+        parts.append("not joined")
+    else:
+        return ""
+    if consensus is not None and consensus.sequence:
+        parts.append(_consensus_summary(computed_assembly, len(consensus.sequence)))
+        text = consensus.sequence.upper()
+        unresolved = text.count("N")
+        if unresolved:
+            parts.append(f"{unresolved:,} N")
+        codes = sorted({code for code in text if code in MIXED_CODES})
+        mixed = sum(text.count(code) for code in codes)
+        if mixed:
+            parts.append(
+                f"{mixed:,} mixed base{'' if mixed == 1 else 's'} ({', '.join(codes)})"
+            )
+    if computed_assembly.definition.reverse_complement:
+        parts.append("reverse-complemented")
+    return " · ".join(parts)
+
+
+def _summary_help(
+    computed_assembly: ComputedAssembly, prepared_batch: PreparedBatch
+) -> str:
+    """The summary's tooltip: the strand, the trimmed ends and what N means."""
+    parts = [
+        _orientation_text(computed_assembly, prepared_batch),
+        _trimmed_ends_text(computed_assembly),
+    ]
+    consensus = computed_assembly.consensus_record
+    if consensus is not None and "N" in consensus.sequence.upper():
+        parts.append("N: the reads disagree there and no base leads by enough quality.")
+    return "\n\n".join(part for part in parts if part)
 
 
 def _consensus_summary(computed_assembly: ComputedAssembly, length: int) -> str:
@@ -443,18 +457,9 @@ def _consensus_summary(computed_assembly: ComputedAssembly, length: int) -> str:
     positions = computed_assembly.kept_positions
     if positions is None:
         return f"consensus {length:,} bp"
-    before, after = computed_assembly.trimmed_bases
-    trimmed = " and ".join(
-        part
-        for part in (
-            f"{before:,} at the start" if before else "",
-            f"{after:,} at the end" if after else "",
-        )
-        if part
-    )
     return (
         f"consensus {length:,} bp kept (positions {positions[0]:,}–"
-        f"{positions[1]:,}), {trimmed} trimmed"
+        f"{positions[1]:,})"
     )
 
 
@@ -511,62 +516,60 @@ def _member_rows(
     ]
 
 
+def _reads_table(member_rows: Sequence[Mapping[str, object]]) -> dict[str, object]:
+    """The reads, as a tab of the viewer's bottom pane: each row linked to its
+    read there by file name."""
+
+    def cell(value: object) -> str:
+        if value is None:
+            return ""
+        if isinstance(value, float):
+            return f"{value:.1f}"
+        if isinstance(value, int):
+            return f"{value:,}"
+        return str(value)
+
+    columns = (
+        ("read", "Read", False),
+        ("file", "File", False),
+        ("strand", "Strand", False),
+        ("kept (bp)", "Kept (bp)", True),
+        ("overlap (bp)", "Overlap (bp)", True),
+        ("identity (%)", "Identity (%)", True),
+        ("status", "Status", False),
+    )
+    shown = [
+        column for column in columns if any(column[0] in row for row in member_rows)
+    ]
+    return {
+        "id": "reads",
+        "label": "Reads",
+        "columns": [
+            {"label": label, "numeric": numeric} for _key, label, numeric in shown
+        ],
+        "rows": [
+            {
+                "source": str(row.get("file", "")),
+                "cells": [cell(row.get(key)) for key, _label, _numeric in shown],
+                "muted": str(row.get("status", "")).startswith(("left out", "not ")),
+            }
+            for row in member_rows
+        ],
+    }
+
+
 def _render_assembly_section(
     *,
     computed_assembly: ComputedAssembly,
     prepared_batch: PreparedBatch,
     render_classic: Callable[[], None],
+    use_classic_chart: bool,
+    show_trimmed_ends: bool,
+    member_rows: Sequence[Mapping[str, object]],
 ) -> None:
-    """The alignment viewer, or the previous Plotly chart behind a toggle."""
+    """The alignment viewer, filling the window with the reads as a tab under
+    it; or the previous Plotly chart with the reads below."""
     definition = computed_assembly.definition
-    heading_col, ends_col, flip_col, toggle_col = st.columns(
-        [4.4, 1.7, 1.6, 1.4], vertical_alignment="bottom"
-    )
-    with heading_col:
-        st.subheader("Aligned reads")
-    with flip_col:
-        flip_key = f"{_REVERSE_COMPLEMENT_KEY_PREFIX}.{definition.assembly_id}"
-        # Follow the saved setting (a dialog may have changed it).
-        st.session_state[flip_key] = definition.reverse_complement
-        st.toggle(
-            "Reverse-complement",
-            key=flip_key,
-            on_change=_store_reverse_complement,
-            args=(definition.assembly_id, flip_key),
-            help=(
-                "Show and export the whole assembly reverse-complemented: the "
-                "consensus, its FASTA and FASTQ, the alignment FASTA and the "
-                "reads below. Saved with the assembly."
-            ),
-        )
-    with toggle_col:
-        use_classic_chart = st.toggle(
-            "Classic chart",
-            key=_CLASSIC_CHART_KEY,
-            help="Show the previous Plotly chart instead of the alignment viewer.",
-        )
-    show_trimmed_ends = True
-    with ends_col:
-        if computed_assembly.kept is not None and not use_classic_chart:
-            show_trimmed_ends = st.toggle(
-                "Show trimmed ends",
-                value=True,
-                key=_SHOW_TRIMMED_ENDS_KEY,
-                help=(
-                    "Greyed, outside the amber lines. Off shows only the kept "
-                    "consensus; positions still count the whole consensus."
-                ),
-            )
-    st.caption(
-        " ".join(
-            part
-            for part in (
-                _orientation_text(computed_assembly, prepared_batch),
-                _trimmed_ends_text(computed_assembly),
-            )
-            if part
-        )
-    )
     render_removal_notice(_REMOVE_NOTICE_KEY, definition.assembly_id)
     if use_classic_chart:
         if computed_assembly.flipped:
@@ -575,6 +578,7 @@ def _render_assembly_section(
                 "reverse-complemented."
             )
         render_classic()
+        st.dataframe(list(member_rows), hide_index=True, width="stretch")
         return
     payload = build_assembly_viewer_payload_for(
         computed_assembly, prepared_batch, show_trimmed_ends=show_trimmed_ends
@@ -601,6 +605,8 @@ def _render_assembly_section(
         ),
         on_trim_read=partial(apply_trim_read, viewer_key, notice_key=_TRIM_NOTICE_KEY),
         focus=focus,
+        panes=True,
+        tables=[_reads_table(member_rows)],
         on_remove_read=partial(
             apply_remove_read,
             viewer_key,
@@ -647,19 +653,56 @@ def _trimmed_ends_text(computed_assembly: ComputedAssembly) -> str:
     positions = computed_assembly.kept_positions
     if positions is None:
         return ""
+    before, after = computed_assembly.trimmed_bases
+    trimmed = " and ".join(
+        part
+        for part in (
+            f"{before:,} at the start" if before else "",
+            f"{after:,} at the end" if after else "",
+        )
+        if part
+    )
     return (
-        "Its consensus ends are trimmed where they stay weak; the kept "
-        f"consensus, and its FASTA, starts at position {positions[0]:,}."
+        "Its consensus ends are trimmed where they stay weak"
+        + (f" ({trimmed})" if trimmed else "")
+        + f"; the kept consensus, and its FASTA, starts at position {positions[0]:,}."
     )
 
 
-def _render_consensus_downloads(
-    *,
-    consensus_record: SequenceRecord,
-    result: AssemblyComputationResult,
-    flipped: bool = False,
-    full_record: SequenceRecord | None = None,
-) -> None:
+@dataclass(frozen=True, slots=True)
+class _Download:
+    label: str
+    data: str
+    file_name: str
+    disabled: bool = False
+    help: str | None = None
+
+
+# A tab of the details dialog: its label and what draws it.
+_DetailsTab = tuple[str, Callable[[], object]]
+
+
+@st.dialog("Details", width="large")
+def _details_dialog(name: str, tabs: Sequence[_DetailsTab]) -> None:
+    """The consensus and the column tables that used to sit under the viewer."""
+    st.caption(name)
+    for tab, (_label, render) in zip(
+        st.tabs([label for label, _render in tabs]), tabs, strict=True
+    ):
+        with tab:
+            render()
+
+
+def _consensus_tools(
+    computed_assembly: ComputedAssembly,
+) -> tuple[list[_Download], list[_DetailsTab]]:
+    """The consensus downloads (with or without its trimmed ends, from the
+    checkbox drawn here) and the details dialog's tabs."""
+    result = computed_assembly.result
+    consensus_record = computed_assembly.consensus_record
+    if result is None or consensus_record is None or not consensus_record.sequence:
+        return [], []
+    full_record = computed_assembly.full_consensus_record
     trimmed_length = (
         0
         if full_record is None
@@ -680,40 +723,162 @@ def _render_consensus_downloads(
         result,
         consensus_name=consensus_record.name,
     )
-    if flipped:
+    if computed_assembly.flipped:
         alignment_fasta = reverse_complement_alignment_fasta(alignment_fasta)
-
-    st.subheader("Consensus FASTA")
-    st.code(consensus_fasta, wrap_lines=True)
-
-    consensus_col, fastq_col, alignment_col = st.columns(3)
-    with consensus_col:
-        st.download_button(
-            "Download consensus FASTA",
-            data=consensus_fasta,
-            file_name=f"{consensus_record.name}.fasta",
-            mime="text/plain",
-        )
-    with fastq_col:
-        st.download_button(
-            "Download consensus FASTQ",
-            data=(
+    downloads = [
+        _Download("Consensus FASTA", consensus_fasta, f"{consensus_record.name}.fasta"),
+        _Download(
+            "Consensus FASTQ",
+            (
                 to_fastq(consensus_record)
                 if consensus_record.qualities is not None
                 else ""
             ),
-            file_name=f"{consensus_record.name}.fastq",
-            mime="text/plain",
+            f"{consensus_record.name}.fastq",
             disabled=consensus_record.qualities is None,
             help="With each base's consensus quality (Phred+33).",
+        ),
+        _Download(
+            "Alignment FASTA", alignment_fasta, f"{consensus_record.name}.msa.fasta"
+        ),
+    ]
+    details: list[_DetailsTab] = [
+        ("Consensus", partial(st.code, consensus_fasta, wrap_lines=True))
+    ]
+    if isinstance(result, MultiAssemblyResult) and result.columns:
+        if result.aligned_member_sequences:
+            details.append(
+                (
+                    "Gapped reads",
+                    partial(
+                        st.dataframe,
+                        _multi_alignment_rows(result),
+                        hide_index=True,
+                        width="stretch",
+                    ),
+                )
+            )
+        details.append(
+            (
+                "Consensus columns",
+                partial(
+                    st.dataframe,
+                    [
+                        {
+                            "column": column.column_index,
+                            "consensus_base": column.consensus_base,
+                            "resolution": column.resolution,
+                            "support_counts": ", ".join(
+                                f"{base}:{count}"
+                                for base, count in column.support_counts
+                            ),
+                            "non_gap_members": column.non_gap_member_count,
+                            "gap_members": column.gap_member_count,
+                        }
+                        for column in result.columns
+                    ],
+                    hide_index=True,
+                    width="stretch",
+                ),
+            )
         )
-    with alignment_col:
-        st.download_button(
-            "Download alignment FASTA",
-            data=alignment_fasta,
-            file_name=f"{consensus_record.name}.msa.fasta",
-            mime="text/plain",
-        )
+    return downloads, details
+
+
+def _render_header_tools(
+    header: DeltaGenerator,
+    *,
+    computed_assembly: ComputedAssembly,
+    prepared_batch: PreparedBatch,
+    computed_assemblies: dict[str, ComputedAssembly],
+    export_selected_ids: frozenset[str],
+) -> tuple[bool, bool]:
+    """The rest of the header row: a one-line summary, then a ⋯ menu with this
+    assembly's downloads and details, its view switches, and the exports of
+    every assembly. Returns (Classic chart, Show trimmed ends)."""
+    definition = computed_assembly.definition
+    with header:
+        # The summary takes the room left in the row (and wraps inside it on a
+        # narrow window), which keeps the ⋯ menu at the row's end.
+        summary = _assembly_summary(computed_assembly)
+        if summary:
+            with st.container(width="stretch"):
+                st.caption(
+                    summary,
+                    help=_summary_help(computed_assembly, prepared_batch) or None,
+                )
+        else:
+            st.space("stretch")
+        with st.popover(
+            "",
+            icon=":material/more_vert:",
+            help="Downloads, details, view switches and every assembly's export",
+        ):
+            downloads, details = _consensus_tools(computed_assembly)
+            for download in downloads:
+                st.download_button(
+                    download.label,
+                    data=download.data,
+                    file_name=download.file_name,
+                    mime="text/plain",
+                    icon=":material/download:",
+                    on_click="ignore",
+                    width="stretch",
+                    disabled=download.disabled,
+                    help=download.help,
+                )
+            open_details = bool(details) and st.button(
+                "Details…",
+                icon=":material/table_view:",
+                help=", ".join(label for label, _render in details),
+                width="stretch",
+            )
+            st.divider()
+            flip_key = f"{_REVERSE_COMPLEMENT_KEY_PREFIX}.{definition.assembly_id}"
+            # Follow the saved setting (a dialog may have changed it).
+            st.session_state[flip_key] = definition.reverse_complement
+            st.toggle(
+                "Reverse-complement",
+                key=flip_key,
+                on_change=_store_reverse_complement,
+                args=(definition.assembly_id, flip_key),
+                help=(
+                    "Show and export the whole assembly reverse-complemented: the "
+                    "consensus, its FASTA and FASTQ, the alignment FASTA and the "
+                    "reads. Saved with the assembly."
+                ),
+            )
+            show_trimmed_ends = True
+            if computed_assembly.kept is not None and not st.session_state.get(
+                _CLASSIC_CHART_KEY, False
+            ):
+                show_trimmed_ends = st.toggle(
+                    "Show trimmed ends",
+                    value=True,
+                    key=_SHOW_TRIMMED_ENDS_KEY,
+                    help=(
+                        "Greyed, outside the amber lines. Off shows only the kept "
+                        "consensus; positions still count the whole consensus."
+                    ),
+                )
+            use_classic_chart = st.toggle(
+                "Classic chart",
+                key=_CLASSIC_CHART_KEY,
+                help="Show the previous Plotly chart instead of the alignment viewer.",
+            )
+            st.divider()
+            export_all = st.button(
+                "Export all assemblies…",
+                icon=":material/download:",
+                help="Every accepted assembly's consensus, as one FASTA or a ZIP.",
+                width="stretch",
+            )
+            _render_blast_all(computed_assemblies, export_selected_ids)
+    if open_details:
+        _details_dialog(definition.name, details)
+    elif export_all:
+        _export_dialog(computed_assemblies, export_selected_ids)
+    return bool(use_classic_chart), bool(show_trimmed_ends)
 
 
 def _effective_export_selected_ids(
@@ -755,12 +920,12 @@ def _build_assembly_blast_url(
     )
 
 
-def _render_assembly_sidebar_controls(
+def _sync_export_selection(
     *,
     assembly_definitions_by_id: dict[str, AssemblyDefinition],
-    computed_assemblies: dict[str, ComputedAssembly],
     export_selected_ids: frozenset[str],
 ) -> frozenset[str]:
+    """Every saved assembly is exported (the selection is kept in step)."""
     effective_export_selected_ids = _effective_export_selected_ids(
         assembly_definitions_by_id,
         export_selected_ids,
@@ -770,100 +935,100 @@ def _render_assembly_sidebar_controls(
             st.session_state,
             effective_export_selected_ids,
         )
-
-    with st.sidebar:
-        with st.popover(
-            "Export Assemblies",
-            key=_ASSEMBLY_SIDEBAR_EXPORT_POPOVER_KEY,
-            width="stretch",
-            icon=":material/download:",
-        ):
-            st.caption("Exports all accepted saved assemblies from the current batch.")
-
-            concatenate_batch = st.checkbox(
-                "Concatenate entries into a single FASTA",
-                value=True,
-                key=_ASSEMBLY_SIDEBAR_EXPORT_CONCATENATE_WIDGET_KEY,
-            )
-            if not concatenate_batch:
-                st.caption(
-                    "Individual consensus records will be bundled into a ZIP archive."
-                )
-
-            include_manifest = st.checkbox(
-                "Include manifest.json in ZIP export",
-                value=True,
-                key=_ASSEMBLY_SIDEBAR_EXPORT_INCLUDE_MANIFEST_WIDGET_KEY,
-                disabled=concatenate_batch,
-            )
-            filename_stem = st.text_input(
-                "Output filename stem",
-                value="abi-sauce-assemblies",
-                key=_ASSEMBLY_SIDEBAR_EXPORT_FILENAME_STEM_WIDGET_KEY,
-            )
-
-            try:
-                download_artifact = prepare_assembly_download(
-                    computed_assemblies,
-                    selected_ids=effective_export_selected_ids,
-                    concatenate_batch=bool(concatenate_batch),
-                    filename_stem=filename_stem,
-                    require_accepted=True,
-                    include_manifest=bool(include_manifest),
-                    fasta_line_width=None,
-                )
-            except ExportError as exc:
-                st.warning(str(exc))
-            else:
-                st.caption(
-                    f"{len(download_artifact.eligible_records)} exportable consensus "
-                    f"record(s) · {len(download_artifact.ineligible_reasons)} excluded"
-                )
-                if download_artifact.ineligible_reasons:
-                    with st.expander("Excluded from current export"):
-                        for (
-                            assembly_name,
-                            reasons,
-                        ) in download_artifact.ineligible_reasons:
-                            st.warning(f"{assembly_name}: {', '.join(reasons)}")
-
-                if not download_artifact.is_downloadable:
-                    st.warning(
-                        "No saved assemblies are eligible for this export selection."
-                    )
-                else:
-                    st.download_button(
-                        "Export Assemblies",
-                        data=download_artifact.data,
-                        file_name=download_artifact.filename,
-                        mime=download_artifact.mime,
-                        key="assembly.sidebar.export_button",
-                    )
-
-        st.divider()
-
-        blast_url = _build_assembly_blast_url(
-            computed_assemblies,
-            selected_ids=effective_export_selected_ids,
-        )
-        if blast_url is None:
-            st.caption(
-                "No accepted assembly consensus sequences are available for BLAST."
-            )
-        elif len(blast_url) > 60_000:
-            st.caption(
-                "Assembly batch is too large for a reliable BLAST URL; export FASTA "
-                "and paste/upload it in BLAST instead."
-            )
-        else:
-            st.link_button(
-                "BLAST Assemblies",
-                blast_url,
-                width="stretch",
-                icon=":material/rocket_launch:",
-            )
-
     return effective_export_selected_ids
+
+
+@st.dialog("Export assemblies")
+def _export_dialog(
+    computed_assemblies: dict[str, ComputedAssembly],
+    selected_ids: frozenset[str],
+) -> None:
+    """Every accepted assembly's consensus: one FASTA, or a ZIP of files."""
+    st.caption("Exports all accepted saved assemblies from the current batch.")
+    concatenate_batch = st.checkbox(
+        "Concatenate entries into a single FASTA",
+        value=True,
+        key=_ASSEMBLY_SIDEBAR_EXPORT_CONCATENATE_WIDGET_KEY,
+    )
+    if not concatenate_batch:
+        st.caption("Individual consensus records will be bundled into a ZIP archive.")
+    include_manifest = st.checkbox(
+        "Include manifest.json in ZIP export",
+        value=True,
+        key=_ASSEMBLY_SIDEBAR_EXPORT_INCLUDE_MANIFEST_WIDGET_KEY,
+        disabled=concatenate_batch,
+    )
+    filename_stem = st.text_input(
+        "Output filename stem",
+        value="abi-sauce-assemblies",
+        key=_ASSEMBLY_SIDEBAR_EXPORT_FILENAME_STEM_WIDGET_KEY,
+    )
+    try:
+        download_artifact = prepare_assembly_download(
+            computed_assemblies,
+            selected_ids=selected_ids,
+            concatenate_batch=bool(concatenate_batch),
+            filename_stem=filename_stem,
+            require_accepted=True,
+            include_manifest=bool(include_manifest),
+            fasta_line_width=None,
+        )
+    except ExportError as exc:
+        st.warning(str(exc))
+        return
+    st.caption(
+        f"{len(download_artifact.eligible_records)} exportable consensus "
+        f"record(s) · {len(download_artifact.ineligible_reasons)} excluded"
+    )
+    if download_artifact.ineligible_reasons:
+        with st.expander("Excluded from current export"):
+            for assembly_name, reasons in download_artifact.ineligible_reasons:
+                st.warning(f"{assembly_name}: {', '.join(reasons)}")
+    if not download_artifact.is_downloadable:
+        st.warning("No saved assemblies are eligible for this export selection.")
+        return
+    st.download_button(
+        "Download",
+        data=download_artifact.data,
+        file_name=download_artifact.filename,
+        mime=download_artifact.mime,
+        key="assembly.export_dialog.download",
+        icon=":material/download:",
+        on_click="ignore",
+        type="primary",
+    )
+
+
+def _render_blast_all(
+    computed_assemblies: dict[str, ComputedAssembly],
+    selected_ids: frozenset[str],
+) -> None:
+    """BLAST every accepted assembly's consensus, or say why not."""
+    blast_url = _build_assembly_blast_url(
+        computed_assemblies,
+        selected_ids=selected_ids,
+    )
+    if blast_url is None or len(blast_url) > 60_000:
+        st.button(
+            "BLAST all assemblies",
+            icon=":material/rocket_launch:",
+            disabled=True,
+            width="stretch",
+            help=(
+                "No accepted assembly consensus sequences to BLAST."
+                if blast_url is None
+                else "Too many for a reliable BLAST link: export them and "
+                "upload the FASTA to BLAST instead."
+            ),
+        )
+        return
+    st.link_button(
+        "BLAST all assemblies",
+        blast_url,
+        width="stretch",
+        icon=":material/rocket_launch:",
+        help="Opens NCBI BLAST with every accepted assembly's consensus.",
+    )
 
 
 def _read_labels(
@@ -1462,7 +1627,7 @@ def _delete_assembly_dialog(definition: AssemblyDefinition) -> None:
 
 parsed_batch = get_active_parsed_batch(st.session_state)
 if parsed_batch is None:
-    st.info("Load one or more .ab1 files from the workspace sidebar to begin.")
+    st.info("Add .ab1 files with + on the left to begin.")
     st.stop()
 
 # Plain sequences (FASTA/GenBank) are references, not reads to assemble.
@@ -1520,9 +1685,8 @@ computed_assemblies = compute_saved_assemblies_for_definitions(
     prepared_batch,
     tuple(assembly_definitions_by_id.values()),
 )
-effective_export_selected_ids = _render_assembly_sidebar_controls(
+effective_export_selected_ids = _sync_export_selection(
     assembly_definitions_by_id=assembly_definitions_by_id,
-    computed_assemblies=computed_assemblies,
     export_selected_ids=assembly_state.export_selected_assembly_ids,
 )
 
@@ -1548,8 +1712,11 @@ if st.session_state.get(_ASSEMBLY_SELECT_WIDGET_KEY) not in (
     # picker follows it rather than switching back to what it showed before.
     st.session_state.pop(_ASSEMBLY_SELECT_WIDGET_KEY, None)
 
-select_col, new_col, edit_col, delete_col = st.columns([5, 1, 1, 1])
-with select_col:
+# One header row: the picker, New / Edit / Delete, a summary and a ⋯ menu.
+assembly_header = st.container(
+    horizontal=True, vertical_alignment="center", gap="small"
+)
+with assembly_header:
     selected_assembly_id = cast(
         str,
         st.selectbox(
@@ -1562,48 +1729,36 @@ with select_col:
             ),
             key=_ASSEMBLY_SELECT_WIDGET_KEY,
             on_change=_remember_picked_assembly,
+            label_visibility="collapsed",
+            width=460,
         ),
     )
 set_selected_assembly_id(st.session_state, selected_assembly_id)
 
 selected_definition = assembly_definitions_by_id[selected_assembly_id]
 
-with new_col:
-    if st.button("New", use_container_width=True):
-        _create_assembly_dialog(
-            record_names=record_names, prepared_batch=prepared_batch
-        )
+with assembly_header:
+    new_clicked = st.button("New", icon=":material/add:")
+    edit_clicked = st.button("Edit", icon=":material/edit:")
+    delete_clicked = st.button("Delete", icon=":material/delete:")
 
-with edit_col:
-    if (
-        st.button(
-            "Edit",
-            use_container_width=True,
-            disabled=selected_definition is None,
-        )
-        and selected_definition is not None
-    ):
-        _edit_assembly_dialog(
-            selected_definition,
-            record_names=record_names,
-            record_annotations_by_name=record_annotations.display_labels_by_record,
-            existing_names=tuple(
-                definition.name
-                for definition in assembly_definitions_by_id.values()
-                if definition.assembly_id != selected_definition.assembly_id
-            ),
-        )
+if new_clicked:
+    _create_assembly_dialog(record_names=record_names, prepared_batch=prepared_batch)
 
-with delete_col:
-    if (
-        st.button(
-            "Delete",
-            use_container_width=True,
-            disabled=selected_definition is None,
-        )
-        and selected_definition is not None
-    ):
-        _delete_assembly_dialog(selected_definition)
+if edit_clicked:
+    _edit_assembly_dialog(
+        selected_definition,
+        record_names=record_names,
+        record_annotations_by_name=record_annotations.display_labels_by_record,
+        existing_names=tuple(
+            definition.name
+            for definition in assembly_definitions_by_id.values()
+            if definition.assembly_id != selected_definition.assembly_id
+        ),
+    )
+
+if delete_clicked:
+    _delete_assembly_dialog(selected_definition)
 
 if selected_definition is None:
     st.info("Select a saved assembly to inspect its current result.")
@@ -1611,7 +1766,14 @@ if selected_definition is None:
 
 selected_computed_assembly = computed_assemblies[selected_definition.assembly_id]
 selected_result = selected_computed_assembly.result
-_render_status(selected_computed_assembly)
+use_classic_chart, show_trimmed_ends = _render_header_tools(
+    assembly_header,
+    computed_assembly=selected_computed_assembly,
+    prepared_batch=prepared_batch,
+    computed_assemblies=computed_assemblies,
+    export_selected_ids=effective_export_selected_ids,
+)
+_render_problems(selected_computed_assembly)
 member_rows = _member_rows(selected_computed_assembly, prepared_batch)
 
 if selected_result is None:
@@ -1673,51 +1835,17 @@ def _render_classic_chart() -> None:
     )
 
 
+# The viewer fills the window from here down: nothing may follow it.
 _render_assembly_section(
     computed_assembly=selected_computed_assembly,
     prepared_batch=prepared_batch,
     render_classic=_render_classic_chart,
+    use_classic_chart=use_classic_chart,
+    show_trimmed_ends=show_trimmed_ends,
+    member_rows=member_rows,
 )
 
-st.markdown("**Reads**")
-st.dataframe(member_rows, hide_index=True, width="stretch")
-
-if consensus_record is not None and consensus_record.sequence:
-    _render_consensus_downloads(
-        consensus_record=consensus_record,
-        result=selected_result,
-        flipped=selected_computed_assembly.flipped,
-        full_record=selected_computed_assembly.full_consensus_record,
-    )
-
 if isinstance(selected_result, MultiAssemblyResult):
-    if selected_result.columns:
-        with st.expander("Column tables"):
-            if selected_result.aligned_member_sequences:
-                st.caption("Included reads, gapped")
-                st.dataframe(
-                    _multi_alignment_rows(selected_result),
-                    hide_index=True,
-                    width="stretch",
-                )
-            st.caption("Consensus columns")
-            st.dataframe(
-                [
-                    {
-                        "column": column.column_index,
-                        "consensus_base": column.consensus_base,
-                        "resolution": column.resolution,
-                        "support_counts": ", ".join(
-                            f"{base}:{count}" for base, count in column.support_counts
-                        ),
-                        "non_gap_members": column.non_gap_member_count,
-                        "gap_members": column.gap_member_count,
-                    }
-                    for column in selected_result.columns
-                ],
-                hide_index=True,
-                width="stretch",
-            )
     st.stop()
 
 left_source_filename, right_source_filename = selected_definition.source_filenames

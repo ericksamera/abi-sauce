@@ -186,9 +186,12 @@ function loadPrefs() {
       stepAll: stored.stepAll === true,
       bottom: Number.isFinite(bottom) && bottom > 0 ? bottom : null,
       bottomOpen: stored.bottomOpen !== false,
-      bottomTab: BOTTOM_TABS.includes(stored.bottomTab)
-        ? stored.bottomTab
-        : defaults.bottomTab,
+      // A built-in tab, or a page's own table ("table:<id>").
+      bottomTab:
+        BOTTOM_TABS.includes(stored.bottomTab) ||
+        /^table:[\w.-]{1,40}$/.test(stored.bottomTab || "")
+          ? stored.bottomTab
+          : defaults.bottomTab,
     };
   } catch {
     return defaults;
@@ -446,6 +449,9 @@ class AlignmentViewer {
     this.scrollY = 0;
     this.bottomWanted = null;
     this.proteinCount = 0;
+    // The page's own tables, as more tabs (see renderPageTables).
+    this.pageTables = [];
+    this.tabStrip = $(".abi-av-bottom .abi-tv-tabs");
     this.dividerDrag = null;
     this.lastPointer = null;
 
@@ -694,12 +700,91 @@ class AlignmentViewer {
     return tops.content;
   }
 
+  // The page's own tables (an assembly's reads, say), one tab each after the
+  // viewer's. A row naming one of the reads (its file) is linked to it.
+  renderPageTables() {
+    for (const table of this.pageTables) {
+      table.button.remove();
+      table.panel.remove();
+    }
+    this.pageTables = [];
+    const tables =
+      this.panes && Array.isArray(this.data.tables) ? this.data.tables : [];
+    const rowOf = new Map(this.rows.map((row, index) => [row.source, index]));
+    const spacer = this.tabStrip.querySelector(".abi-tv-spacer");
+    for (const table of tables) {
+      if (!table || !table.id || !Array.isArray(table.rows)) continue;
+      const tab = `table:${table.id}`;
+      const button = el("button", "abi-tv-tab");
+      button.type = "button";
+      button.setAttribute("role", "tab");
+      button.dataset.tab = tab;
+      this.tabStrip.insertBefore(button, spacer);
+      const panel = el("div", "abi-tv-panel");
+      panel.dataset.panel = tab;
+      panel.setAttribute("role", "tabpanel");
+      const columns = Array.isArray(table.columns) ? table.columns : [];
+      const head = el("tr");
+      for (const column of columns)
+        head.appendChild(
+          el("th", column.numeric ? "abi-av-num" : "", column.label || ""),
+        );
+      const body = table.rows.map((row) => {
+        const tr = el("tr", row.muted ? "abi-av-muted" : "");
+        const index = rowOf.get(row.source);
+        if (index !== undefined) {
+          tr.dataset.row = String(index);
+          tr.tabIndex = 0;
+          tr.title = "Click to pick this read";
+        }
+        (row.cells || []).forEach((cell, at) =>
+          tr.appendChild(
+            el(
+              "td",
+              columns[at]?.numeric ? "abi-av-num" : "",
+              cell === null || cell === undefined || cell === ""
+                ? "—"
+                : String(cell),
+            ),
+          ),
+        );
+        return tr;
+      });
+      const thead = el("thead");
+      thead.appendChild(head);
+      const tbody = el("tbody");
+      tbody.append(...body);
+      const element = el("table", "abi-av-table abi-av-page-table");
+      element.append(thead, tbody);
+      const wrap = el("div", "abi-av-tablewrap");
+      wrap.appendChild(element);
+      panel.appendChild(wrap);
+      this.bottomEl.appendChild(panel);
+      this.pageTables.push({
+        tab,
+        label: table.label || table.id,
+        count: table.rows.length,
+        button,
+        panel,
+        body: tbody,
+      });
+    }
+    this.tabButtons = [...this.tabStrip.querySelectorAll(".abi-tv-tab")];
+    this.panels = Object.fromEntries(
+      [...this.bottomEl.querySelectorAll(".abi-tv-panel")].map((panel) => [
+        panel.dataset.panel,
+        panel,
+      ]),
+    );
+  }
+
   availableTabs() {
     const tabs = [];
     if (this.proteinCount) tabs.push("proteins");
     tabs.push("disagreements");
     // Alleles by sample needs two samples and a site where they could differ.
     if (this.samples.length > 1 && !this.samplesEl.hidden) tabs.push("alleles");
+    for (const table of this.pageTables) tabs.push(table.tab);
     return tabs;
   }
 
@@ -712,6 +797,8 @@ class AlignmentViewer {
       disagreements: `Disagreements · ${fmt(this.disagreements.length)}`,
       alleles: "Alleles by sample",
     };
+    for (const table of this.pageTables)
+      labels[table.tab] = `${table.label} · ${fmt(table.count)}`;
     for (const button of this.tabButtons) {
       const name = button.dataset.tab;
       button.hidden = !tabs.includes(name);
@@ -892,6 +979,7 @@ class AlignmentViewer {
     this.renderTable();
     this.renderMatrix();
     this.renderProteins();
+    this.renderPageTables();
     this.applyTab();
     this.applyZoom();
     this.updateStatus();
@@ -1617,6 +1705,16 @@ class AlignmentViewer {
 
   // Alleles by sample: the picked read's sample, and the pointed-at read's.
   markMatrixRows() {
+    // The page's tables: the picked read's row, and the pointed-at one's.
+    for (const table of this.pageTables)
+      for (const tr of table.body.querySelectorAll("tr[data-row]")) {
+        const index = Number(tr.dataset.row);
+        tr.classList.toggle("abi-av-row-picked", index === this.selectedRow);
+        tr.classList.toggle(
+          "abi-av-row-pointed",
+          index === this.hoverRow && index !== this.selectedRow,
+        );
+      }
     if (!this.matrixBody || this.samplesEl.hidden) return;
     const picked =
       this.selectedRow === null ? null : this.sampleOfRow[this.selectedRow];
@@ -4500,9 +4598,44 @@ class AlignmentViewer {
     this.listen(this.mainEl, "scroll", () => this.onScroll(), {
       passive: true,
     });
-    for (const button of this.tabButtons)
-      this.listen(button, "click", () => this.showTab(button.dataset.tab));
+    // Tabs are delegated: the page's own tables add theirs on each load.
+    this.listen(this.tabStrip, "click", (event) => {
+      const button = event.target.closest?.(".abi-tv-tab");
+      if (button) this.showTab(button.dataset.tab);
+    });
     this.listen(this.collapseBtn, "click", () => this.toggleBottom());
+    // A page table's row: pointing at it bands its read, clicking picks it.
+    const pageRow = (event) =>
+      event.target.closest?.(".abi-av-page-table tr[data-row]") || null;
+    this.listen(this.bottomEl, "click", (event) => {
+      const tr = pageRow(event);
+      if (tr) this.selectRow(Number(tr.dataset.row), true);
+    });
+    this.listen(this.bottomEl, "keydown", (event) => {
+      const tr = pageRow(event);
+      if (tr && (event.key === "Enter" || event.key === " ")) {
+        event.preventDefault();
+        this.selectRow(Number(tr.dataset.row), true);
+      }
+    });
+    this.listen(this.bottomEl, "pointerover", (event) => {
+      if (!event.target.closest?.(".abi-av-page-table")) return;
+      const tr = pageRow(event);
+      const row = tr ? Number(tr.dataset.row) : null;
+      if (row === this.hoverRow) return;
+      this.hoverRow = row;
+      this.requestDraw();
+    });
+    this.listen(this.bottomEl, "pointerout", (event) => {
+      if (
+        !event.target.closest?.(".abi-av-page-table") ||
+        event.relatedTarget?.closest?.(".abi-av-page-table")
+      )
+        return;
+      if (this.hoverRow === null) return;
+      this.hoverRow = null;
+      this.requestDraw();
+    });
     this.listen(this.dividerEl, "mousedown", (event) => event.preventDefault());
     this.listen(this.dividerEl, "pointerdown", (event) => {
       if (!prefs.bottomOpen) return;

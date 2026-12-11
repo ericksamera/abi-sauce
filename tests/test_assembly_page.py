@@ -97,6 +97,21 @@ def test_new_assembly_makes_one_assembly_per_sample() -> None:
     assert "assembly.dialog.new.per_sample" not in app.session_state
 
 
+def _summary(app: AppTest) -> tuple[str, str]:
+    """The header's summary line and its tooltip."""
+    for caption in app.caption:
+        text = str(caption.value)
+        if "joined" in text:
+            return text, str(caption.proto.help)  # type: ignore[attr-defined]
+    raise AssertionError("no summary line")
+
+
+def _open_details(app: AppTest) -> None:
+    [details] = [button for button in app.button if button.label == "Details…"]
+    details.click().run()
+    assert not app.exception
+
+
 def _created(app: AppTest, name: str, reads: tuple[str, ...]) -> str:
     definition = create_assembly_definition(
         app.session_state,
@@ -127,14 +142,26 @@ def test_the_viewer_shows_an_assemblys_reads_as_one_sample() -> None:
     # The walk's last read doesn't overlap the longest: it is left out, and said so.
     assert payload["kind"] == "assembly"
     assert payload["reference"] is None
-    # The Assembly page keeps the viewer as tall as its rows, tables below.
-    assert "panes" not in payload
+    # The viewer fills the window, with the reads as a tab of its bottom pane;
+    # nothing follows it on the page.
+    assert payload["panes"] is True
+    [reads] = payload["tables"]
+    assert (reads["id"], reads["label"]) == ("reads", "Reads")
+    assert [row["source"] for row in reads["rows"]] == [
+        "C1_EM6_F_20211013_183745.ab1",
+        "D1_EM6_mid-F_20211013_183746.ab1",
+        "E1_EM6_R_20211013_183747.ab1",
+    ]
+    assert [row["muted"] for row in reads["rows"]] == [False, False, True]
+    assert list(app.main)[-1].type == "bidi_component"
+    assert not app.dataframe
+    assert not app.success
     assert [row["name"] for row in payload["rows"]] == ["EM6_F", "EM6_midF"]
     assert payload["samples"] == [{"name": "EM6", "rows": [0, 1]}]
     assert payload["disagreements"] == []
     alerts = " ".join(str(alert.value) for alert in app.warning)
     assert "Left out: EM6_R" in alerts
-    assert "2 of 3 reads joined" in str(app.success[0].value)
+    assert _summary(app)[0].startswith("2 of 3 reads joined · consensus ")
 
     _created(
         app, "EM7", ("G1_EM7_F_20211013_183749.ab1", "H1_EM7_R_20211013_183750.ab1")
@@ -152,7 +179,10 @@ def test_the_viewer_shows_an_assemblys_reads_as_one_sample() -> None:
         121,
     )
     assert conflict["why"].startswith("No base leads by only Q")
-    assert "2 N where reads disagree" in str(app.success[0].value)
+    summary, tooltip = _summary(app)
+    assert summary.startswith("2 reads joined, overlapping ")
+    assert summary.endswith(" · 2 N")
+    assert "N: the reads disagree there" in tooltip
 
 
 def test_a_read_opened_from_an_assembly_comes_back_to_it() -> None:
@@ -273,14 +303,10 @@ def test_an_assembly_can_be_reverse_complemented_from_the_page() -> None:
     app.run()
     assert not app.exception
     before = _component_payload(app, "abi_sauce_alignment_viewer")
-    captions = " ".join(str(caption.value) for caption in app.caption)
-    assert "On the strand of EM7_F, its first read." in captions
+    assert "On the strand of EM7_F, its first read." in _summary(app)[1]
+    # The downloads are in the header's ⋯ menu.
     labels = [getattr(button, "label", "") for button in app.get("download_button")]
-    assert {
-        "Download consensus FASTA",
-        "Download consensus FASTQ",
-        "Download alignment FASTA",
-    } <= set(labels)
+    assert labels == ["Consensus FASTA", "Consensus FASTQ", "Alignment FASTA"]
 
     app.toggle(key=f"assembly.reverse_complement.{em7}").set_value(True).run()
     assert not app.exception
@@ -293,8 +319,9 @@ def test_an_assembly_can_be_reverse_complemented_from_the_page() -> None:
         "reverse_complement" if row["strand"] == "forward" else "forward"
         for row in before["rows"]
     ]
-    captions = " ".join(str(caption.value) for caption in app.caption)
-    assert "Reverse-complemented: on the other strand from EM7_F" in captions
+    summary, tooltip = _summary(app)
+    assert summary.endswith(" · reverse-complemented")
+    assert "Reverse-complemented: on the other strand from EM7_F" in tooltip
 
 
 def test_new_assemblies_can_be_made_reverse_complemented() -> None:
@@ -359,11 +386,10 @@ def test_the_trimmed_consensus_ends_can_be_hidden_or_downloaded() -> None:
     )
     app.run()
     assert not app.exception
-    [status] = [str(item.value) for item in app.success if "joined" in str(item.value)]
-    assert "consensus 340 bp kept (positions 61–400)" in status
-    assert "60 at the start and 100 at the end trimmed" in status
-    captions = " ".join(str(caption.value) for caption in app.caption)
-    assert "starts at position 61" in captions
+    summary, tooltip = _summary(app)
+    assert "consensus 340 bp kept (positions 61–400)" in summary
+    assert "(60 at the start and 100 at the end)" in tooltip
+    assert "starts at position 61" in tooltip
 
     shown = _component_payload(app, "abi_sauce_alignment_viewer")
     assert shown["kept"] is not None
@@ -371,9 +397,13 @@ def test_the_trimmed_consensus_ends_can_be_hidden_or_downloaded() -> None:
     # The reads' disagreement at template 120-121 is in the kept part.
     assert len(shown["disagreements"]) == 1
 
+    # The consensus is in the details dialog, from the header's ⋯ menu.
+    assert not app.code
+    _open_details(app)
     [fasta] = [block for block in app.code if str(block.value).startswith(">EM7")]
     assert len(str(fasta.value).splitlines()[1]) == 340
     app.checkbox(key="assembly.downloads.include_trimmed_ends").check().run()
+    _open_details(app)
     [fasta] = [block for block in app.code if str(block.value).startswith(">EM7")]
     assert len(str(fasta.value).splitlines()[1]) == 500
 
@@ -411,3 +441,53 @@ def test_new_assemblies_can_call_mixed_bases() -> None:
         assert definition.config.call_mixed_bases
         assert definition.config.mixed_agreement == 70.0
         assert definition.config.disagreement_min_quality == 20
+
+
+def test_the_header_is_one_row_and_the_menu_holds_the_rest() -> None:
+    app = _assembly_app()
+    app.session_state["abi_sauce.assembly.auto_prompted_signature"] = "skip"
+    app.run()
+    _created(
+        app,
+        "EM6",
+        (
+            "C1_EM6_F_20211013_183745.ab1",
+            "D1_EM6_mid-F_20211013_183746.ab1",
+            "E1_EM6_R_20211013_183747.ab1",
+        ),
+    )
+    app.run()
+    assert not app.exception
+    # No title, description, banner for what worked, or headings; no sidebar.
+    assert not app.title
+    assert not app.subheader
+    assert not app.success
+    assert not app.sidebar.children
+    picker = app.selectbox(key="assembly.selected_assembly_widget")
+    assert "COLLAPSED" in str(picker.label_visibility)
+    assert {"New", "Edit", "Delete", "Details…", "Export all assemblies…"} <= {
+        button.label for button in app.button
+    }
+    # (Show trimmed ends joins them when the consensus ends are trimmed.)
+    assert {toggle.label for toggle in app.toggle} == {
+        "Reverse-complement",
+        "Classic chart",
+    }
+
+    _open_details(app)
+    assert [tab.label for tab in app.tabs] == [
+        "Consensus",
+        "Gapped reads",
+        "Consensus columns",
+    ]
+    assert len(app.dataframe) == 2
+
+    [export] = [b for b in app.button if b.label == "Export all assemblies…"]
+    export.click().run()
+    assert not app.exception
+    [download] = [
+        button
+        for button in app.get("download_button")
+        if getattr(button, "label", "") == "Download"
+    ]
+    assert download is not None

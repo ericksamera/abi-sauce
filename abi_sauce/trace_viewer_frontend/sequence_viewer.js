@@ -31,6 +31,19 @@ const MAX_LABEL_ROWS = 4;
 const MENU_FEATURES = 5;
 // At most this many matches become features in one go.
 const MAX_MATCH_FEATURES = 200;
+// Panes (the Sequence Viewer page): the view fills the window below its top,
+// as the trace viewer does. The sequence is the main pane; the map, the
+// circular map and the feature table are tabs of a bottom pane.
+const FILL_GAP = 12;
+const MIN_FILL_HEIGHT = 520;
+const MIN_MAIN_HEIGHT = 160;
+const MIN_BOTTOM_HEIGHT = 96;
+const DEFAULT_BOTTOM_SHARE = 0.34;
+const BOTTOM_TABS = ["map", "circular", "features"];
+// A circular record's sequence loops when scrolled past either end: it is
+// drawn three times and the scroll kept in the middle copy. Up to this length
+// (the copies are real lines).
+const LOOP_MAX_BASES = 120000;
 
 const IUPAC = {
   A: "A",
@@ -79,13 +92,26 @@ const prefs = loadPrefs();
 const viewers = new WeakMap();
 
 function loadPrefs() {
-  const defaults = { features: true, translation: true, bothStrands: false };
+  const defaults = {
+    features: true,
+    translation: true,
+    bothStrands: false,
+    bottom: null,
+    bottomOpen: true,
+    bottomTab: "map",
+  };
   try {
     const stored = JSON.parse(window.localStorage.getItem(PREFS_KEY) || "{}");
+    const bottom = Number(stored.bottom);
     return {
       features: stored.features !== false,
       translation: stored.translation !== false,
       bothStrands: stored.bothStrands === true,
+      bottom: Number.isFinite(bottom) && bottom > 0 ? bottom : null,
+      bottomOpen: stored.bottomOpen !== false,
+      bottomTab: BOTTOM_TABS.includes(stored.bottomTab)
+        ? stored.bottomTab
+        : defaults.bottomTab,
     };
   } catch (_error) {
     return defaults;
@@ -234,6 +260,7 @@ const TEMPLATE = `
         <label class="abi-tv-ctl abi-sv-if-features"><input type="checkbox" class="abi-sv-show-features">Features</label>
         <label class="abi-tv-ctl abi-sv-if-features"><input type="checkbox" class="abi-sv-show-translation">Translation</label>
         <label class="abi-tv-ctl"><input type="checkbox" class="abi-sv-show-both">Both strands</label>
+        <label class="abi-tv-ctl abi-tv-orient abi-sv-orient" title="Show this sequence as its reverse complement. It is saved with the sequence, so exports, BLAST and alignments use it too." hidden><input type="checkbox" role="switch" class="abi-tv-switch abi-sv-rc">Reverse-complement</label>
         <input type="search" class="abi-tv-find abi-sv-find" placeholder="Find bases or a feature" aria-label="Find bases or a feature" spellcheck="false" autocomplete="off">
         <span class="abi-tv-find-count" role="status"></span>
         <span class="abi-tv-spacer"></span>
@@ -252,6 +279,19 @@ const TEMPLATE = `
         <button type="button" class="abi-tv-btn abi-sv-edit" hidden>Edit</button>
         <button type="button" class="abi-tv-btn abi-sv-delete" hidden>Delete</button>
       </div>
+    </div>
+    <div class="abi-tv-divider abi-sv-divider" role="separator" aria-orientation="horizontal" tabindex="0" aria-label="Resize the bottom pane" title="Drag to resize the bottom pane. Double-click to hide or show it." hidden><i></i></div>
+    <div class="abi-tv-bottom abi-sv-bottom" hidden>
+      <div class="abi-tv-tabs" role="tablist" aria-label="About this sequence">
+        <button type="button" role="tab" class="abi-tv-tab" data-tab="map">Map</button>
+        <button type="button" role="tab" class="abi-tv-tab" data-tab="circular">Circular map</button>
+        <button type="button" role="tab" class="abi-tv-tab" data-tab="features">Features</button>
+        <span class="abi-tv-spacer"></span>
+        <button type="button" class="abi-tv-btn abi-tv-collapse" aria-expanded="true"></button>
+      </div>
+      <div class="abi-tv-panel" data-panel="map" role="tabpanel"></div>
+      <div class="abi-tv-panel" data-panel="circular" role="tabpanel"><div class="abi-sv-map abi-sv-circmap"></div></div>
+      <div class="abi-tv-panel" data-panel="features" role="tabpanel"></div>
     </div>
   </div>
   <div class="abi-tv-menu abi-sv-menu" role="menu" hidden></div>
@@ -286,6 +326,36 @@ class SequenceViewer {
     this.showTranslation = $(".abi-sv-show-translation");
     this.showBoth = $(".abi-sv-show-both");
     this.probe = $(".abi-tv-probe");
+    this.seqPanel = $(".abi-sv-seqpanel");
+    this.toolbarEl = $(".abi-sv-seqpanel .abi-tv-toolbar");
+    this.statusEl = $(".abi-sv-status");
+    this.orientEl = $(".abi-sv-orient");
+    this.rcInput = $(".abi-sv-rc");
+    this.dividerEl = $(".abi-sv-divider");
+    this.bottomEl = $(".abi-sv-bottom");
+    this.collapseBtn = $(".abi-sv-bottom .abi-tv-collapse");
+    this.tabStrip = $(".abi-sv-bottom .abi-tv-tabs");
+    this.tabButtons = [...this.tabStrip.querySelectorAll(".abi-tv-tab")];
+    this.panels = Object.fromEntries(
+      [...this.bottomEl.querySelectorAll(".abi-tv-panel")].map((panel) => [
+        panel.dataset.panel,
+        panel,
+      ]),
+    );
+    this.circEl = $(".abi-sv-circmap");
+
+    // Panes: set from the payload (see setPanes).
+    this.panes = false;
+    this.fillHeight = 0;
+    this.dividerDrag = null;
+    // The circular loop: whether it is on, its copies' height and where the
+    // middle copy starts.
+    this.looping = false;
+    this.lapHeight = 0;
+    this.lapTop = 0;
+    this.lap = null;
+    this.smoothUntil = 0;
+    this.viewMarkers = [];
 
     this.data = null;
     this.signature = null;
@@ -301,7 +371,6 @@ class SequenceViewer {
     this.selRange = null;
     this.perLine = 0;
     this.lineTops = [];
-    this.viewMarker = null;
     this.listeners = [];
 
     this.showFeatures.checked = prefs.features;
@@ -319,6 +388,7 @@ class SequenceViewer {
 
   destroy() {
     this.resizeObserver?.disconnect();
+    clearTimeout(this.settleTimer);
     for (const remove of this.listeners) remove();
     this.listeners = [];
     this.root.remove();
@@ -331,6 +401,11 @@ class SequenceViewer {
     this.setTrigger = setTriggerValue || null;
     const mode = data.mode === "features" ? "features" : "viewer";
     const editable = mode === "viewer" && Boolean(data.editable);
+    this.setPanes(mode === "viewer" && data.panes === true);
+    // The Reverse-complement switch: saved with the sequence by the page.
+    this.orientEl.hidden = !(mode === "viewer" && data.can_orient);
+    this.rcInput.checked = data.orientation === "reverse_complement";
+    this.rcInput.disabled = false;
     const signature = `${mode}\u0000${data.record}\u0000${data.orientation}\u0000${data.length}\u0000${data.features.length}\u0000${data.features_key ?? ""}\u0000${data.sequence.slice(0, 64)}`;
     if (signature !== this.signature) {
       this.signature = signature;
@@ -338,11 +413,138 @@ class SequenceViewer {
       this.editable = editable;
       this.closeMenu();
       this.load(data);
-    } else if (editable !== this.editable) {
-      this.editable = editable;
+    } else {
+      if (editable !== this.editable) this.editable = editable;
+      this.data = { ...this.data, unsaved: data.unsaved };
       this.updateStatus();
+      // A rerun can change what sits above the view (a notice, say).
+      this.fitToWindow();
     }
     this.applySelection(data);
+    // On a first mount the page may not have laid out yet.
+    if (this.panes) requestAnimationFrame(() => this.fitToWindow());
+  }
+
+  // ---- panes ----------------------------------------------------------------
+
+  // Move the map and the table into the bottom pane's tabs (panes are only
+  // ever turned on: the dialog's view never has them).
+  setPanes(on) {
+    if (!on || this.panes) return;
+    this.panes = true;
+    this.root.classList.add("abi-sv-panes");
+    this.dividerEl.hidden = false;
+    this.bottomEl.hidden = false;
+    this.panels.map.appendChild(this.mapEl);
+    this.panels.features.appendChild(this.tableWrap);
+    const block = this.root.closest('[data-testid="stMainBlockContainer"]');
+    if (block) this.resizeObserver?.observe(block);
+  }
+
+  // Fill the window from the view's top down, less FILL_GAP. Below
+  // MIN_FILL_HEIGHT the panes keep their minimums and the page scrolls.
+  fitToWindow() {
+    if (!this.panes || !this.data || !this.root.isConnected) return;
+    const scroller = this.root.closest('[data-testid="stMain"]');
+    const top =
+      this.root.getBoundingClientRect().top +
+      (scroller ? scroller.scrollTop : window.scrollY);
+    const height = Math.max(
+      MIN_FILL_HEIGHT,
+      Math.floor(window.innerHeight - top - FILL_GAP),
+    );
+    if (height !== this.fillHeight) {
+      this.fillHeight = height;
+      this.root.style.height = `${height}px`;
+    }
+    this.layoutPanes();
+  }
+
+  // The bottom pane's height; the sequence takes the rest.
+  layoutPanes() {
+    if (!this.panes) return;
+    const open = prefs.bottomOpen;
+    this.root.classList.toggle("abi-tv-closed", !open);
+    this.collapseBtn.textContent = open ? "▾" : "▴";
+    this.collapseBtn.setAttribute("aria-expanded", String(open));
+    this.collapseBtn.title = open
+      ? "Hide the bottom pane"
+      : "Show the bottom pane";
+    this.collapseBtn.setAttribute("aria-label", this.collapseBtn.title);
+    if (!open) {
+      this.bottomEl.style.height = "";
+    } else {
+      const outer = (node) => {
+        if (node.hidden) return 0;
+        const style = getComputedStyle(node);
+        return (
+          node.offsetHeight +
+          parseFloat(style.marginTop || "0") +
+          parseFloat(style.marginBottom || "0")
+        );
+      };
+      const total = this.fillHeight || this.root.clientHeight;
+      const others = [this.toolbarEl, this.statusEl, this.dividerEl].reduce(
+        (sum, node) => sum + outer(node),
+        0,
+      );
+      const room = total - others;
+      const wanted = prefs.bottom ?? Math.round(room * DEFAULT_BOTTOM_SHARE);
+      const height = clamp(
+        wanted,
+        MIN_BOTTOM_HEIGHT,
+        Math.max(MIN_BOTTOM_HEIGHT, room - MIN_MAIN_HEIGHT),
+      );
+      this.bottomWanted = height;
+      this.bottomEl.style.height = `${Math.floor(height)}px`;
+      // The circular map fits the pane, under its tabs.
+      this.circEl.style.setProperty(
+        "--abi-sv-circ-height",
+        `${Math.max(160, Math.floor(height) - 60)}px`,
+      );
+    }
+    this.setupLoop();
+  }
+
+  availableTabs() {
+    const tabs = ["map"];
+    if (this.data?.topology === "circular") tabs.push("circular");
+    if (this.features?.length) tabs.push("features");
+    return tabs;
+  }
+
+  applyTab() {
+    if (!this.panes || !this.data) return;
+    const tabs = this.availableTabs();
+    const tab = tabs.includes(prefs.bottomTab) ? prefs.bottomTab : tabs[0];
+    const labels = {
+      map: "Map",
+      circular: "Circular map",
+      features: `Features · ${fmt(this.features.length)}`,
+    };
+    for (const button of this.tabButtons) {
+      const name = button.dataset.tab;
+      button.hidden = !tabs.includes(name);
+      button.textContent = labels[name];
+      button.setAttribute("aria-selected", String(name === tab));
+    }
+    for (const [name, panel] of Object.entries(this.panels))
+      panel.hidden = name !== tab;
+  }
+
+  showTab(tab) {
+    prefs.bottomTab = tab;
+    prefs.bottomOpen = true;
+    savePrefs();
+    this.applyTab();
+    this.layoutPanes();
+    this.markSelection();
+  }
+
+  toggleBottom() {
+    prefs.bottomOpen = !prefs.bottomOpen;
+    savePrefs();
+    this.layoutPanes();
   }
 
   load(data) {
@@ -368,10 +570,12 @@ class SequenceViewer {
     this.layout.classList.toggle("abi-sv-linear", data.topology !== "circular");
     this.layout.classList.toggle("abi-sv-plain", this.features.length === 0);
     this.renderTable();
+    this.applyTab();
     this.renderSequence(true);
     this.renderMap();
     this.runFind();
     this.updateStatus();
+    this.fitToWindow();
   }
 
   // A feature picked in the dialog (viewer mode) or the one to highlight in
@@ -527,7 +731,8 @@ class SequenceViewer {
       }
     });
 
-    const fragment = document.createDocumentFragment();
+    // One copy of the lines (a lap); a circular record's loop adds two more.
+    const fragment = el("div", "abi-sv-lap");
     for (let line = 0; line < lineCount; line += 1) {
       fragment.appendChild(
         this.buildLine(line, {
@@ -546,12 +751,92 @@ class SequenceViewer {
           `Showing the first ${fmt(this.shownLength)} of ${fmt(data.length)} bases.`,
         ),
       );
+    } else if (data.topology === "circular") {
+      // Where the sequence joins its start again.
+      fragment.appendChild(
+        el("div", "abi-sv-origin", `↻ origin · ${fmt(data.length)} joins 1`),
+      );
     }
+    this.lap = fragment;
+    this.looping = false;
     this.seqEl.replaceChildren(fragment);
-    this.lineTops = [...this.seqEl.querySelectorAll(".abi-sv-line")].map(
+    this.setupLoop(anchor ?? null, true);
+  }
+
+  // ---- the circular loop ----------------------------------------------------
+
+  // A circular record loops (when it doesn't fit in the pane): a copy of the
+  // lines above and below, and the scroll kept in the middle copy, so the
+  // pane scrolls on past either end.
+  canLoop() {
+    const data = this.data;
+    return (
+      this.mode === "viewer" &&
+      data?.topology === "circular" &&
+      data.length <= LOOP_MAX_BASES &&
+      this.shownLength === data.length
+    );
+  }
+
+  setupLoop(anchor = this.viewRange?.[0] ?? null, rendered = false) {
+    if (!this.lap || !this.lap.isConnected) return;
+    const want =
+      this.canLoop() && this.lap.offsetHeight > this.seqEl.clientHeight;
+    if (want !== this.looping) {
+      for (const copy of this.seqEl.querySelectorAll(".abi-sv-lap-copy"))
+        copy.remove();
+      if (want) {
+        for (const before of [true, false]) {
+          const copy = this.lap.cloneNode(true);
+          copy.classList.add("abi-sv-lap-copy");
+          copy.setAttribute("aria-hidden", "true");
+          if (before) this.seqEl.insertBefore(copy, this.lap);
+          else this.seqEl.appendChild(copy);
+        }
+      }
+      this.looping = want;
+      rendered = true;
+      if (this.data) this.updateStatus();
+    }
+    this.lapTop = this.lap.offsetTop;
+    this.lapHeight = this.lap.offsetHeight;
+    // The origin row ends the lap: a view starting there starts at 1.
+    const origin = this.lap.querySelector(".abi-sv-origin");
+    this.originTop = origin ? origin.offsetTop : null;
+    this.lineTops = [...this.lap.querySelectorAll(".abi-sv-line")].map(
       (node) => node.offsetTop,
     );
-    if (anchor) this.scrollToPosition(anchor, false);
+    if (rendered) {
+      if (anchor) this.scrollToPosition(anchor, false);
+      // Opening a looping record: its start, with the origin just above.
+      else if (this.looping && this.originTop !== null)
+        this.seqEl.scrollTop = this.originTop - this.lapHeight - 4;
+    }
+    this.updateViewRange();
+  }
+
+  // Keep the scroll in the middle copy: the copies are the same, so the jump
+  // by one lap doesn't show.
+  wrapScroll() {
+    if (!this.looping || this.lapHeight <= 0) return;
+    const top = this.seqEl.scrollTop;
+    const lap = this.lapHeight;
+    if (top < this.lapTop - lap / 2) this.seqEl.scrollTop = top + lap;
+    else if (top >= this.lapTop + lap / 2) this.seqEl.scrollTop = top - lap;
+  }
+
+  onScroll() {
+    this.closeMenu();
+    if (this.looping) {
+      // Not while a smooth scroll is on its way: after it.
+      clearTimeout(this.settleTimer);
+      if (performance.now() > this.smoothUntil) this.wrapScroll();
+      else
+        this.settleTimer = setTimeout(() => {
+          this.wrapScroll();
+          this.updateViewRange();
+        }, 160);
+    }
     this.updateViewRange();
   }
 
@@ -732,29 +1017,44 @@ class SequenceViewer {
       0,
       this.lineTops.length - 1,
     );
-    this.seqEl.scrollTo({
-      top: Math.max(0, this.lineTops[line] - 8),
-      behavior: smooth ? "smooth" : "auto",
-    });
+    let top = Math.max(0, this.lineTops[line] - 8);
+    if (this.looping) {
+      // The copy of that line nearest to where the pane is now.
+      const now = this.seqEl.scrollTop;
+      top = [top - this.lapHeight, top, top + this.lapHeight].reduce(
+        (best, option) =>
+          Math.abs(option - now) < Math.abs(best - now) ? option : best,
+      );
+      // No wrapping while it glides there (that would stop it): after it.
+      if (smooth) this.smoothUntil = performance.now() + 1500;
+    }
+    this.seqEl.scrollTo({ top, behavior: smooth ? "smooth" : "auto" });
   }
 
+  // The positions in view: [from, to], or [from, to, true] when the view runs
+  // past the end of a looping record into its start.
   updateViewRange() {
     if (!this.lineTops.length) return;
-    const top = this.seqEl.scrollTop;
+    let top = this.seqEl.scrollTop;
+    if (this.looping && this.lapHeight > 0) {
+      const lap = this.lapHeight;
+      top = this.lapTop + ((((top - this.lapTop) % lap) + lap) % lap);
+      // Past the last line, in the origin row: the view starts at 1.
+      if (this.originTop !== null && top >= this.originTop - 4) top -= lap;
+    }
     const bottom = top + this.seqEl.clientHeight;
+    const tops = this.lineTops;
     let first = 0;
-    while (
-      first + 1 < this.lineTops.length &&
-      this.lineTops[first + 1] <= top + 4
-    )
-      first += 1;
-    let last = first;
-    while (last + 1 < this.lineTops.length && this.lineTops[last + 1] < bottom)
-      last += 1;
-    this.viewRange = [
-      first * this.perLine + 1,
-      Math.min(this.shownLength, (last + 1) * this.perLine),
-    ];
+    while (first + 1 < tops.length && tops[first + 1] <= top + 4) first += 1;
+    const lapEnd = this.lapTop + this.lapHeight;
+    const wraps = this.looping && bottom > lapEnd;
+    const until = wraps ? bottom - this.lapHeight : bottom;
+    let last = wraps ? 0 : first;
+    while (last + 1 < tops.length && tops[last + 1] < until) last += 1;
+    const from = first * this.perLine + 1;
+    const to = Math.min(this.shownLength, (last + 1) * this.perLine);
+    this.viewRange = wraps && to < from ? [from, to, true] : [from, to];
+    if (wraps && to >= from) this.viewRange = [1, this.shownLength];
     this.drawViewMarker();
   }
 
@@ -764,12 +1064,16 @@ class SequenceViewer {
   // the dialog gets the circular map, and no map for a linear record.
   renderMap() {
     const data = this.data;
-    this.viewMarker = null;
+    this.viewMarkers = [];
     let map = null;
     if (this.mode === "viewer") map = this.linearMap();
     else if (data.topology === "circular") map = this.circularMap();
     if (map) this.mapEl.replaceChildren(map);
     else this.mapEl.replaceChildren();
+    // Panes: the circular map is a tab of its own.
+    if (this.panes && this.mode === "viewer" && data.topology === "circular")
+      this.circEl.replaceChildren(this.circularMap());
+    else this.circEl.replaceChildren();
     this.drawViewMarker();
     this.markSelection();
   }
@@ -804,8 +1108,9 @@ class SequenceViewer {
       role: "img",
       "aria-label": `Circular map of ${data.name}`,
     });
-    this.viewMarker = svg("path", { class: "abi-sv-view" });
-    root.appendChild(this.viewMarker);
+    const marker = svg("path", { class: "abi-sv-view" });
+    this.viewMarkers.push({ kind: "circular", nodes: [marker] });
+    root.appendChild(marker);
     root.appendChild(
       svg("circle", {
         cx: CIRCLE.cx,
@@ -1020,13 +1325,12 @@ class SequenceViewer {
       role: "img",
       "aria-label": `Linear map of ${data.name}`,
     });
-    this.viewMarker = svg("rect", {
-      class: "abi-sv-view",
-      y: 2,
-      height: height - 4,
-      rx: 4,
-    });
-    root.appendChild(this.viewMarker);
+    // Two boxes: the view of a looping record can run past its end.
+    const markers = [0, 1].map(() =>
+      svg("rect", { class: "abi-sv-view", y: 2, height: height - 4, rx: 4 }),
+    );
+    this.viewMarkers.push({ kind: "linear", nodes: markers });
+    root.append(...markers);
     root.appendChild(
       svg("line", {
         x1: LINEAR.margin,
@@ -1121,32 +1425,45 @@ class SequenceViewer {
   }
 
   drawViewMarker() {
-    const marker = this.viewMarker;
-    if (!marker || !this.viewRange || !this.data) return;
-    const [from, to] = this.viewRange;
-    if (this.showsCircularMap()) {
-      const a = this.angle(from);
-      const b = this.angle(to + 1);
-      if (b - a >= 2 * Math.PI - 0.01) {
-        marker.setAttribute("d", "");
-        return;
+    if (!this.viewRange || !this.data) return;
+    const [from, to, wrapped] = this.viewRange;
+    for (const { kind, nodes } of this.viewMarkers) {
+      if (kind === "circular") {
+        const [marker] = nodes;
+        const a = this.angle(from);
+        const b = this.angle(to + 1) + (wrapped ? 2 * Math.PI : 0);
+        if (b - a >= 2 * Math.PI - 0.01) {
+          marker.setAttribute("d", "");
+          continue;
+        }
+        const inner = 92;
+        const outer = CIRCLE.r + 10;
+        const [x0, y0] = this.point(inner, a);
+        const [x1, y1] = this.point(outer, a);
+        const [x2, y2] = this.point(outer, b);
+        const [x3, y3] = this.point(inner, b);
+        const large = b - a > Math.PI ? 1 : 0;
+        marker.setAttribute(
+          "d",
+          `M${x0.toFixed(1)},${y0.toFixed(1)} L${x1.toFixed(1)},${y1.toFixed(1)} A${outer},${outer} 0 ${large} 1 ${x2.toFixed(1)},${y2.toFixed(1)} L${x3.toFixed(1)},${y3.toFixed(1)} A${inner},${inner} 0 ${large} 0 ${x0.toFixed(1)},${y0.toFixed(1)} Z`,
+        );
+        continue;
       }
-      const inner = 92;
-      const outer = CIRCLE.r + 10;
-      const [x0, y0] = this.point(inner, a);
-      const [x1, y1] = this.point(outer, a);
-      const [x2, y2] = this.point(outer, b);
-      const [x3, y3] = this.point(inner, b);
-      const large = b - a > Math.PI ? 1 : 0;
-      marker.setAttribute(
-        "d",
-        `M${x0.toFixed(1)},${y0.toFixed(1)} L${x1.toFixed(1)},${y1.toFixed(1)} A${outer},${outer} 0 ${large} 1 ${x2.toFixed(1)},${y2.toFixed(1)} L${x3.toFixed(1)},${y3.toFixed(1)} A${inner},${inner} 0 ${large} 0 ${x0.toFixed(1)},${y0.toFixed(1)} Z`,
-      );
-    } else {
-      const x0 = this.linearX(from) - 3;
-      const x1 = this.linearX(to) + 3;
-      marker.setAttribute("x", x0.toFixed(1));
-      marker.setAttribute("width", Math.max(6, x1 - x0).toFixed(1));
+      const spans = wrapped
+        ? [
+            [from, this.data.length],
+            [1, to],
+          ]
+        : [[from, to]];
+      nodes.forEach((marker, index) => {
+        const span = spans[index];
+        marker.style.display = span ? "" : "none";
+        if (!span) return;
+        const x0 = this.linearX(span[0]) - 3;
+        const x1 = this.linearX(span[1]) + 3;
+        marker.setAttribute("x", x0.toFixed(1));
+        marker.setAttribute("width", Math.max(6, x1 - x0).toFixed(1));
+      });
     }
   }
 
@@ -1163,7 +1480,19 @@ class SequenceViewer {
     this.renderSequence(true);
     this.markSelection();
     this.updateStatus();
-    if (this.selected && scroll) this.scrollToPosition(this.selected.start);
+    if (this.selected && scroll)
+      this.scrollToPosition(this.featureScrollStart(this.selected));
+  }
+
+  // Where to show a feature from: its start, or for one across the origin of
+  // a circular record, the part before the origin (where it begins).
+  featureScrollStart(feature) {
+    const parts = [...feature.parts].sort((a, b) => a[0] - b[0]);
+    if (this.data?.topology === "circular")
+      for (let k = 0; k + 1 < parts.length; k += 1)
+        if (parts[k + 1][0] - parts[k][1] > this.data.length / 2)
+          return parts[k + 1][0];
+    return feature.start;
   }
 
   markSelection() {
@@ -1214,9 +1543,14 @@ class SequenceViewer {
       }
     } else {
       const summary = [`${fmt(data.length)} bp`, data.topology];
+      if (this.looping) summary.push("scrolls round past the origin");
       if (this.features.length)
         summary.push("click a feature to see its details and translation");
       this.detailEl.textContent = summary.join(" · ");
+      if (data.unsaved)
+        this.noteEl.appendChild(
+          el("span", "abi-tv-badge abi-tv-badge-warning", data.unsaved),
+        );
     }
     this.copyDnaBtn.hidden = !feature;
     this.copyProteinBtn.hidden = !feature?.translation;
@@ -1310,7 +1644,7 @@ class SequenceViewer {
       this.featureHitIndex = (this.featureHitIndex + direction + count) % count;
       const feature = this.featureHits[this.featureHitIndex];
       if (this.selected?.id !== feature.id) this.selectFeature(feature.id);
-      else this.scrollToPosition(feature.start);
+      else this.scrollToPosition(this.featureScrollStart(feature));
       this.findCount.textContent = `${this.featureHitIndex + 1} of ${count} feature${count === 1 ? "" : "s"}`;
     }
   }
@@ -1543,16 +1877,17 @@ class SequenceViewer {
       this.selectFeature(id, !this.seqEl.contains(holder));
       return true;
     };
-    this.listen(this.mapEl, "click", (event) => {
+    // A click on a map off any feature shows that part of the sequence.
+    const mapClick = (container, circular) => (event) => {
       if (featureClick(event) || !this.data) return;
-      const svgEl = this.mapEl.querySelector("svg");
+      const svgEl = container.querySelector("svg");
       if (!svgEl) return;
       const box = svgEl.getBoundingClientRect();
       const viewBox = svgEl.viewBox.baseVal;
       const x = ((event.clientX - box.left) / box.width) * viewBox.width;
       const y = ((event.clientY - box.top) / box.height) * viewBox.height;
       let fraction;
-      if (this.showsCircularMap()) {
+      if (circular()) {
         const distance = Math.hypot(x - CIRCLE.cx, y - CIRCLE.cy);
         if (distance < 70 || distance > CIRCLE.r + 30) return;
         const angle = Math.atan2(y - CIRCLE.cy, x - CIRCLE.cx) + Math.PI / 2;
@@ -1563,7 +1898,17 @@ class SequenceViewer {
       this.scrollToPosition(
         clamp(Math.round(fraction * this.data.length) + 1, 1, this.shownLength),
       );
-    });
+    };
+    this.listen(
+      this.mapEl,
+      "click",
+      mapClick(this.mapEl, () => this.showsCircularMap()),
+    );
+    this.listen(
+      this.circEl,
+      "click",
+      mapClick(this.circEl, () => true),
+    );
     this.listen(this.tableBody, "click", featureClick);
     this.listen(this.tableBody, "keydown", (event) => {
       if (event.key === "Enter" || event.key === " ") {
@@ -1574,15 +1919,9 @@ class SequenceViewer {
     this.listen(this.seqEl, "click", (event) => {
       if (document.getSelection()?.isCollapsed !== false) featureClick(event);
     });
-    this.listen(
-      this.seqEl,
-      "scroll",
-      () => {
-        this.closeMenu();
-        this.updateViewRange();
-      },
-      { passive: true },
-    );
+    this.listen(this.seqEl, "scroll", () => this.onScroll(), {
+      passive: true,
+    });
 
     const toggles = [
       [this.showFeatures, "features"],
@@ -1675,6 +2014,7 @@ class SequenceViewer {
     };
     this.listen(this.seqEl, "contextmenu", contextMenu);
     this.listen(this.mapEl, "contextmenu", contextMenu);
+    this.listen(this.circEl, "contextmenu", contextMenu);
     this.listen(this.seqEl, "keydown", (event) => {
       if (
         event.key !== "ContextMenu" &&
@@ -1716,10 +2056,67 @@ class SequenceViewer {
       event.preventDefault();
     });
 
+    // Reverse-complement: the page saves it with the sequence and reruns.
+    this.listen(this.rcInput, "change", () => {
+      if (!this.setTrigger || !this.data) return;
+      this.rcInput.disabled = true;
+      this.setTrigger("orientation", {
+        record: this.data.record,
+        reverse_complement: this.rcInput.checked,
+        at: Date.now(),
+      });
+    });
+
+    // Panes: tabs, hide or show, and the divider above the bottom pane.
+    this.listen(this.tabStrip, "click", (event) => {
+      const button = event.target.closest?.(".abi-tv-tab");
+      if (button) this.showTab(button.dataset.tab);
+    });
+    this.listen(this.collapseBtn, "click", () => this.toggleBottom());
+    this.listen(this.dividerEl, "mousedown", (event) => event.preventDefault());
+    this.listen(this.dividerEl, "pointerdown", (event) => {
+      if (!prefs.bottomOpen) return;
+      this.dividerDrag = {
+        y: event.clientY,
+        height: this.bottomEl.offsetHeight,
+      };
+      this.dividerEl.setPointerCapture(event.pointerId);
+    });
+    this.listen(this.dividerEl, "pointermove", (event) => {
+      const drag = this.dividerDrag;
+      if (!drag) return;
+      prefs.bottom = drag.height - (event.clientY - drag.y);
+      this.layoutPanes();
+      prefs.bottom = this.bottomWanted;
+    });
+    const endDivider = () => {
+      if (!this.dividerDrag) return;
+      this.dividerDrag = null;
+      savePrefs();
+    };
+    this.listen(this.dividerEl, "pointerup", endDivider);
+    this.listen(this.dividerEl, "pointercancel", endDivider);
+    this.listen(this.dividerEl, "dblclick", () => this.toggleBottom());
+    this.listen(this.dividerEl, "keydown", (event) => {
+      if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
+      event.preventDefault();
+      prefs.bottomOpen = true;
+      const step = event.key === "ArrowUp" ? 24 : -24;
+      prefs.bottom = this.bottomEl.offsetHeight + step;
+      this.layoutPanes();
+      prefs.bottom = this.bottomWanted;
+      savePrefs();
+    });
+    this.listen(window, "resize", () => this.fitToWindow());
+
     this.resizeObserver = new ResizeObserver(() => {
-      if (this.data) this.renderSequence(false);
+      if (!this.data) return;
+      this.fitToWindow();
+      this.renderSequence(false);
+      this.setupLoop();
     });
     this.resizeObserver.observe(this.seqEl);
+    this.resizeObserver.observe(this.root);
   }
 }
 

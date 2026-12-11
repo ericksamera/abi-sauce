@@ -10,9 +10,10 @@ from __future__ import annotations
 from dataclasses import replace
 from functools import partial
 import hashlib
-from typing import Any, cast
+from typing import cast
 
 import streamlit as st
+from streamlit.delta_generator import DeltaGenerator
 
 from abi_sauce.alignment_state import set_selected_alignment_id
 from abi_sauce.assembly_state import set_selected_assembly_id
@@ -51,13 +52,10 @@ from abi_sauce.read_qc import format_sample_label
 from abi_sauce.sequence_viewer import (
     build_sequence_viewer_payload,
     feature_selection_for,
-    features_button_label,
-    features_dialog_title,
     format_sequence_label,
-    request_feature_selection,
 )
 from abi_sauce.sequence_viewer_component import (
-    read_feature_request,
+    read_sequence_orientation_request,
     render_sequence_viewer,
 )
 from abi_sauce.trace_viewer import trim_config_for_display_window
@@ -98,11 +96,8 @@ _SAMPLE_TRIM_FORM_SCOPE_KEY = "sample_viewer.trim_form_scope"
 _SAMPLE_TRIM_FORM_RECORD_NAME_KEY = "sample_viewer.trim_form_record_name"
 _SAMPLE_TRIM_FORM_CONFIG_KEY = "sample_viewer.trim_form_config"
 _SAMPLE_TRIM_FORM_ORIENTATION_KEY = "sample_viewer.trim_form_orientation"
-_SAMPLE_ORIENTATION_WIDGET_KEY = "sample_viewer.orientation_is_reverse_complement"
-_SAMPLE_ORIENTATION_RECORD_NAME_KEY = "sample_viewer.orientation_record_name"
 _SAMPLE_TRACE_VIEWER_KEY = "sample_viewer.trace_viewer"
 _SAMPLE_SEQUENCE_VIEWER_KEY = "sample_viewer.sequence_viewer"
-_SAMPLE_FEATURES_DIALOG_VIEWER_KEY = "sample_viewer.features_dialog_viewer"
 _SAMPLE_FEATURE_SELECTION_KEY = "sample_viewer.feature_selection"
 
 # The page is hidden until files are loaded (app.py), but a reload or a saved link
@@ -284,19 +279,16 @@ def _apply_trace_viewer_navigation() -> None:
         _step_selected_sample(delta)
 
 
-def _apply_orientation_toggle() -> None:
-    """The Reverse-complement toggle of a plain sequence (FASTA, GenBank, ApE)."""
+def _apply_sequence_viewer_orientation() -> None:
+    """The Reverse-complement switch in a plain sequence's viewer."""
+    request = read_sequence_orientation_request(_SAMPLE_SEQUENCE_VIEWER_KEY)
     selected_record_name = get_selected_record_name(st.session_state)
-    if selected_record_name is None:
+    if request is None or request.record != selected_record_name:
         return
     set_shown_orientation(
         st.session_state,
         record_name=selected_record_name,
-        orientation=(
-            "reverse_complement"
-            if bool(st.session_state.get(_SAMPLE_ORIENTATION_WIDGET_KEY))
-            else "forward"
-        ),
+        orientation=request.orientation,
     )
 
 
@@ -417,50 +409,10 @@ def _render_trim_popover(*, orientation: SequenceOrientation) -> None:
         )
 
 
-def _apply_feature_pick(record_name: str) -> None:
-    feature_id = read_feature_request(_SAMPLE_FEATURES_DIALOG_VIEWER_KEY)
-    if feature_id is None:
-        return
-    st.session_state[_SAMPLE_FEATURE_SELECTION_KEY] = request_feature_selection(
-        st.session_state.get(_SAMPLE_FEATURE_SELECTION_KEY),
-        record_name=record_name,
-        feature_id=feature_id,
-    )
-
-
-def _features_dialog_body(record_name: str, payload: dict[str, Any]) -> None:
-    selection = st.session_state.get(_SAMPLE_FEATURE_SELECTION_KEY)
-    if (
-        isinstance(selection, dict)
-        and selection.get("record") == record_name
-        and selection.get("close")
-    ):
-        # A feature was picked: close the dialog and show it in the sequence.
-        st.session_state[_SAMPLE_FEATURE_SELECTION_KEY] = {**selection, "close": False}
-        st.rerun()
-    current = feature_selection_for(selection, record_name)
-    render_sequence_viewer(
-        payload,
-        key=_SAMPLE_FEATURES_DIALOG_VIEWER_KEY,
-        mode="features",
-        selected_id=None if current is None else current["id"],
-        on_feature=partial(_apply_feature_pick, record_name),
-    )
-    st.caption("Click a feature to show it in the sequence.")
-
-
-@st.dialog("Features", width="large")
-def _features_dialog(record_name: str, payload: dict[str, Any]) -> None:
-    _features_dialog_body(record_name, payload)
-
-
-@st.dialog("Map and features", width="large")
-def _map_and_features_dialog(record_name: str, payload: dict[str, Any]) -> None:
-    _features_dialog_body(record_name, payload)
-
-
-def _render_sequence_record(record_name: str) -> None:
-    """Show a plain sequence: no trace and no trimming."""
+def _render_sequence_record(record_name: str, header: DeltaGenerator) -> None:
+    """Show a plain sequence: no trace and no trimming. Its feature tools end
+    the header row; the viewer fills the window under it, with the map, the
+    circular map and the feature table as tabs."""
     parsed_batch = get_active_parsed_batch(st.session_state)
     assert parsed_batch is not None
     record = parsed_batch.parsed_records[record_name]
@@ -471,30 +423,9 @@ def _render_sequence_record(record_name: str) -> None:
         # Left over from a dialog that closed some other way.
         st.session_state[_SAMPLE_FEATURE_SELECTION_KEY] = {**selection, "close": False}
 
-    orientation_col, tools_col = st.columns([5, 23], vertical_alignment="center")
-    with orientation_col:
-        st.toggle(
-            "Reverse-complement",
-            key=_SAMPLE_ORIENTATION_WIDGET_KEY,
-            help="Show and export this sequence as its reverse complement.",
-            on_change=_apply_orientation_toggle,
-        )
-    with tools_col, st.container(
-        horizontal=True,
-        horizontal_alignment="right",
-        vertical_alignment="center",
-    ):
+    with header:
+        st.space("stretch")
         render_feature_tools(record_name, record)
-        button_label = features_button_label(record)
-        if button_label is not None and st.button(
-            button_label,
-            key="sample_viewer.features_button",
-            icon=":material/list:",
-        ):
-            if features_dialog_title(record) == "Map and features":
-                _map_and_features_dialog(record_name, payload)
-            else:
-                _features_dialog(record_name, payload)
 
     render_feature_editor(record_name, _SAMPLE_FEATURE_SELECTION_KEY)
     render_sequence_viewer(
@@ -507,18 +438,14 @@ def _render_sequence_record(record_name: str) -> None:
             _SAMPLE_SEQUENCE_VIEWER_KEY,
             _SAMPLE_FEATURE_SELECTION_KEY,
         ),
+        panes=True,
+        on_orientation=_apply_sequence_viewer_orientation,
+        unsaved=(
+            "Features changed here: download GenBank to keep them"
+            if features_changed_here(record_name, record)
+            else None
+        ),
     )
-    if features_changed_here(record_name, record):
-        st.caption(
-            "Features added or changed here last for this session: download "
-            "GenBank to keep them. The Alignments page already uses them."
-        )
-    else:
-        st.caption(
-            "Select bases and right-click to add a feature there or delete the "
-            "ones under them; right-click a feature to edit it. Sequences are "
-            "also listed under existing references on the Alignments page."
-        )
 
 
 parsed_batch = _loaded_batch
@@ -625,16 +552,6 @@ trace_focus = (
     else None
 )
 
-orientation_is_reverse_complement = record.orientation == "reverse_complement"
-should_refresh_orientation_widget = (
-    st.session_state.get(_SAMPLE_ORIENTATION_RECORD_NAME_KEY) != selected_record_name
-    or st.session_state.get(_SAMPLE_ORIENTATION_WIDGET_KEY)
-    != orientation_is_reverse_complement
-)
-if should_refresh_orientation_widget:
-    st.session_state[_SAMPLE_ORIENTATION_WIDGET_KEY] = orientation_is_reverse_complement
-    st.session_state[_SAMPLE_ORIENTATION_RECORD_NAME_KEY] = selected_record_name
-
 active_form_trim_config = _resolve_sample_form_trim_config(
     trim_state,
     selected_record_name=selected_record_name,
@@ -660,7 +577,7 @@ effective_trim_config = resolve_active_trim_config(
     selected_record_name=selected_record_name,
 )
 if is_sequence_only(record):
-    _render_sequence_record(selected_record_name)
+    _render_sequence_record(selected_record_name, page_header)
     st.stop()
 
 # Reverse-complement is in the viewer's toolbar (beside Base colours); the

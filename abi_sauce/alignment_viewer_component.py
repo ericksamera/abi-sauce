@@ -16,7 +16,7 @@ Coordinates are explained in ``abi_sauce.read_navigation``.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Final
 
@@ -53,6 +53,7 @@ def render_alignment_viewer(
     on_remove_read: Callable[[], None] | None = None,
     remove: Mapping[str, Any] | None = None,
     panes: bool = False,
+    tables: Sequence[Mapping[str, Any]] = (),
 ) -> None:
     """Mount the alignment viewer for one alignment.
 
@@ -67,10 +68,18 @@ def render_alignment_viewer(
     scroll in the main pane under the reference and consensus, and Protein by
     sample, the disagreements and Alleles by sample become tabs in a bottom
     pane. Nothing may follow the viewer on the page.
+
+    ``tables`` (with ``panes``) adds the page's own tables as more tabs, after
+    the viewer's: ``{"id", "label", "columns": [{"label", "numeric"?}],
+    "rows": [{"source", "cells": [str], "muted"?}]}``. A row whose ``source``
+    is one of the reads' file names is linked to it: pointing at the row bands
+    the read, and clicking it picks the read.
     """
     data = dict(payload)
     if panes:
         data["panes"] = True
+        if tables:
+            data["tables"] = [dict(table) for table in tables]
     if focus is not None:
         data["focus"] = dict(focus)
     if remove is not None and on_remove_read is not None:

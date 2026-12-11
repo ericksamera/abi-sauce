@@ -250,7 +250,6 @@ st.html(
     "{padding: 68px 24px 12px 8px}</style>"
 )
 
-is_assembly_page = current_page.title == "Assembly"
 rail_and_page = st.container(horizontal=True, gap="small")
 with rail_and_page:
     # The session tools: an icon rail beside every page, with tooltips.
@@ -265,7 +264,9 @@ with rail_and_page:
             key="rail_add_files",
         ):
             _upload_batch_dialog()
-        if has_loaded_files and not is_assembly_page:
+        # The reads' export and BLAST, on every page; an assembly's are in the
+        # Assembly page's ⋯ menu.
+        if has_loaded_files:
             if st.button(
                 "",
                 icon=":material/download:",

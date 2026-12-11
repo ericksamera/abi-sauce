@@ -8,6 +8,7 @@ from pathlib import Path
 from streamlit.testing.v1 import AppTest
 
 from abi_sauce.models import SequenceUpload
+from abi_sauce.orientation_state import set_shown_orientation
 from abi_sauce.services.batch_parse import parse_uploads
 from abi_sauce.upload_state import set_active_parsed_batch
 from tests.test_sequence_files import _GENBANK
@@ -54,11 +55,21 @@ def test_plain_fasta_has_no_features_button() -> None:
     ]
 
 
-def test_linear_record_gets_a_features_button() -> None:
+def test_the_view_fills_the_window_with_its_tools_in_the_header() -> None:
     app = _sequence_viewer(SequenceUpload("gene.gb", _LINEAR_GENBANK.encode())).run()
 
     assert not app.exception
-    assert app.button(key="sample_viewer.features_button").label == "Features (4)"
+    # The map, the circular map and the feature table are the viewer's tabs;
+    # its tools end the header row; nothing follows the viewer.
+    (payload,) = _payloads(app)
+    assert (payload["panes"], payload["can_orient"]) == (True, True)
+    assert payload["unsaved"] is None
+    assert list(app.main)[-1].type == "bidi_component"
+    assert not app.toggle
+    assert not app.caption[1:]
+    labels = [button.label for button in app.button]
+    assert {"Add feature", "Find ORFs"} <= set(labels)
+    assert not [label for label in labels if label.startswith(("Map", "Features"))]
 
 
 def test_feature_picked_in_the_dialog_is_selected_in_the_viewer() -> None:
@@ -93,41 +104,14 @@ def test_reverse_complement_keeps_the_record_and_flips_its_sequence() -> None:
     (payload,) = _payloads(app)
     forward_sequence = payload["sequence"]
 
-    app.toggle(key="sample_viewer.orientation_is_reverse_complement").set_value(
-        True
-    ).run()
+    # What the viewer's switch does (through set_shown_orientation).
+    assert set_shown_orientation(
+        app.session_state, record_name="plasmid.gb", orientation="reverse_complement"
+    )
+    app.run()
 
     assert not app.exception
     (payload,) = _payloads(app)
     assert payload["orientation"] == "reverse_complement"
     assert payload["sequence"] != forward_sequence
     assert len(payload["features"]) == 4  # type: ignore[arg-type]
-
-
-def _all_payloads(app: AppTest) -> list[dict[str, object]]:
-    found: list[dict[str, object]] = []
-
-    def walk(node: object) -> None:
-        children = getattr(node, "children", None) or {}
-        for child in children.values() if isinstance(children, dict) else children:
-            if getattr(child, "type", None) == "bidi_component":
-                found.append(json.loads(child.proto.json))
-            walk(child)
-
-    walk(app._tree)
-    return found
-
-
-def test_features_button_opens_the_map_and_feature_table_in_a_dialog() -> None:
-    app = _sequence_viewer(SequenceUpload("plasmid.gb", _GENBANK.encode())).run()
-    app.button(key="sample_viewer.features_button").click().run()
-
-    assert not app.exception
-    viewer, dialog = _all_payloads(app)
-    assert (viewer["mode"], dialog["mode"]) == ("viewer", "features")
-    assert dialog["record"] == "plasmid.gb"
-    assert dialog["topology"] == "circular"
-    assert dialog["selected_id"] is None
-    assert "Click a feature to show it in the sequence." in [
-        caption.value for caption in app.caption
-    ]

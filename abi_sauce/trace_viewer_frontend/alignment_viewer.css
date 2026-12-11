@@ -615,3 +615,35 @@
 .abi-av-panes .abi-av-samples-head .abi-av-samples-note {
   flex: 0 1 auto;
 }
+
+/* A page's own table in the bottom pane (an assembly's reads): rows linked to
+   the reads are picked by a click and banded when pointed at. */
+.abi-av-page-table .abi-av-num {
+  text-align: right;
+}
+
+.abi-av-page-table tbody tr[data-row] {
+  cursor: pointer;
+}
+
+.abi-av-page-table tbody tr[data-row]:hover > *,
+.abi-av-page-table tr.abi-av-row-pointed > * {
+  background: color-mix(in srgb, var(--st-text-color) 5%, transparent);
+}
+
+.abi-av-page-table tr.abi-av-row-picked > * {
+  background: color-mix(in srgb, #3b82f6 13%, transparent);
+}
+
+.abi-av-page-table tr.abi-av-row-picked > :first-child {
+  box-shadow: inset 3px 0 0 #3b82f6;
+}
+
+.abi-av-page-table tr.abi-av-muted > * {
+  opacity: 0.6;
+}
+
+.abi-av-page-table tbody tr[data-row]:focus-visible {
+  outline: 2px solid var(--st-primary-color);
+  outline-offset: -2px;
+}

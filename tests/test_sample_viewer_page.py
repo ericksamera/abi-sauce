@@ -152,13 +152,12 @@ def test_sample_viewer_shows_sequence_view_for_plain_sequences() -> None:
     ]
     assert payload["mode"] == "viewer"
     assert payload["select"] is None
-    # No trace: no classic chart toggle and no trimming controls, but a button
-    # for the map and features dialog.
-    assert [toggle.label for toggle in app.toggle] == ["Reverse-complement"]
+    # No trace: no trimming controls. Reverse-complement is a switch in the
+    # viewer, and the map and the features are its tabs.
+    assert payload["can_orient"] is True
+    assert payload["panes"] is True
+    assert not app.toggle
     assert not app.number_input
-    assert app.button(key="sample_viewer.features_button").label == (
-        "Map and features (4)"
-    )
 
 
 def test_alignments_page_offers_plain_sequences_as_references_only() -> None:
