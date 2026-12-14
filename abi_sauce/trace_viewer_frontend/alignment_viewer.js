@@ -173,7 +173,7 @@ function loadPrefs() {
     bottom: null,
     bottomOpen: true,
     bottomTab: "proteins",
-    treeBeside: "matrix",
+    treeBeside: "names",
     treeValues: "identity",
     treeMerge: true,
   };
@@ -199,7 +199,9 @@ function loadPrefs() {
           : defaults.bottomTab,
       // The Samples tab: what sits beside the tree, the matrix's values, and
       // identical samples as one tip.
-      treeBeside: stored.treeBeside === "groups" ? "groups" : "matrix",
+      treeBeside: ["names", "groups", "matrix"].includes(stored.treeBeside)
+        ? stored.treeBeside
+        : "names",
       treeValues:
         stored.treeValues === "differences" ? "differences" : "identity",
       treeMerge: stored.treeMerge !== false,
@@ -381,8 +383,9 @@ const TEMPLATE = `
         <button type="button" class="abi-av-segbtn" data-grouping="read" title="Every read is its own sample">Each read</button>
       </div>
       <div class="abi-av-seg" role="group" aria-label="Beside the tree">
-        <button type="button" class="abi-av-segbtn" data-tree-beside="matrix">Identity matrix</button>
+        <button type="button" class="abi-av-segbtn" data-tree-beside="names" title="The tree large, with each tip's name">Names</button>
         <button type="button" class="abi-av-segbtn" data-tree-beside="groups">Groups</button>
+        <button type="button" class="abi-av-segbtn" data-tree-beside="matrix">Identity matrix</button>
       </div>
       <div class="abi-av-seg abi-av-tree-values" role="group" aria-label="Values in the matrix">
         <button type="button" class="abi-av-segbtn" data-tree-values="identity">% identity</button>
@@ -393,6 +396,10 @@ const TEMPLATE = `
         <button type="button" class="abi-av-segbtn" data-tree-merge="each">Each</button>
       </div>
       <label class="abi-tv-ctl">Root <select class="abi-av-tree-root"></select></label>
+      <span class="abi-av-tree-findbox">
+        <input type="search" class="abi-av-tree-find" placeholder="Find a sample" aria-label="Find a sample" spellcheck="false" autocomplete="off">
+        <span class="abi-av-sub abi-av-tree-found" role="status"></span>
+      </span>
       <span class="abi-tv-spacer"></span>
       <button type="button" class="abi-tv-btn abi-av-tree-expand" title="Over the whole window (Esc closes)">⤢ Expand</button>
       <span class="abi-av-tree-downloads">
@@ -491,6 +498,13 @@ class AlignmentViewer {
     this.treeDetail = $(".abi-av-tree-detail");
     this.treeRootSelect = $(".abi-av-tree-root");
     this.treeExpandBtn = $(".abi-av-tree-expand");
+    this.treeFind = $(".abi-av-tree-find");
+    this.treeFound = $(".abi-av-tree-found");
+    this.treeBody = $(".abi-av-tree-body");
+    this.treeSide = $(".abi-av-tree-side");
+    // Find a sample: the rows that match, and which one is shown.
+    this.treeMatches = [];
+    this.treeMatchAt = -1;
     this.treeModal = $(".abi-av-tree-modal");
     this.treeModalSlot = $(".abi-av-tree-modal-slot");
     this.treeModalTitle = $(".abi-av-tree-modal-title");
@@ -3342,9 +3356,46 @@ class AlignmentViewer {
   }
 
   treeTipName(tip) {
-    const item = this.tree.tips[tip];
     const extra = this.treeTipMembers(tip).length - 1;
-    return `${item.name}${extra ? ` +${extra}` : ""}`;
+    return `${this.shortName(tip)}${extra ? ` +${extra}` : ""}`;
+  }
+
+  // What every sample's name shares at its start or its end ("_LCO1490"),
+  // cut at a separator, so the names shown are only what tells them apart.
+  // The full names are in tooltips, the detail line and the Newick and CSV.
+  treeAffixes() {
+    const names = this.tree.tips
+      .filter((tip) => tip.kind === "sample")
+      .map((tip) => tip.name);
+    if (names.length < 2) return { prefix: "", suffix: "" };
+    let prefix = names[0];
+    let suffix = names[0];
+    for (const name of names) {
+      while (prefix && !name.startsWith(prefix)) prefix = prefix.slice(0, -1);
+      while (suffix && !name.endsWith(suffix)) suffix = suffix.slice(1);
+    }
+    const separators = "_-. ";
+    while (prefix && !separators.includes(prefix[prefix.length - 1]))
+      prefix = prefix.slice(0, -1);
+    while (suffix && !separators.includes(suffix[0])) suffix = suffix.slice(1);
+    if (prefix.length < 3) prefix = "";
+    if (suffix.length < 3) suffix = "";
+    // Every name keeps at least two characters of its own.
+    if (names.some((name) => name.length - prefix.length - suffix.length < 2))
+      prefix = "";
+    if (names.some((name) => name.length - suffix.length < 2)) suffix = "";
+    return { prefix, suffix };
+  }
+
+  shortName(tip) {
+    const item = this.tree.tips[tip];
+    if (item.kind !== "sample" || !this.treeTrim) return item.name;
+    const { prefix, suffix } = this.treeTrim;
+    let name = item.name;
+    if (prefix && name.startsWith(prefix)) name = name.slice(prefix.length);
+    if (suffix && name.endsWith(suffix))
+      name = name.slice(0, name.length - suffix.length);
+    return name || item.name;
   }
 
   // The shown tree, rooted: {node, len, support, children}, tips first by
@@ -3507,6 +3558,7 @@ class AlignmentViewer {
       return;
     }
     const tree = this.tree;
+    this.treeTrim = this.treeAffixes();
     const variant = this.treeVariant();
     const hasGroups = tree.groups.some((group) => group.length > 1);
     for (const button of this.treeEl.querySelectorAll("[data-tree-beside]"))
@@ -3579,6 +3631,11 @@ class AlignmentViewer {
       parts.push(
         `on branches, bootstrap % of ${fmt(variant.replicates)} (from 50)`,
       );
+    const { prefix, suffix } = this.treeTrim;
+    if (prefix || suffix)
+      parts.push(
+        `names shown without ${[prefix && `“${prefix}”`, suffix && `“${suffix}”`].filter(Boolean).join(" and ")}, which every sample has`,
+      );
     parts[parts.length - 1] += ".";
     this.treeNote.replaceChildren(parts.join(" · "));
     if (tree.left_out.length) {
@@ -3612,16 +3669,30 @@ class AlignmentViewer {
     const head = el("tr");
     const body = [];
     this.treeOrder = order;
-    // Groups lettered in the tree's order, top to bottom.
+    // Identical samples get a letter, in the tree's order, top to bottom;
+    // a sample like no other has none.
     const letters = new Map();
     for (const tip of order) {
       const group = this.treeGroupOf(tip);
-      if (!letters.has(group))
+      if (group.length > 1 && !letters.has(group))
         letters.set(group, this.groupLetter(letters.size));
     }
     const letterOf = (tip) => letters.get(this.treeGroupOf(tip)) || "";
+    // The others a row's sample is identical to (its group, less itself).
+    const others = (tip) =>
+      this.treeGroupOf(tip).filter((member) => member !== tip);
+    const nameCell = (tip) => {
+      const th = el("th", "abi-av-tree-rowhead", this.treeTipName(tip));
+      th.title = this.treeTipMembers(tip)
+        .map((member) => tree.tips[member].name)
+        .join("\n");
+      return th;
+    };
+    this.treeTable.classList.toggle(
+      "abi-av-tree-matrix",
+      prefs.treeBeside === "matrix",
+    );
     if (prefs.treeBeside === "matrix") {
-      this.treeTable.classList.add("abi-av-tree-matrix");
       head.appendChild(el("th", "abi-av-tree-corner", ""));
       for (const tip of order) {
         const th = el("th", "abi-av-tree-colhead");
@@ -3632,28 +3703,49 @@ class AlignmentViewer {
       for (const tip of order) {
         const tr = el("tr");
         tr.dataset.tip = String(tip);
-        tr.appendChild(el("th", "abi-av-tree-rowhead", this.treeTipName(tip)));
+        tr.appendChild(nameCell(tip));
         for (const other of order) {
           const { text, level } = this.pairValue(tip, other);
           const td = el("td", "abi-av-num", text);
+          if (tip !== other)
+            td.title = `${tree.tips[tip].name} and ${tree.tips[other].name}: ${this.pairText(tip, other)}`;
           if (level !== null) {
             td.dataset.level = String(level);
             td.dataset.pair = `${tip},${other}`;
-            td.title = `${tree.tips[tip].name} and ${tree.tips[other].name}: ${this.pairText(tip, other)}`;
-          } else if (tip !== other) {
-            td.title = `${tree.tips[tip].name} and ${tree.tips[other].name}: ${this.pairText(tip, other)}`;
           }
           tr.appendChild(td);
         }
         body.push(tr);
       }
+    } else if (prefs.treeBeside === "names") {
+      // One tip each: say which are identical (merged tips say "+N").
+      const marks = !this.treeMerged() && letters.size > 0;
+      head.appendChild(el("th", "", "Sample"));
+      if (marks) head.appendChild(el("th", "", "Identical"));
+      for (const tip of order) {
+        const tr = el("tr");
+        tr.dataset.tip = String(tip);
+        tr.appendChild(nameCell(tip));
+        const same = others(tip);
+        if (marks)
+          tr.appendChild(
+            el(
+              "td",
+              "abi-av-sub",
+              same.length
+                ? `${letterOf(tip)} · ${fmt(same.length + 1)} alike`
+                : "",
+            ),
+          );
+        body.push(tr);
+      }
     } else {
-      this.treeTable.classList.remove("abi-av-tree-matrix");
       const reference = tree.reference;
       const changes = Array.isArray(tree.changes);
       for (const label of [
         "Group",
-        "Samples",
+        "Sample",
+        "Identical to",
         changes ? `Changes from ${tree.tips[reference].name}` : "Closest",
       ])
         head.appendChild(el("th", "", label));
@@ -3661,16 +3753,26 @@ class AlignmentViewer {
         const tr = el("tr");
         tr.dataset.tip = String(tip);
         tr.appendChild(el("td", "abi-av-tree-group", letterOf(tip)));
-        const group = this.treeGroupOf(tip);
-        const names = this.treeMerged()
-          ? group.map((member) => tree.tips[member].name).join(", ")
-          : group.length > 1
-            ? `${tree.tips[tip].name} (same as ${group
-                .filter((member) => member !== tip)
-                .map((member) => tree.tips[member].name)
-                .join(", ")})`
-            : tree.tips[tip].name;
-        tr.appendChild(el("td", "", names));
+        tr.appendChild(nameCell(tip));
+        // A few names, then how many more: the full list is in the tooltip
+        // and the detail line when the row is picked.
+        const same = others(tip);
+        const shown = same.slice(0, 3).map((member) => this.shortName(member));
+        const sameCell = el(
+          "td",
+          "",
+          same.length
+            ? shown.join(", ") +
+                (same.length > shown.length
+                  ? ` and ${fmt(same.length - shown.length)} more`
+                  : "")
+            : "—",
+        );
+        if (same.length)
+          sameCell.title = same
+            .map((member) => tree.tips[member].name)
+            .join("\n");
+        tr.appendChild(sameCell);
         let what;
         if (changes) {
           const change = tree.changes[tip];
@@ -3690,7 +3792,7 @@ class AlignmentViewer {
           what =
             closest === null
               ? "—"
-              : `${tree.tips[closest].name}: ${fmt(tree.events[tip][closest])} ${tree.events[tip][closest] === 1 ? "difference" : "differences"}`;
+              : `${this.shortName(closest)}: ${fmt(tree.events[tip][closest])} ${tree.events[tip][closest] === 1 ? "difference" : "differences"}`;
         }
         tr.appendChild(el("td", "", what));
         body.push(tr);
@@ -3701,6 +3803,43 @@ class AlignmentViewer {
     thead.replaceChildren(head);
     tbody.replaceChildren(...body);
     this.markTreeRows();
+    if (this.treeFind.value.trim()) this.findInTree(0, false);
+  }
+
+  // Find a sample: rows whose sample (or a sample merged into it) has the
+  // text in its name; step moves to the next (1) or previous (-1) match.
+  findInTree(step = 0, scroll = true) {
+    const query = this.treeFind.value.trim().toLowerCase();
+    const rows = [...this.treeTable.querySelectorAll("tbody tr[data-tip]")];
+    for (const row of rows)
+      row.classList.remove("abi-av-tree-match", "abi-av-tree-match-on");
+    this.treeMatches = !query
+      ? []
+      : rows.filter((row) =>
+          this.treeTipMembers(Number(row.dataset.tip)).some((member) =>
+            this.tree.tips[member].name.toLowerCase().includes(query),
+          ),
+        );
+    const count = this.treeMatches.length;
+    if (!count) {
+      this.treeMatchAt = -1;
+      this.treeFound.textContent = query ? "none" : "";
+      return;
+    }
+    this.treeMatchAt =
+      step === 0 || this.treeMatchAt < 0
+        ? 0
+        : (this.treeMatchAt + step + count) % count;
+    for (const row of this.treeMatches) row.classList.add("abi-av-tree-match");
+    const row = this.treeMatches[this.treeMatchAt];
+    row.classList.add("abi-av-tree-match-on");
+    this.treeFound.textContent = `${fmt(this.treeMatchAt + 1)} of ${fmt(count)}`;
+    if (!scroll) return;
+    // Scroll the tab's own box, not the page.
+    const box = row.getBoundingClientRect();
+    const view = this.treeBody.getBoundingClientRect();
+    if (box.top < view.top + 40 || box.bottom > view.bottom - 8)
+      this.treeBody.scrollTop += box.top - view.top - view.height / 2;
   }
 
   groupLetter(index) {
@@ -3721,7 +3860,8 @@ class AlignmentViewer {
     for (const other of among) {
       if (other === tip || tree.compared[tip][other] < tree.min_shared)
         continue;
-      if (this.treeGroupOf(tip).includes(other) && this.treeMerged()) continue;
+      // Identical ones are listed as such: the closest is another.
+      if (this.treeGroupOf(tip).includes(other)) continue;
       const value = tree.events[tip][other] / tree.compared[tip][other];
       if (value < bestValue) {
         best = other;
@@ -3752,7 +3892,16 @@ class AlignmentViewer {
       this.treeTable.getBoundingClientRect().bottom -
       this.treeFigure.getBoundingClientRect().top +
       34;
-    const branch = 260;
+    // The tree takes the room the table leaves: most of it beside the names,
+    // about half beside the groups or the matrix (which scroll sideways).
+    const room = this.treeBody.clientWidth || 800;
+    const branch =
+      prefs.treeBeside === "names"
+        ? clamp(room - this.treeTable.offsetWidth - 60, 260, 1200)
+        : Math.max(
+            260,
+            Math.floor(room * (this.treeModalOpen ? 0.55 : 0.45)) - 30,
+          );
     const pad = 14;
     const scale = depth > 0 ? branch / depth : 0;
     const x = (value) => pad + value * scale;
@@ -3835,7 +3984,7 @@ class AlignmentViewer {
         el(
           "span",
           "",
-          `${tree.tips[a].name} and ${tree.tips[b].name}: ${this.pairText(a, b)}`,
+          `${this.shortName(a)} and ${this.shortName(b)}: ${this.pairText(a, b)}`,
         ),
       );
       const column = tree.first[a][b];
@@ -3867,7 +4016,7 @@ class AlignmentViewer {
     const group = this.treeGroupOf(tip).filter((other) => other !== tip);
     if (group.length)
       parts.push(
-        `identical to ${group.map((other) => tree.tips[other].name).join(", ")} where read`,
+        `identical to ${group.map((other) => this.shortName(other)).join(", ")} where read`,
       );
     const among = tree.members.filter(
       (other) => other !== tip && !group.includes(other),
@@ -3875,7 +4024,7 @@ class AlignmentViewer {
     const closest = this.closestTip(tip, among);
     if (closest !== null)
       parts.push(
-        `next closest: ${tree.tips[closest].name}, ${this.pairText(tip, closest)}`,
+        `next closest: ${this.shortName(closest)}, ${this.pairText(tip, closest)}`,
       );
     const left = tree.left_out.find((entry) => entry.tip === tip);
     if (left) parts.push(`left out of the tree: ${left.why}`);
@@ -5490,6 +5639,19 @@ class AlignmentViewer {
         this.closeTreeModal();
       }
     });
+    this.listen(this.treeFind, "input", () => this.findInTree(0));
+    this.listen(this.treeFind, "keydown", (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        this.findInTree(event.shiftKey ? -1 : 1);
+      } else if (event.key === "Escape" && this.treeFind.value) {
+        // Clears the box first; a second Esc closes the expanded view.
+        event.preventDefault();
+        event.stopPropagation();
+        this.treeFind.value = "";
+        this.findInTree(0);
+      }
+    });
     this.listen(this.treeRootSelect, "change", () => {
       const value = this.treeRootSelect.value;
       treeRoots.set(this.data.id, value === "mid" ? "mid" : Number(value));
@@ -5504,6 +5666,7 @@ class AlignmentViewer {
     if (typeof ResizeObserver !== "undefined") {
       this.treeResize = new ResizeObserver(() => this.drawTreeFigure());
       this.treeResize.observe(this.treeTable);
+      this.treeResize.observe(this.treeBody);
     }
     this.listen(this.samplesEl, "keydown", (event) => {
       const cell = event.target.closest?.("th[data-site]");
