@@ -36,6 +36,8 @@ class AlignmentDefinition:
     reference_name: str | None = None
     reference_text: str | None = None
     strand_policy: StrandPolicy = "auto"
+    # A plasmid: reads may run across the reference's origin (abi_sauce.circular).
+    reference_circular: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -124,6 +126,7 @@ def create_alignment_definition(
     reference_name: str | None = None,
     reference_text: str | None = None,
     strand_policy: StrandPolicy = "auto",
+    reference_circular: bool = False,
 ) -> AlignmentDefinition:
     """Create and persist one new saved alignment definition."""
     current_state = read_alignment_session_state(session_state)
@@ -146,6 +149,8 @@ def create_alignment_definition(
         reference_name=_normalized_optional_text(reference_name),
         reference_text=_normalized_optional_text(reference_text),
         strand_policy=strand_policy,
+        reference_circular=bool(reference_circular)
+        and _normalized_optional_text(reference_text) is not None,
     )
     alignments_by_id = dict(current_state.alignments_by_id)
     alignments_by_id[definition.alignment_id] = definition
@@ -171,6 +176,7 @@ def update_alignment_definition(
     reference_name: str | None = None,
     reference_text: str | None = None,
     strand_policy: StrandPolicy = "auto",
+    reference_circular: bool = False,
 ) -> AlignmentDefinition:
     """Update and persist one existing saved alignment definition."""
     current_state = read_alignment_session_state(session_state)
@@ -198,6 +204,8 @@ def update_alignment_definition(
         reference_name=_normalized_optional_text(reference_name),
         reference_text=_normalized_optional_text(reference_text),
         strand_policy=strand_policy,
+        reference_circular=bool(reference_circular)
+        and _normalized_optional_text(reference_text) is not None,
     )
 
     alignments_by_id = dict(current_state.alignments_by_id)

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from abi_sauce.models import SequenceRecord
+from abi_sauce.reference_alignment_exports import circular_frame_note
 from abi_sauce.reference_alignment_types import ReferenceMultiAlignmentResult
 
 
@@ -10,7 +11,8 @@ def format_reference_multi_alignment_fasta(
     consensus_name: str | None = None,
 ) -> str:
     """Render a shared-reference multi-read alignment as gapped FASTA."""
-    lines = [f">{result.reference_name}", result.gapped_reference]
+    note = circular_frame_note(result.circular, result.origin_offset)
+    lines = [f">{result.reference_name}{note}", result.gapped_reference]
 
     members_by_index = {
         member.member_index: member for member in result.members if member.included
@@ -50,6 +52,11 @@ def consensus_record_from_reference_multi_result(
         name=consensus_name,
         description=(
             f"reference-guided consensus from {result.included_member_count} included reads"
+            + (
+                f", read from position {result.origin_offset + 1} of a circular reference"
+                if result.circular and result.origin_offset
+                else ""
+            )
         ),
         sequence=result.consensus_sequence,
         source_format="alignment",
@@ -65,6 +72,9 @@ def consensus_record_from_reference_multi_result(
             "ambiguous_column_count": result.ambiguous_column_count,
             "alignment_accepted": result.accepted,
             "alignment_rejection_reason": result.rejection_reason,
+            "reference_circular": result.circular,
+            # The consensus follows the reference shown from this 0-based index.
+            "reference_origin_offset": result.origin_offset,
         },
     )
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import zlib
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from functools import partial
@@ -147,6 +148,12 @@ _EDIT_STRAND_POLICY_WIDGET_KEY_PREFIX = "alignments.dialog.edit.strand_policy"
 _EDIT_MIN_OVERLAP_WIDGET_KEY_PREFIX = "alignments.dialog.edit.min_overlap"
 _EDIT_MIN_IDENTITY_WIDGET_KEY_PREFIX = "alignments.dialog.edit.min_identity"
 _EDIT_WORTH_A_LOOK_WIDGET_KEY_PREFIX = "alignments.dialog.edit.disagreement_min_quality"
+_EDIT_CIRCULAR_WIDGET_KEY_PREFIX = "alignments.dialog.edit.circular"
+_CIRCULAR_HELP = (
+    "Reads may run across the origin: each is placed whole, and the view "
+    "starts where the reads across the origin start, numbered as the "
+    "reference is. GenBank and ApE files say whether they are circular."
+)
 _WORTH_A_LOOK_HELP = (
     "The viewer steps through variants, splits and N, and through any other "
     "difference when the reads that differ add up to this quality (Q20: one "
@@ -351,7 +358,28 @@ def _reference_display_label(stored_reference: StoredReference) -> str:
     _reference_name, reference_sequence = normalize_reference(
         stored_reference.reference_text
     )
-    return f"{stored_reference.name} ({len(reference_sequence)} bp)"
+    return _reference_label(
+        stored_reference.name,
+        len(reference_sequence),
+        circular=stored_reference.circular,
+    )
+
+
+def _same_sequence(reference_text: str, other_text: str | None) -> bool:
+    """Whether two references (FASTA or plain text) hold the same sequence."""
+    if other_text is None:
+        return False
+    try:
+        return (
+            normalize_reference(reference_text)[1] == normalize_reference(other_text)[1]
+        )
+    except ValueError:
+        return False
+
+
+def _reference_label(name: str, length: int, *, circular: bool) -> str:
+    """A reference in a picker: its name, length and, for a plasmid, "circular"."""
+    return f"{name} ({length:,} bp{', circular' if circular else ''})"
 
 
 def _matching_stored_reference_id(
@@ -372,7 +400,16 @@ def _matching_stored_reference_id(
         return None
 
     for stored_reference in stored_references:
-        if stored_reference.reference_text == canonical_reference_text:
+        # Loaded GenBank/ApE/FASTA files are stored without the canonical
+        # form's last newline, so compare both canonical.
+        try:
+            _stored_name, stored_canonical_text = _canonical_reference_input(
+                reference_name=stored_reference.name,
+                reference_text=stored_reference.reference_text,
+            )
+        except ValueError:
+            continue
+        if stored_canonical_text == canonical_reference_text:
             return stored_reference.reference_id
     return None
 
@@ -383,6 +420,8 @@ class _ResolvedReferenceSelection:
     reference_name: str | None
     reference_text: str | None
     is_valid: bool
+    # A stored reference's topology; a new one is linear until ticked.
+    circular: bool = False
 
 
 def _render_reference_selection(
@@ -492,6 +531,7 @@ def _render_reference_selection(
             reference_name=stored_reference.name,
             reference_text=stored_reference.reference_text,
             is_valid=True,
+            circular=stored_reference.circular,
         )
 
     if not stored_references:
@@ -1124,10 +1164,19 @@ def _render_reference_multi_result(
     if result.excluded_member_count:
         summary_parts.append(f"{result.excluded_member_count:,} left out")
     summary_parts += [
-        f"reference {len(result.reference_sequence):,} bp",
+        f"reference {len(result.reference_sequence):,} bp"
+        + (", circular" if result.circular else ""),
         f"consensus {len(result.consensus_sequence):,} bp",
         f"{result.ambiguous_column_count:,} ambiguous",
     ]
+    if result.circular and result.origin_offset:
+        summary_parts.append(f"shown from {result.origin_offset + 1:,}")
+    if result.split_member_indices:
+        # The reads cover the whole plasmid, so the view had to cut one.
+        summary_parts.append(
+            f"{_plural(len(result.split_member_indices), 'read')} cut where the "
+            "view starts: the reads go all the way round"
+        )
 
     member_rows = list(reference_multi_alignment.member_rows)
     column_rows = list(reference_multi_alignment.column_rows)
@@ -1243,6 +1292,7 @@ def _plan_references() -> list[PlanReference]:
                 name=stored_reference.name,
                 reference_text=stored_reference.reference_text,
                 sequence=sequence,
+                circular=stored_reference.circular,
             )
         )
     return references
@@ -1290,11 +1340,17 @@ def _plan_lines(plan: AlignmentPlan, sample_of: dict[str, str]) -> None:
             if sample not in samples:
                 samples.append(sample)
         reads = len(planned.source_filenames)
+        circular = (
+            f"; {planned.reference.name} is circular, so reads across its origin "
+            "stay whole"
+            if planned.reference is not None and planned.reference.circular
+            else ""
+        )
         st.markdown(
             f"- **{planned.name}**: {_engine_label(planned.engine_kind).lower()}, "
             f"{reads} read{'' if reads == 1 else 's'} from "
             f"{len(samples)} sample{'' if len(samples) == 1 else 's'} "
-            f"({', '.join(samples)})"
+            f"({', '.join(samples)}){circular}"
         )
     if plan.unplaced:
         count = len(plan.unplaced)
@@ -1342,6 +1398,11 @@ def _add_reference_form() -> None:
         key=f"{_NEW_PREFIX}add.text",
         height=120,
     )
+    circular = st.checkbox(
+        "Circular (a plasmid)",
+        key=f"{_NEW_PREFIX}add.circular",
+        help=_CIRCULAR_HELP,
+    )
     st.caption(
         "GenBank and ApE files keep their features (and the protein effects that "
         "come with them) when loaded through Upload Files in the sidebar instead."
@@ -1362,7 +1423,10 @@ def _add_reference_form() -> None:
         st.warning(str(exc))
         return
     stored = store_reference(
-        st.session_state, name=resolved_name, reference_text=canonical_text
+        st.session_state,
+        name=resolved_name,
+        reference_text=canonical_text,
+        circular=circular,
     )
     st.session_state[_NEW_PENDING_PICK_KEY] = stored.reference_id
     st.rerun(scope="fragment")
@@ -1410,7 +1474,7 @@ def _create_alignment_dialog(
     kept = _kept_sequences(trial, record_names)
     percents = screen_reads(
         {name: sequence for name, sequence in kept.items() if sequence},
-        {reference.key: reference.sequence for reference in references},
+        {reference.key: reference.screen_sequence for reference in references},
     )
     sample_of = {
         name: prepared_batch.parsed_records[name].name or Path(name).stem
@@ -1504,8 +1568,11 @@ def _create_alignment_dialog(
             st.multiselect(
                 "References",
                 options=[reference.key for reference in references],
-                format_func=lambda key: f"{by_key[key].name} "
-                f"({len(by_key[key].sequence):,} bp)",
+                format_func=lambda key: _reference_label(
+                    by_key[key].name,
+                    len(by_key[key].sequence),
+                    circular=by_key[key].circular,
+                ),
                 key=picks_key,
                 placeholder="Pick one or more references",
             ),
@@ -1689,6 +1756,9 @@ def _create_alignment_dialog(
                     else None
                 ),
                 strand_policy=strand_policy,
+                reference_circular=(
+                    planned.reference is not None and planned.reference.circular
+                ),
             )
             for planned in plan.alignments
         ]
@@ -1758,6 +1828,25 @@ def _edit_alignment_dialog(
         default_reference_name=definition.reference_name,
         default_reference_text=definition.reference_text,
     )
+    reference_circular = False
+    if with_reference and reference_selection.reference_text is not None:
+        same_reference = _same_sequence(
+            reference_selection.reference_text, definition.reference_text
+        )
+        reference_circular = st.checkbox(
+            "Circular (a plasmid)",
+            value=(
+                definition.reference_circular
+                if same_reference
+                else reference_selection.circular
+            ),
+            help=_CIRCULAR_HELP,
+            # A new key per reference, so another reference starts from its own.
+            key=(
+                f"{_EDIT_CIRCULAR_WIDGET_KEY_PREFIX}.{key_suffix}."
+                f"{zlib.crc32(reference_selection.reference_text.encode()):08x}"
+            ),
+        )
     engine_kind = engine_for(len(selected_reads), with_reference=with_reference)
 
     config = definition.assembly_config
@@ -1873,6 +1962,7 @@ def _edit_alignment_dialog(
                     st.session_state,
                     name=reference_name,
                     reference_text=reference_text,
+                    circular=reference_circular,
                 )
                 reference_name = stored_reference.name
                 reference_text = stored_reference.reference_text
@@ -1895,6 +1985,7 @@ def _edit_alignment_dialog(
             reference_name=reference_name,
             reference_text=reference_text,
             strand_policy=strand_policy,
+            reference_circular=reference_circular,
         )
         st.rerun()
 
@@ -1954,6 +2045,12 @@ for sequence_record in parsed_batch.parsed_records.values():
             st.session_state,
             name=sequence_record.name,
             reference_text=f">{sequence_record.name}\n{sequence_record.sequence}",
+            # A FASTA file doesn't say; GenBank and ApE files do.
+            circular=(
+                None
+                if sequence_record.topology is None
+                else sequence_record.topology == "circular"
+            ),
         )
 if not parsed_records:
     st.error("No trace reads could be parsed from this batch.")

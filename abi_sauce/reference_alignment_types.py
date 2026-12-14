@@ -68,6 +68,15 @@ class AlignmentResult:
     aligned_query: str
     events: tuple[AlignmentEvent, ...]
     columns: tuple[ReferenceAlignmentColumn, ...] = ()
+    # A circular reference (abi_sauce.circular) is shown from ``origin_offset``
+    # (0-based): ``aligned_reference`` and column ``ref_index`` follow that
+    # frame, while ``ref_pos``, ``reference_start`` and ``reference_end`` keep
+    # the reference's own numbering, so they can run round past its end to 1.
+    circular: bool = False
+    origin_offset: int = 0
+    # True when the read runs across the frame's ends anyway (it is longer than
+    # the reference), so it is split as on a linear reference.
+    split: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -135,6 +144,15 @@ class ReferenceMultiAlignmentResult:
     included_member_count: int = 0
     excluded_member_count: int = 0
     ambiguous_column_count: int = 0
+    # A circular reference (abi_sauce.circular) is shown from ``origin_offset``
+    # (0-based): ``reference_sequence``, the gapped rows and column
+    # ``ref_index``/``anchor_index`` follow that frame, while column ``ref_pos``
+    # keeps the reference's own numbering, running round past its end to 1.
+    circular: bool = False
+    origin_offset: int = 0
+    # Reads (member indices) that still run across the frame's ends: the reads
+    # cover the whole circle, so one had to be cut.
+    split_member_indices: tuple[int, ...] = ()
 
 
 __all__ = [

@@ -57,6 +57,7 @@ def compute_reference_alignment(
     reference_name: str | None = None,
     strand_policy: StrandPolicy = "auto",
     include_matches: bool = False,
+    circular: bool = False,
 ) -> ComputedReferenceAlignment:
     """Compute one reference alignment from the current prepared batch."""
     try:
@@ -71,6 +72,7 @@ def compute_reference_alignment(
         reference_text=reference_text,
         reference_name=reference_name,
         strand_policy=strand_policy,
+        circular=circular,
     )
     return ComputedReferenceAlignment(
         source_filename=source_filename,
@@ -100,6 +102,7 @@ def compute_reference_multi_alignment(
     strand_policy: StrandPolicy = "auto",
     config: AssemblyConfig | None = None,
     include_reference_matches: bool = False,
+    circular: bool = False,
 ) -> ComputedReferenceMultiAlignment:
     """Compute one shared-reference multi-read alignment from the current batch."""
     resolved_source_filenames = tuple(source_filenames)
@@ -126,6 +129,7 @@ def compute_reference_multi_alignment(
         reference_name=reference_name,
         strand_policy=strand_policy,
         config=config,
+        circular=circular,
     )
     return ComputedReferenceMultiAlignment(
         source_filenames=resolved_source_filenames,

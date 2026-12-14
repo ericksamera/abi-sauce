@@ -21,7 +21,7 @@ from typing import Final
 from abi_sauce.alignment_state import AlignmentEngineKind
 from abi_sauce.assembly_planning import overlap_words
 from abi_sauce.msa import shared_words
-from abi_sauce.reference_screen import FIT_PERCENT, fitting, screen_reads
+from abi_sauce.reference_screen import FIT_PERCENT, SCREEN_WORD, fitting, screen_reads
 
 # Placement rule for reads against a reference: a read is placed when it is at
 # least this identical over at least this many aligned bases. Bases hanging off
@@ -43,6 +43,16 @@ class PlanReference:
     name: str
     reference_text: str
     sequence: str
+    # A plasmid: reads may run across its origin (abi_sauce.circular).
+    circular: bool = False
+
+    @property
+    def screen_sequence(self) -> str:
+        """The sequence to screen reads against: a circular one gets its first
+        bases again at the end, so words across the origin count."""
+        if not self.circular:
+            return self.sequence
+        return self.sequence + self.sequence[: SCREEN_WORD - 1]
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,7 +133,7 @@ def plan_with_references(
     usable = {name: kept.get(name, "") for name in reads if kept.get(name, "")}
     percents = screen_reads(
         usable,
-        {key: reference.sequence for key, reference in references.items()},
+        {key: reference.screen_sequence for key, reference in references.items()},
     )
 
     members: dict[str, list[str]] = {key: [] for key in picked_keys}

@@ -35,6 +35,7 @@ from __future__ import annotations
 import base64
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
+from itertools import pairwise
 from typing import Any, Final, Literal, cast
 
 import numpy as np
@@ -51,6 +52,7 @@ from abi_sauce.alignment_frames import (
 )
 from abi_sauce.assembly_trace import AssemblyTraceRowSource
 from abi_sauce.assembly_types import AssemblyResult, MultiAssemblyResult
+from abi_sauce.circular import wrapped_position
 from abi_sauce.consensus_calling import MIXED_CODES, UNKNOWN_QUALITY
 from abi_sauce.models import SequenceRecord, is_sequence_only
 from abi_sauce.read_navigation import ReadStrand, strand_window
@@ -65,7 +67,7 @@ from abi_sauce.trace_coordinates import oriented_trim_interval
 from abi_sauce.trace_viewer import display_trim_windows
 from abi_sauce.trimming import TrimResult
 
-ALIGNMENT_VIEWER_PAYLOAD_VERSION: Final[int] = 9
+ALIGNMENT_VIEWER_PAYLOAD_VERSION: Final[int] = 10
 TRACE_SAMPLES_PER_COLUMN: Final[int] = 10
 LOW_QUALITY: Final[int] = 20
 # One read at this quality (or two at LOW_QUALITY) is enough to count an allele
@@ -171,6 +173,9 @@ class AlignmentGrid:
     disagreement_min_quality: int | None = None
     # Reads, on both strands, that make a disagreement a possible mixed base.
     mixed_min_reads: int = 2
+    # A circular reference's length (abi_sauce.circular): reference positions
+    # count on from ``reference_start`` and round past this to 1.
+    circular_length: int | None = None
 
     @property
     def length(self) -> int:
@@ -192,8 +197,18 @@ class AlignmentGrid:
                 positions.append(None)
             else:
                 position += 1
-                positions.append(position)
+                positions.append(wrapped_position(position, self.circular_length))
         return positions
+
+    def reference_index(self, position: int) -> int:
+        """Where a reference position is in the reference as shown (0-based,
+        gaps left out)."""
+        index = position - self.reference_start
+        return index % self.circular_length if self.circular_length else index
+
+    def reference_position_at(self, index: int) -> int:
+        """The reference position of the 0-based base ``index`` as shown."""
+        return wrapped_position(self.reference_start + index, self.circular_length)
 
 
 # ---- building grids ------------------------------------------------------------
@@ -276,6 +291,7 @@ def grid_from_reference_multi(result: ReferenceMultiAlignmentResult) -> Alignmen
             [column.consensus_base for column in result.columns], rows
         ),
         rows=rows,
+        circular_length=len(result.reference_sequence) if result.circular else None,
     )
 
 
@@ -305,6 +321,11 @@ def grid_from_reference_single(
             [column.query_base for column in result.columns], (row,)
         ),
         rows=(row,),
+        circular_length=(
+            sum(column.ref_index is not None for column in result.columns)
+            if result.circular
+            else None
+        ),
     )
 
 
@@ -1018,10 +1039,7 @@ def _feature_payload(
     for index, feature in enumerate(record.features):
         parts = []
         for start, end in sorted(feature.parts):
-            first = column_of.get(start + 1)
-            last = column_of.get(end)
-            if first is not None and last is not None:
-                parts.append([first, last])
+            parts.extend(_part_columns(grid, start, end, column_of=column_of))
         if not parts:
             continue
         item = coding.get(index)
@@ -1033,6 +1051,8 @@ def _feature_payload(
                 if any(column is None for column in columns):
                     continue
                 cols = [column for column in columns if column is not None]
+                if _across_frame_ends(grid, codon, strand=feature.strand):
+                    continue
                 amino_acid = item.protein[number]
                 observed = translate_codon(
                     _consensus_codon(
@@ -1067,6 +1087,43 @@ def _feature_payload(
     for entry, lane in zip(features, _lanes(spans), strict=True):
         entry["lane"] = lane
     return features, list(coding.values())
+
+
+def _across_frame_ends(
+    grid: AlignmentGrid, positions: Sequence[int], *, strand: int
+) -> bool:
+    """Whether positions in reading order run across a circular reference's
+    frame ends (so their columns are at both ends of the alignment)."""
+    if not grid.circular_length:
+        return False
+    indices = [grid.reference_index(position) for position in positions]
+    step = -1 if strand == -1 else 1
+    return any((b - a) * step < 0 for a, b in pairwise(indices))
+
+
+def _part_columns(
+    grid: AlignmentGrid,
+    start: int,
+    end: int,
+    *,
+    column_of: Mapping[int, int],
+) -> list[list[int]]:
+    """First and last columns of a feature part (0-based, half-open ``start``
+    to ``end``): two stretches when it runs across a circular reference's
+    frame ends, none when an end isn't shown."""
+    first = column_of.get(start + 1)
+    last = column_of.get(end)
+    if first is None or last is None:
+        return []
+    if first <= last:
+        return [[first, last]]
+    # Across the frame's ends: from the part's start to the frame's last
+    # reference column, and from its first to the part's end.
+    frame_last = column_of.get(grid.reference_position_at(-1))
+    frame_first = column_of.get(grid.reference_start)
+    if frame_last is None or frame_first is None:
+        return []
+    return [[first, frame_last], [frame_first, last]]
 
 
 def _neighbour_position(
@@ -1171,17 +1228,20 @@ def _disagreement_run(
         for column in columns
         if positions[column] is None and carrier.bases[column] not in ("-", _NO_CELL)
     )
-    offset = grid.reference_start - 1
+    # indel_run counts 1-based along the reference as shown, which on a
+    # circular reference starts at reference_start.
     run: tuple[int, int, str] | None = None
     if deleted and not inserted:
-        first = min(p for p in deleted if p is not None)
+        first = next(p for p in deleted if p is not None)
         bases = "".join(
-            ungapped_reference[p - 1 - offset] for p in deleted if p is not None
+            ungapped_reference[grid.reference_index(p)]
+            for p in deleted
+            if p is not None
         )
         run = indel_run(
             ungapped_reference,
             kind="deletion",
-            position=first - offset,
+            position=grid.reference_index(first) + 1,
             bases=bases,
         )
     elif inserted and not deleted:
@@ -1190,22 +1250,24 @@ def _disagreement_run(
             run = indel_run(
                 ungapped_reference,
                 kind="insertion",
-                position=before - offset,
+                position=grid.reference_index(before) + 1,
                 bases=inserted,
             )
     if run is None:
         return None
     first, last, text = run
+    first_position = grid.reference_position_at(first - 1)
+    last_position = grid.reference_position_at(last - 1)
     column_of = {
         position: column
         for column, position in enumerate(positions)
         if position is not None
     }
     return {
-        "first": first + offset,
-        "last": last + offset,
+        "first": first_position,
+        "last": last_position,
         "text": text,
-        "columns": [column_of[first + offset], column_of[last + offset]],
+        "columns": [column_of[first_position], column_of[last_position]],
     }
 
 
@@ -1249,7 +1311,8 @@ def _columns_label(first: int, last: int, positions: Sequence[int | None]) -> st
     if not placed:
         before = _neighbour_position(positions, first, -1)
         return f"insertion after {before:,}" if before is not None else "insertion"
-    low, high = min(placed), max(placed)
+    # In column order: on a circular reference they can run round past the end.
+    low, high = placed[0], placed[-1]
     return f"{low:,}" if low == high else f"{low:,}–{high:,}"
 
 
@@ -2078,6 +2141,8 @@ def build_alignment_viewer_payload(
                 "bases": grid.reference,
                 "start": grid.reference_start,
                 "length": len(column_of),
+                # A circular reference's length: positions round past it to 1.
+                "circular": grid.circular_length,
             }
         ),
         "consensus": grid.consensus,

@@ -6,11 +6,13 @@ from dataclasses import dataclass
 from Bio import Align
 
 from abi_sauce.alignment_policy import (
+    SelectedOrientedAlignment,
     alignment_overlap_metrics,
     alignment_strands_for_policy,
     select_best_oriented_alignment,
 )
 from abi_sauce.assembly_types import AssemblyConfig
+from abi_sauce.circular import CircularFrame, align_on_circle
 from abi_sauce.models import SequenceRecord
 from abi_sauce.oriented_reads import PreparedTrimmedRead, prepare_trimmed_reads
 from abi_sauce.reference_alignment import build_aligner, normalize_reference
@@ -74,8 +76,14 @@ def align_trimmed_reads_to_reference(
     strand_policy: StrandPolicy = "auto",
     config: AssemblyConfig | None = None,
     aligner: Align.PairwiseAligner | None = None,
+    circular: bool = False,
 ) -> ReferenceMultiAlignmentResult:
-    """Align multiple trimmed reads independently to one shared reference grid."""
+    """Align multiple trimmed reads independently to one shared reference grid.
+
+    With ``circular``, reads may run across the reference's origin: the grid
+    follows the reference rotated so that none does (see abi_sauce.circular),
+    and column ``ref_pos`` keeps the reference's own numbering.
+    """
     normalized_reference_name, reference_sequence = normalize_reference(reference_text)
     resolved_reference_name = (
         normalized_reference_name if reference_name is None else reference_name
@@ -106,15 +114,47 @@ def align_trimmed_reads_to_reference(
     )
 
     allowed_strands = alignment_strands_for_policy(strand_policy)
+    frame: CircularFrame | None = None
+    best_alignments: list[SelectedOrientedAlignment | None]
+    if circular:
+        frame, reference_sequence, best_alignments = align_on_circle(
+            reference_sequence=reference_sequence,
+            queries=[
+                (member_input.display_sequence, member_input.display_qualities)
+                for member_input in member_inputs
+            ],
+            aligner=resolved_aligner,
+            allowed_strands=allowed_strands,
+            counts=lambda selected, target: _placement_rejection_reason(
+                selected, target_sequence=target, config=resolved_config
+            )
+            is None,
+        )
+    else:
+        best_alignments = [
+            (
+                select_best_oriented_alignment(
+                    target_sequence=reference_sequence,
+                    display_query_sequence=member_input.display_sequence,
+                    display_query_qualities=member_input.display_qualities,
+                    aligner=resolved_aligner,
+                    allowed_strands=allowed_strands,
+                )
+                if member_input.display_sequence
+                else None
+            )
+            for member_input in member_inputs
+        ]
     placements = tuple(
         _place_member_against_reference(
             reference_sequence=reference_sequence,
             member_input=member_input,
             config=resolved_config,
-            aligner=resolved_aligner,
-            allowed_strands=allowed_strands,
+            best_alignment=best_alignment,
         )
-        for member_input in member_inputs
+        for member_input, best_alignment in zip(
+            member_inputs, best_alignments, strict=True
+        )
     )
     included_placements = tuple(
         placement for placement in placements if placement.member.included
@@ -186,6 +226,9 @@ def align_trimmed_reads_to_reference(
             anchor_kind="reference",
             anchor_index=bucket_index,
             ref_index=bucket_index,
+            ref_pos=(
+                bucket_index + 1 if frame is None else frame.position(bucket_index)
+            ),
             ref_base=reference_sequence[bucket_index],
             column_cells_by_member=reference_column_cells,
             included_member_indices=included_member_indices,
@@ -240,6 +283,17 @@ def align_trimmed_reads_to_reference(
         included_member_count=included_member_count,
         excluded_member_count=len(member_inputs) - included_member_count,
         ambiguous_column_count=ambiguous_column_count,
+        circular=frame is not None,
+        origin_offset=0 if frame is None else frame.offset,
+        split_member_indices=(
+            ()
+            if frame is None
+            else tuple(
+                member_inputs[index].member_index
+                for index in frame.split
+                if placements[index].member.included
+            )
+        ),
     )
 
 
@@ -262,13 +316,30 @@ def _resolved_reference_multi_member_input(
     )
 
 
+def _placement_rejection_reason(
+    selected: SelectedOrientedAlignment,
+    *,
+    target_sequence: str,
+    config: AssemblyConfig,
+) -> str | None:
+    overlap_length, percent_identity = alignment_overlap_metrics(
+        selected.alignment,
+        target_sequence=target_sequence,
+        query_sequence=selected.sequence,
+    )
+    return _reference_multi_rejection_reason(
+        overlap_length=overlap_length,
+        percent_identity=percent_identity,
+        config=config,
+    )
+
+
 def _place_member_against_reference(
     *,
     reference_sequence: str,
     member_input: _ResolvedReferenceMultiMemberInput,
     config: AssemblyConfig,
-    aligner: Align.PairwiseAligner,
-    allowed_strands: tuple[ChosenStrand, ...],
+    best_alignment: SelectedOrientedAlignment | None,
 ) -> _PlacedReferenceMultiMember:
     if not member_input.display_sequence:
         return _excluded_reference_multi_member(
@@ -276,13 +347,6 @@ def _place_member_against_reference(
             inclusion_reason="trimmed read is empty",
         )
 
-    best_alignment = select_best_oriented_alignment(
-        target_sequence=reference_sequence,
-        display_query_sequence=member_input.display_sequence,
-        display_query_qualities=member_input.display_qualities,
-        aligner=aligner,
-        allowed_strands=allowed_strands,
-    )
     if best_alignment is None:
         return _excluded_reference_multi_member(
             member_input,
@@ -709,6 +773,7 @@ def _build_reference_multi_column(
     ref_index: int | None,
     ref_base: str,
     column_cells_by_member: dict[int, _ProjectedReferenceMultiCell],
+    ref_pos: int | None = None,
     included_member_indices: tuple[int, ...],
     quality_margin: int,
     gap_votes: dict[int, int | None] | None = None,
@@ -755,7 +820,11 @@ def _build_reference_multi_column(
         anchor_kind=anchor_kind,
         anchor_index=anchor_index,
         ref_index=ref_index,
-        ref_pos=None if ref_index is None else ref_index + 1,
+        ref_pos=(
+            None
+            if ref_index is None
+            else (ref_index + 1 if ref_pos is None else ref_pos)
+        ),
         ref_base=ref_base,
         consensus_base=consensus_base,
         resolution=resolution,

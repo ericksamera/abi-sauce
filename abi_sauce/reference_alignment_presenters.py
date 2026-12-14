@@ -84,10 +84,17 @@ def covered_span_summary(result: AlignmentResult) -> str:
             matches += ref_base.upper() == query_base.upper()
     span_start = len(reference[:first].replace("-", "")) + 1
     span_end = len(reference[: last + 1].replace("-", ""))
+    across = ""
+    if result.circular:
+        # The reference is shown from origin_offset: back to its own numbering.
+        length = len(reference.replace("-", ""))
+        span_start = (span_start - 1 + result.origin_offset) % length + 1
+        span_end = (span_end - 1 + result.origin_offset) % length + 1
+        across = " (across the origin)" if span_end < span_start else ""
     return " · ".join(
         [
             strand,
-            f"reference {span_start:,}–{span_end:,}",
+            f"reference {span_start:,}–{span_end:,}{across}",
             f"{100 * matches / overlap:.1f}% identity over {overlap:,} bp",
             _plural(overlap - matches, "mismatch", "mismatches"),
             _plural(insertions, "insertion"),

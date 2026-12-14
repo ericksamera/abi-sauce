@@ -178,6 +178,7 @@ def _compute_saved_reference_alignment(
             source_filename=definition.source_filenames[0],
             reference_text=definition.reference_text or "",
             strand_policy=definition.strand_policy,
+            circular=definition.reference_circular,
         )
     except ValueError as exc:
         return ComputedAlignment(
@@ -212,6 +213,7 @@ def _compute_saved_reference_multi_alignment(
             reference_name=definition.reference_name,
             strand_policy=definition.strand_policy,
             config=definition.assembly_config,
+            circular=definition.reference_circular,
         )
     except ValueError as exc:
         return ComputedAlignment(

@@ -1021,11 +1021,13 @@ class AlignmentViewer {
     const data = this.data;
     const positions = new Array(data.length).fill(null);
     if (this.reference) {
+      // A circular reference's positions run on past its end and round to 1.
+      const circle = data.reference.circular || 0;
       let position = data.reference.start - 1;
       for (let column = 0; column < data.length; column += 1) {
         if (this.reference[column] !== "-") {
           position += 1;
-          positions[column] = position;
+          positions[column] = circle ? ((position - 1) % circle) + 1 : position;
         }
       }
     } else {
@@ -1794,9 +1796,20 @@ class AlignmentViewer {
     ctx.font = `10px ${p.font}`;
     ctx.textAlign = "center";
     ctx.textBaseline = "alphabetic";
+    // A circular reference's origin is labelled wherever it falls, and a
+    // label crowding it (5,400 just before 1) gives way.
+    const origin = this.data.reference && this.data.reference.circular;
+    const originColumn = origin ? this.positions.indexOf(1) : -1;
     for (let column = first; column <= last; column += 1) {
       const position = this.positions[column];
-      if (position === null || position % step !== 0) continue;
+      if (position === null) continue;
+      if (position % step !== 0 && !(origin && position === 1)) continue;
+      if (
+        originColumn >= 0 &&
+        position !== 1 &&
+        Math.abs(column - originColumn) * cw < 40
+      )
+        continue;
       const cx = this.x(column) + cw / 2;
       ctx.fillStyle = p.muted;
       ctx.fillText(fmt(position), cx, top + 10);
@@ -2314,7 +2327,15 @@ class AlignmentViewer {
       const position = this.positions[column];
       if (position === null || (position % step !== 0 && position !== 1))
         continue;
-      ctx.fillText(fmt(position), wx(column + 0.5), tops.ruler + 10);
+      // A label near either end stays whole (a circular reference shown from
+      // 4,986 has 5,000 a few columns in).
+      const label = fmt(position);
+      const half = ctx.measureText(label).width / 2;
+      const x = Math.min(
+        Math.max(wx(column + 0.5), wx(0) + half),
+        wx(length) - half,
+      );
+      ctx.fillText(label, x, tops.ruler + 10);
       ctx.fillRect(wx(column + 0.5) - 0.5, tops.ruler + 12, 1, 4);
     }
 
