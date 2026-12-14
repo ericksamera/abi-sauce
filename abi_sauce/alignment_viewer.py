@@ -36,6 +36,7 @@ import base64
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from itertools import pairwise
+from pathlib import Path
 from typing import Any, Final, Literal, cast
 
 import numpy as np
@@ -60,6 +61,7 @@ from abi_sauce.reference_alignment_types import (
     AlignmentResult,
     ReferenceMultiAlignmentResult,
 )
+from abi_sauce.sample_tree import TreeInput, TreeRow, build_sample_tree, tree_payload
 from abi_sauce.sequence_viewer import feature_colour
 from abi_sauce.services.alignment_compute import ComputedAlignment
 from abi_sauce.services.assembly_compute import ComputedAssembly
@@ -67,7 +69,7 @@ from abi_sauce.trace_coordinates import oriented_trim_interval
 from abi_sauce.trace_viewer import display_trim_windows
 from abi_sauce.trimming import TrimResult
 
-ALIGNMENT_VIEWER_PAYLOAD_VERSION: Final[int] = 10
+ALIGNMENT_VIEWER_PAYLOAD_VERSION: Final[int] = 11
 TRACE_SAMPLES_PER_COLUMN: Final[int] = 10
 LOW_QUALITY: Final[int] = 20
 # One read at this quality (or two at LOW_QUALITY) is enough to count an allele
@@ -1550,6 +1552,85 @@ class SampleGroup:
     rows: tuple[int, ...]
 
 
+# Alignments with several samples on one set of columns: reads against a
+# reference, or aligned with each other (including assemblies compared).
+_TREE_KINDS: Final[frozenset[str]] = frozenset({"reference_multi", "msa"})
+
+
+def sample_tree_for(
+    grid: AlignmentGrid,
+    samples: Sequence[SampleGroup],
+    *,
+    abouts: Sequence[str] | None = None,
+) -> dict[str, Any] | None:
+    """The Samples tab: a tree of the samples (and the reference), with how
+    alike each pair is (see abi_sauce.sample_tree); None with fewer than
+    three tips."""
+    if grid.kind not in _TREE_KINDS:
+        return None
+    inputs = [
+        TreeInput(
+            name=sample.name,
+            kind="sample",
+            sample=index,
+            rows=tuple(
+                TreeRow(grid.rows[row].bases, grid.rows[row].qualities)
+                for row in sample.rows
+            ),
+            about=(
+                abouts[index]
+                if abouts is not None
+                else f"{len(sample.rows)} read{'' if len(sample.rows) == 1 else 's'}"
+            ),
+        )
+        for index, sample in enumerate(samples)
+    ]
+    if grid.reference is not None:
+        inputs.append(
+            TreeInput(
+                name=grid.reference_name or "reference",
+                kind="reference",
+                rows=(TreeRow(grid.reference, [None] * len(grid.reference)),),
+                about="the reference",
+            )
+        )
+    if len(inputs) < 3:
+        return None
+    tree = build_sample_tree(inputs, grid.length)
+    return tree_payload(
+        tree,
+        positions=grid.reference_positions() if grid.reference is not None else None,
+    )
+
+
+def rows_as_samples(rows: Sequence[AlignmentGridRow]) -> list[SampleGroup]:
+    """Each read its own sample; a name more than one read has is replaced by
+    the read's file name (without its extension), as the viewer labels it."""
+    counts: dict[str, int] = {}
+    for row in rows:
+        name = row.name.strip() or row.source_filename
+        counts[name] = counts.get(name, 0) + 1
+    out: list[SampleGroup] = []
+    for index, row in enumerate(rows):
+        name = row.name.strip() or row.source_filename
+        out.append(
+            SampleGroup(
+                name if counts[name] == 1 else Path(row.source_filename).stem,
+                (index,),
+            )
+        )
+    return out
+
+
+def shared_name_count(rows: Sequence[AlignmentGridRow]) -> int:
+    """How many sample names more than one read has."""
+    counts: dict[str, int] = {}
+    for row in rows:
+        name = row.name.strip() or row.source_filename
+        counts[name] = counts.get(name, 0) + 1
+    return sum(count > 1 for count in counts.values())
+
+
 def group_rows_by_sample(rows: Sequence[AlignmentGridRow]) -> list[SampleGroup]:
     """Group reads by sample name, in the order samples first appear."""
     grouped: dict[str, list[int]] = {}
@@ -2012,6 +2093,8 @@ def build_alignment_viewer_payload(
     sample_name: str | None = None,
     position_offset: int = 0,
     hidden_disagreements: int = 0,
+    sample_abouts: Sequence[str] | None = None,
+    group_by_name: bool = True,
 ) -> dict[str, Any]:
     """Return the JSON-ready payload for the alignment viewer.
 
@@ -2050,7 +2133,11 @@ def build_alignment_viewer_payload(
     samples = (
         [SampleGroup(sample_name, tuple(range(len(grid.rows))))]
         if sample_name is not None
-        else group_rows_by_sample(grid.rows)
+        else (
+            group_rows_by_sample(grid.rows)
+            if group_by_name
+            else rows_as_samples(grid.rows)
+        )
     )
     # Judged alignments compare samples only where a disagreement is worth a
     # look: weak, outvoted and non-voting calls don't make allele sites.
@@ -2216,6 +2303,14 @@ def build_alignment_viewer_payload(
         "frames": _frames_payload(frames),
         "proteins": _proteins_payload(frames, positions=positions),
         "low_quality": LOW_QUALITY,
+        "tree": sample_tree_for(grid, samples, abouts=sample_abouts),
+        # How reads became samples: by their sample name, or each on its own;
+        # and how many names more than one read shares (when none, the two
+        # are the same).
+        "grouping": {
+            "by": "name" if group_by_name else "read",
+            "shared_names": shared_name_count(grid.rows),
+        },
     }
 
 
@@ -2244,6 +2339,8 @@ __all__ = [
     "grid_from_reference_multi",
     "grid_from_reference_single",
     "group_rows_by_sample",
+    "rows_as_samples",
+    "shared_name_count",
     "read_on_strand",
     "reference_record_for",
     "sample_allele_payload",

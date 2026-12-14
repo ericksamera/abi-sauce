@@ -9,7 +9,10 @@ menu and status bar. The viewer sends two triggers:
   base menu; read it with ``read_trim_read_request``;
 - ``remove_read`` (``{"source"}``) when the user removes a read from the
   alignment or assembly, from the menu on its name; read it with
-  ``read_remove_read_request``.
+  ``read_remove_read_request``;
+- ``grouping`` (``{"by": "name" | "read"}``) when the user switches whether
+  reads that share a sample name are one sample; read it with
+  ``read_grouping_request``.
 
 Coordinates are explained in ``abi_sauce.read_navigation``.
 """
@@ -54,6 +57,7 @@ def render_alignment_viewer(
     remove: Mapping[str, Any] | None = None,
     panes: bool = False,
     tables: Sequence[Mapping[str, Any]] = (),
+    on_grouping: Callable[[], None] | None = None,
 ) -> None:
     """Mount the alignment viewer for one alignment.
 
@@ -68,6 +72,9 @@ def render_alignment_viewer(
     scroll in the main pane under the reference and consensus, and Protein by
     sample, the disagreements and Alleles by sample become tabs in a bottom
     pane. Nothing may follow the viewer on the page.
+
+    ``on_grouping`` offers the switch between reads grouped by sample name
+    and each read on its own (Alleles by sample and the Samples tab).
 
     ``tables`` (with ``panes``) adds the page's own tables as more tabs, after
     the viewer's: ``{"id", "label", "columns": [{"label", "numeric"?}],
@@ -84,6 +91,8 @@ def render_alignment_viewer(
         data["focus"] = dict(focus)
     if remove is not None and on_remove_read is not None:
         data["remove"] = dict(remove)
+    if on_grouping is not None:
+        data["grouping_switch"] = True
     _alignment_viewer(
         key=key,
         data=data,
@@ -92,6 +101,7 @@ def render_alignment_viewer(
         on_open_read_change=on_open_read,
         on_trim_read_change=on_trim_read,
         on_remove_read_change=on_remove_read,
+        on_grouping_change=on_grouping,
     )
 
 
@@ -114,6 +124,16 @@ def read_trim_read_request(key: str) -> TrimReadRequest | None:
     return parse_trim_read_request(_read_trigger(key, "trim_read"))
 
 
+def read_grouping_request(key: str) -> bool | None:
+    """True for reads grouped by sample name, False for each read on its own,
+    if the user switched; None otherwise."""
+    value = _read_trigger(key, "grouping")
+    if not isinstance(value, Mapping):
+        return None
+    by = value.get("by")
+    return {"name": True, "read": False}.get(by) if isinstance(by, str) else None
+
+
 def read_remove_read_request(key: str) -> str | None:
     """The file name of the read the user asked to remove, if that caused the rerun."""
     value = _read_trigger(key, "remove_read")
@@ -125,6 +145,7 @@ def read_remove_read_request(key: str) -> str | None:
 
 __all__ = [
     "parse_open_read_request",
+    "read_grouping_request",
     "read_open_read_request",
     "read_remove_read_request",
     "read_trim_read_request",

@@ -54,7 +54,7 @@ const MIN_FILL_HEIGHT = 560;
 const MIN_MAIN_HEIGHT = 200;
 const MIN_BOTTOM_HEIGHT = 96;
 const DEFAULT_BOTTOM_SHARE = 0.32;
-const BOTTOM_TABS = ["proteins", "disagreements", "alleles"];
+const BOTTOM_TABS = ["proteins", "disagreements", "alleles", "tree"];
 // The ⋯ at the end of a read's name, which opens its menu: this wide.
 const MENU_DOTS = 22;
 const LOW_QUALITY_DEFAULT = 20;
@@ -155,6 +155,8 @@ const viewStates = new Map();
 // Per alignment: which reads are shown ({mode: "sample"|"read"|"hide", ...}).
 const rowFilters = new Map();
 const appliedFocus = new Set();
+// Per alignment: the Samples tab's root ("mid" or a tip's index).
+const treeRoots = new Map();
 const AROUND = 25; // "Copy consensus around here": this many columns either side
 const prefs = loadPrefs();
 
@@ -171,6 +173,9 @@ function loadPrefs() {
     bottom: null,
     bottomOpen: true,
     bottomTab: "proteins",
+    treeBeside: "matrix",
+    treeValues: "identity",
+    treeMerge: true,
   };
   try {
     const stored = JSON.parse(localStorage.getItem(PREFS_KEY) || "{}");
@@ -192,6 +197,12 @@ function loadPrefs() {
         /^table:[\w.-]{1,40}$/.test(stored.bottomTab || "")
           ? stored.bottomTab
           : defaults.bottomTab,
+      // The Samples tab: what sits beside the tree, the matrix's values, and
+      // identical samples as one tip.
+      treeBeside: stored.treeBeside === "groups" ? "groups" : "matrix",
+      treeValues:
+        stored.treeValues === "differences" ? "differences" : "identity",
+      treeMerge: stored.treeMerge !== false,
     };
   } catch {
     return defaults;
@@ -349,6 +360,10 @@ const TEMPLATE = `
     <div class="abi-av-samples-head">
       <div class="abi-av-proteins-title">Alleles by sample</div>
       <span class="abi-tv-spacer"></span>
+      <div class="abi-av-seg abi-av-grouping" role="group" aria-label="Reads that share a sample name" hidden>
+        <button type="button" class="abi-av-segbtn" data-grouping="name" title="Reads that share a sample name are one sample">By sample name</button>
+        <button type="button" class="abi-av-segbtn" data-grouping="read" title="Every read is its own sample">Each read</button>
+      </div>
       <label class="abi-tv-ctl"><input type="checkbox" class="abi-av-only-varying">Only sites where samples differ</label>
     </div>
     <div class="abi-av-sub abi-av-samples-note"></div>
@@ -359,18 +374,66 @@ const TEMPLATE = `
       </table>
     </div>
   </div>
+  <div class="abi-av-tree" hidden>
+    <div class="abi-av-tree-head">
+      <div class="abi-av-seg abi-av-grouping" role="group" aria-label="Reads that share a sample name" hidden>
+        <button type="button" class="abi-av-segbtn" data-grouping="name" title="Reads that share a sample name are one sample">By sample name</button>
+        <button type="button" class="abi-av-segbtn" data-grouping="read" title="Every read is its own sample">Each read</button>
+      </div>
+      <div class="abi-av-seg" role="group" aria-label="Beside the tree">
+        <button type="button" class="abi-av-segbtn" data-tree-beside="matrix">Identity matrix</button>
+        <button type="button" class="abi-av-segbtn" data-tree-beside="groups">Groups</button>
+      </div>
+      <div class="abi-av-seg abi-av-tree-values" role="group" aria-label="Values in the matrix">
+        <button type="button" class="abi-av-segbtn" data-tree-values="identity">% identity</button>
+        <button type="button" class="abi-av-segbtn" data-tree-values="differences">Differences</button>
+      </div>
+      <div class="abi-av-seg abi-av-tree-merge" role="group" aria-label="Identical samples">
+        <button type="button" class="abi-av-segbtn" data-tree-merge="one" title="Samples identical over the bases they share are one tip">One tip</button>
+        <button type="button" class="abi-av-segbtn" data-tree-merge="each">Each</button>
+      </div>
+      <label class="abi-tv-ctl">Root <select class="abi-av-tree-root"></select></label>
+      <span class="abi-tv-spacer"></span>
+      <button type="button" class="abi-tv-btn abi-av-tree-expand" title="Over the whole window (Esc closes)">⤢ Expand</button>
+      <span class="abi-av-tree-downloads">
+        <button type="button" class="abi-tv-btn" data-tree-download="newick" title="The tree as shown, for FigTree, iTOL or R">Newick</button>
+        <button type="button" class="abi-tv-btn" data-tree-download="csv" title="The matrix's values, in the tree's order">Matrix CSV</button>
+        <button type="button" class="abi-tv-btn" data-tree-download="svg" title="The tree as a figure">Tree SVG</button>
+      </span>
+    </div>
+    <div class="abi-av-sub abi-av-tree-note"></div>
+    <div class="abi-av-tree-body">
+      <div class="abi-av-tree-figure"></div>
+      <div class="abi-av-tree-side">
+        <table class="abi-av-table abi-av-tree-table"><thead></thead><tbody></tbody></table>
+      </div>
+    </div>
+    <div class="abi-av-tree-detail" role="status"></div>
+  </div>
   <div class="abi-tv-divider abi-av-divider" role="separator" aria-orientation="horizontal" tabindex="0" aria-label="Resize the bottom pane" title="Drag to resize the bottom pane. Double-click to hide or show it." hidden><i></i></div>
   <div class="abi-tv-bottom abi-av-bottom" hidden>
     <div class="abi-tv-tabs" role="tablist" aria-label="About this alignment">
       <button type="button" role="tab" class="abi-tv-tab" data-tab="proteins">Protein by sample</button>
       <button type="button" role="tab" class="abi-tv-tab" data-tab="disagreements">Disagreements</button>
       <button type="button" role="tab" class="abi-tv-tab" data-tab="alleles">Alleles by sample</button>
+      <button type="button" role="tab" class="abi-tv-tab" data-tab="tree">Samples</button>
       <span class="abi-tv-spacer"></span>
       <button type="button" class="abi-tv-btn abi-tv-collapse" aria-expanded="true"></button>
     </div>
     <div class="abi-tv-panel" data-panel="proteins" role="tabpanel"></div>
     <div class="abi-tv-panel" data-panel="disagreements" role="tabpanel"></div>
     <div class="abi-tv-panel" data-panel="alleles" role="tabpanel"></div>
+    <div class="abi-tv-panel" data-panel="tree" role="tabpanel"></div>
+  </div>
+  <div class="abi-tv abi-av abi-av-tree-modal" role="dialog" aria-modal="true" aria-label="Samples" hidden>
+    <div class="abi-av-tree-modal-box">
+      <div class="abi-av-tree-modal-head">
+        <span class="abi-av-tree-modal-title"></span>
+        <span class="abi-tv-spacer"></span>
+        <button type="button" class="abi-tv-btn abi-av-tree-modal-close" aria-label="Close" title="Close (Esc)">✕</button>
+      </div>
+      <div class="abi-av-tree-modal-slot"></div>
+    </div>
   </div>
   <div class="abi-tv-menu abi-av-menu" role="menu" hidden></div>
   <span class="abi-tv-probe"></span>
@@ -401,7 +464,10 @@ class AlignmentViewer {
     this.nextBtn = $(".abi-av-next");
     this.narrowerBtn = $(".abi-av-narrower");
     this.widerBtn = $(".abi-av-wider");
-    this.zoomBtns = [...this.root.querySelectorAll(".abi-av-segbtn")];
+    // Only the zoom's own: the Samples tab has segment buttons too.
+    this.zoomBtns = [
+      ...this.root.querySelectorAll(".abi-av-segbtn[data-zoom]"),
+    ];
     this.showTraces = $(".abi-av-show-traces");
     this.showTranslation = $(".abi-av-show-translation");
     this.showDots = $(".abi-av-show-dots");
@@ -418,6 +484,24 @@ class AlignmentViewer {
     this.trimmedNote = $(".abi-av-trimmed-note");
     this.allelesEl = $(".abi-av-alleles");
     this.samplesEl = $(".abi-av-samples");
+    this.treeEl = $(".abi-av-tree");
+    this.treeNote = $(".abi-av-tree-note");
+    this.treeFigure = $(".abi-av-tree-figure");
+    this.treeTable = $(".abi-av-tree-table");
+    this.treeDetail = $(".abi-av-tree-detail");
+    this.treeRootSelect = $(".abi-av-tree-root");
+    this.treeExpandBtn = $(".abi-av-tree-expand");
+    this.treeModal = $(".abi-av-tree-modal");
+    this.treeModalSlot = $(".abi-av-tree-modal-slot");
+    this.treeModalTitle = $(".abi-av-tree-modal-title");
+    this.treeModalClose = $(".abi-av-tree-modal-close");
+    this.treeModalOpen = false;
+    this.groupingSwitches = [...this.root.querySelectorAll(".abi-av-grouping")];
+    this.tree = null;
+    // What the Samples tab has picked: {tip} or {pair: [a, b]} (tip indices).
+    this.treePick = null;
+    // A tab the page asks to open first (Compare assemblies: the tree).
+    this.tabOverride = null;
     this.samplesNote = $(".abi-av-samples-note");
     this.samplesHead = $(".abi-av-samples-head");
     this.onlyVarying = $(".abi-av-only-varying");
@@ -479,6 +563,8 @@ class AlignmentViewer {
     this.hoverRow = null;
     this.selectedRow = null;
     this.hoverSample = null;
+    // Samples pointed at in the Samples tab (a tip may be several).
+    this.hoverSamples = null;
 
     this.showTraces.checked = prefs.traces;
     this.showTranslation.checked = prefs.translation;
@@ -499,6 +585,9 @@ class AlignmentViewer {
     clearTimeout(this.feedbackTimer);
     this.saveView();
     this.resizeObserver?.disconnect();
+    this.treeResize?.disconnect();
+    if (this.treeModalOpen) this.closeTreeModal();
+    this.treeModal.remove();
     if (this.frame) cancelAnimationFrame(this.frame);
     for (const remove of this.listeners) remove();
     this.listeners = [];
@@ -551,6 +640,9 @@ class AlignmentViewer {
       data.disagreements.length,
       data.frames ? data.frames.mode : "",
       (data.proteins || []).length,
+      // Reads by sample name or each on its own: the same rows, other samples.
+      data.grouping ? data.grouping.by : "",
+      (data.samples || []).length,
     ].join("\u0000");
     if (signature !== this.signature) {
       this.saveView();
@@ -581,6 +673,7 @@ class AlignmentViewer {
         this.disagreementsWrap,
       );
       this.panels.alleles.append(this.allelesEl, this.samplesEl);
+      this.panels.tree.append(this.treeEl);
       // The table's note and its filter on one line.
       this.samplesHead.insertBefore(
         this.samplesNote,
@@ -596,6 +689,7 @@ class AlignmentViewer {
         this.trimmedNote,
         this.disagreementsWrap,
         this.samplesEl,
+        this.treeEl,
       );
       this.samplesHead.after(this.samplesNote);
       this.root.style.height = "";
@@ -784,6 +878,8 @@ class AlignmentViewer {
     tabs.push("disagreements");
     // Alleles by sample needs two samples and a site where they could differ.
     if (this.samples.length > 1 && !this.samplesEl.hidden) tabs.push("alleles");
+    // Samples: a tree once there are three samples (or two and a reference).
+    if (this.tree) tabs.push("tree");
     for (const table of this.pageTables) tabs.push(table.tab);
     return tabs;
   }
@@ -791,11 +887,13 @@ class AlignmentViewer {
   applyTab() {
     if (!this.panes || !this.data) return;
     const tabs = this.availableTabs();
-    const tab = tabs.includes(prefs.bottomTab) ? prefs.bottomTab : tabs[0];
+    const wanted = this.tabOverride ?? prefs.bottomTab;
+    const tab = tabs.includes(wanted) ? wanted : tabs[0];
     const labels = {
       proteins: `Protein by sample · ${fmt(this.proteinCount)}`,
       disagreements: `Disagreements · ${fmt(this.disagreements.length)}`,
       alleles: "Alleles by sample",
+      tree: `Samples · ${fmt(this.tree ? this.tree.tips.filter((tip) => tip.kind === "sample").length : 0)}`,
     };
     for (const table of this.pageTables)
       labels[table.tab] = `${table.label} · ${fmt(table.count)}`;
@@ -807,9 +905,12 @@ class AlignmentViewer {
     }
     for (const [name, panel] of Object.entries(this.panels))
       panel.hidden = name !== tab;
+    // The tree lines its tips up with the table's rows, which needs them shown.
+    if (tab === "tree") requestAnimationFrame(() => this.drawTreeFigure());
   }
 
   showTab(tab) {
+    this.tabOverride = null;
     prefs.bottomTab = tab;
     prefs.bottomOpen = true;
     savePrefs();
@@ -928,6 +1029,16 @@ class AlignmentViewer {
     this.applyHidden();
     this.filterDisagreements();
     this.sampleProteins = data.sample_proteins || [];
+    // Samples: one tip per sample, compared where both are read (sample_tree).
+    this.tree =
+      data.tree && Array.isArray(data.tree.tips) && data.tree.tips.length >= 3
+        ? data.tree
+        : null;
+    if (this.treeId !== data.id) {
+      this.treeId = data.id;
+      this.treePick = null;
+      this.tabOverride = data.open_tab || null;
+    }
     this.sampleFrames = (data.sample_frames || [])
       .map((entry) => ({ ...entry, feature: featureById.get(entry.feature) }))
       .filter((entry) => entry.feature);
@@ -979,6 +1090,8 @@ class AlignmentViewer {
     this.renderTable();
     this.renderMatrix();
     this.renderProteins();
+    this.renderTree();
+    this.renderGrouping();
     this.renderPageTables();
     this.applyTab();
     this.applyZoom();
@@ -1524,7 +1637,9 @@ class AlignmentViewer {
     if (
       index === this.hoverRow ||
       (this.hoverSample !== null &&
-        this.sampleOfRow[index] === this.hoverSample)
+        this.sampleOfRow[index] === this.hoverSample) ||
+      (this.hoverSamples !== null &&
+        this.hoverSamples.has(this.sampleOfRow[index]))
     )
       return "hover";
     if (this.samples.length > 1)
@@ -1717,6 +1832,7 @@ class AlignmentViewer {
           index === this.hoverRow && index !== this.selectedRow,
         );
       }
+    this.markTreeRows();
     if (!this.matrixBody || this.samplesEl.hidden) return;
     const picked =
       this.selectedRow === null ? null : this.sampleOfRow[this.selectedRow];
@@ -2901,8 +3017,8 @@ class AlignmentViewer {
         kindCount(kind, count),
       );
       this.whereEl.textContent = this.hiddenRows.size
-        ? `${this.shownCount()} of ${this.rows.length} reads shown`
-        : `${this.rows.length} read${this.rows.length === 1 ? "" : "s"}`;
+        ? `${this.shownCount()} of ${this.rows.length} ${this.rowNoun(2)} shown`
+        : `${this.rows.length} ${this.rowNoun(this.rows.length)}`;
       this.detailEl.textContent =
         this.pickedCovering(null) !== null
           ? this.pickedText(this.selectedRow, null, null)
@@ -2944,7 +3060,7 @@ class AlignmentViewer {
     // With several samples the allele panel below lists what each one has.
     const panel = this.renderAlleles(start, end);
     if (panel)
-      parts.push(`${covering.length} read${covering.length === 1 ? "" : "s"}`);
+      parts.push(`${covering.length} ${this.rowNoun(covering.length)}`);
     else
       for (const { row, bases, quality } of this.cellsText(
         start,
@@ -2969,8 +3085,10 @@ class AlignmentViewer {
     if (target !== undefined && this.setTrigger) {
       const info = this.readAt(target, start);
       this.openTarget = { row: target, column: start };
-      this.openBtn.textContent =
-        info && info.number !== null
+      const custom = this.openLabel(target);
+      this.openBtn.textContent = custom
+        ? `${custom}: ${this.rows[target].label}`
+        : info && info.number !== null
           ? `Open ${this.rows[target].label} at base ${fmt(info.number)}`
           : `Open ${this.rows[target].label} in Sequence Viewer`;
       this.openBtn.hidden = false;
@@ -3185,6 +3303,874 @@ class AlignmentViewer {
         Number(tr.dataset.index) === this.current,
       );
     this.markMatrix();
+  }
+
+  // ---- samples: a tree and how alike they are ------------------------------------
+  //
+  // data.tree (abi_sauce.sample_tree): tips (samples, and the reference), the
+  // differences and bases compared for every pair, identical groups, and two
+  // unrooted trees as edges: "each" (one tip per sample) and "merged" (one
+  // per group of identical samples). The tree is rooted here.
+
+  treeMerged() {
+    return (
+      prefs.treeMerge && this.tree.groups.some((group) => group.length > 1)
+    );
+  }
+
+  treeVariant() {
+    return this.treeMerged() ? this.tree.merged : this.tree.each;
+  }
+
+  // A tip's group (identical samples), as tip indices; itself when alone.
+  treeGroupOf(tip) {
+    return this.tree.groups.find((group) => group.includes(tip)) || [tip];
+  }
+
+  // The tips a shown tip stands for: its group when merged.
+  treeTipMembers(tip) {
+    return this.treeMerged() ? this.treeGroupOf(tip) : [tip];
+  }
+
+  treeRootKey() {
+    const saved = treeRoots.get(this.data.id);
+    if (saved !== undefined) return saved;
+    const reference = this.tree.reference;
+    return reference !== null && this.tree.members.includes(reference)
+      ? reference
+      : "mid";
+  }
+
+  treeTipName(tip) {
+    const item = this.tree.tips[tip];
+    const extra = this.treeTipMembers(tip).length - 1;
+    return `${item.name}${extra ? ` +${extra}` : ""}`;
+  }
+
+  // The shown tree, rooted: {node, len, support, children}, tips first by
+  // their index in the variant's tips.
+  rootedTree() {
+    const variant = this.treeVariant();
+    const count = variant.tips.length;
+    if (!count) return null;
+    if (count === 1) return { node: 0, len: 0, support: null, children: [] };
+    const adjacent = new Map();
+    const add = (a, b, len, support) => {
+      if (!adjacent.has(a)) adjacent.set(a, []);
+      adjacent.get(a).push({ to: b, len: Math.max(0, len), support });
+    };
+    for (const [a, b, len, support] of variant.edges) {
+      add(a, b, len, support);
+      add(b, a, len, support);
+    }
+    const key = this.treeRootKey();
+    let rootTip = key === "mid" ? -1 : variant.tips.indexOf(key);
+    if (key !== "mid" && rootTip < 0) {
+      // Merged into another tip: root at that one.
+      const group = this.treeGroupOf(key);
+      rootTip = variant.tips.findIndex((tip) => group.includes(tip));
+    }
+    let u;
+    let v;
+    let at;
+    if (rootTip >= 0) {
+      // On the tip's own branch, halfway along.
+      const [edge] = adjacent.get(rootTip);
+      u = rootTip;
+      v = edge.to;
+      at = edge.len / 2;
+    } else {
+      // Midpoint: halfway along the longest path between two tips.
+      const walk = (start) => {
+        const dist = new Map([[start, 0]]);
+        const parent = new Map([[start, -1]]);
+        const stack = [start];
+        while (stack.length) {
+          const node = stack.pop();
+          for (const edge of adjacent.get(node) || [])
+            if (!dist.has(edge.to)) {
+              dist.set(edge.to, dist.get(node) + edge.len);
+              parent.set(edge.to, node);
+              stack.push(edge.to);
+            }
+        }
+        let far = start;
+        for (const [node, value] of dist)
+          if (node < count && value > dist.get(far)) far = node;
+        return { far, dist, parent };
+      };
+      const first = walk(0).far;
+      const { far, dist, parent } = walk(first);
+      const half = dist.get(far) / 2;
+      let node = far;
+      while (parent.get(node) !== first && dist.get(parent.get(node)) > half)
+        node = parent.get(node);
+      u = node;
+      v = parent.get(node);
+      at = dist.get(node) - half;
+      if (v === -1) {
+        const [edge] = adjacent.get(u);
+        v = edge.to;
+        at = 0;
+      }
+    }
+    const between = adjacent.get(u).find((edge) => edge.to === v);
+    const build = (node, from, len, support) => ({
+      node,
+      len,
+      support,
+      children: (adjacent.get(node) || [])
+        .filter((edge) => edge.to !== from)
+        .map((edge) => build(edge.to, node, edge.len, edge.support)),
+    });
+    // The root's two branches share one split: its support isn't drawn.
+    return {
+      node: -1,
+      len: 0,
+      support: null,
+      children: [
+        build(u, v, at, null),
+        build(v, u, Math.max(0, between.len - at), null),
+      ],
+    };
+  }
+
+  // Order the branches (smaller clades first) and place every node: tips
+  // one row apart, x from the root.
+  layoutTree(root) {
+    const count = (node) =>
+      (node.tips = node.children.length
+        ? node.children.reduce((sum, child) => sum + count(child), 0)
+        : 1);
+    count(root);
+    const tips = [];
+    let depth = 0;
+    const place = (node, x) => {
+      node.x = x + node.len;
+      depth = Math.max(depth, node.x);
+      if (!node.children.length) {
+        node.y = tips.length;
+        tips.push(node);
+        return;
+      }
+      node.children.sort((a, b) => a.tips - b.tips);
+      for (const child of node.children) place(child, node.x);
+      node.y =
+        (node.children[0].y + node.children[node.children.length - 1].y) / 2;
+    };
+    place(root, 0);
+    return { tips, depth };
+  }
+
+  pairText(a, b) {
+    const tree = this.tree;
+    const compared = tree.compared[a][b];
+    const events = tree.events[a][b];
+    if (compared < tree.min_shared)
+      return compared ? `share only ${fmt(compared)} bases` : "don't overlap";
+    const noun = events === 1 ? "difference" : "differences";
+    const identity = ((compared - events) / compared) * 100;
+    return `${fmt(events)} ${noun} in ${fmt(compared)} bp (${identity.toFixed(2)}% identical)`;
+  }
+
+  // The matrix's value for a pair: % identity or differences.
+  pairValue(a, b) {
+    const tree = this.tree;
+    if (a === b) return { text: "—", level: null };
+    const compared = tree.compared[a][b];
+    const events = tree.events[a][b];
+    if (compared < tree.min_shared) return { text: "·", level: null };
+    const identity = ((compared - events) / compared) * 100;
+    const level =
+      events === 0
+        ? 5
+        : identity >= 99.5
+          ? 4
+          : identity >= 99
+            ? 3
+            : identity >= 98
+              ? 2
+              : identity >= 95
+                ? 1
+                : 0;
+    const shown =
+      prefs.treeValues === "differences"
+        ? fmt(events)
+        : (Math.floor(identity * 10) / 10).toFixed(1);
+    return { text: shown, level };
+  }
+
+  renderTree() {
+    this.treeEl.hidden = !this.tree;
+    if (!this.tree) {
+      this.treeFigure.replaceChildren();
+      return;
+    }
+    const tree = this.tree;
+    const variant = this.treeVariant();
+    const hasGroups = tree.groups.some((group) => group.length > 1);
+    for (const button of this.treeEl.querySelectorAll("[data-tree-beside]"))
+      button.setAttribute(
+        "aria-pressed",
+        String(button.dataset.treeBeside === prefs.treeBeside),
+      );
+    for (const button of this.treeEl.querySelectorAll("[data-tree-values]"))
+      button.setAttribute(
+        "aria-pressed",
+        String(button.dataset.treeValues === prefs.treeValues),
+      );
+    for (const button of this.treeEl.querySelectorAll("[data-tree-merge]"))
+      button.setAttribute(
+        "aria-pressed",
+        String((button.dataset.treeMerge === "one") === prefs.treeMerge),
+      );
+    this.treeEl.querySelector(".abi-av-tree-values").hidden =
+      prefs.treeBeside !== "matrix";
+    this.treeEl.querySelector(".abi-av-tree-merge").hidden = !hasGroups;
+
+    // Root: the midpoint, or a tip of the tree shown.
+    const key = this.treeRootKey();
+    this.treeRootSelect.replaceChildren(
+      el("option", "", "Midpoint"),
+      ...variant.tips.map((tip) => {
+        const option = el(
+          "option",
+          "",
+          tree.tips[tip].kind === "reference"
+            ? `${tree.tips[tip].name} (reference)`
+            : this.treeTipName(tip),
+        );
+        option.value = String(tip);
+        return option;
+      }),
+    );
+    this.treeRootSelect.options[0].value = "mid";
+    const rootValue =
+      key === "mid"
+        ? "mid"
+        : String(
+            variant.tips.find((tip) => this.treeGroupOf(key).includes(tip)) ??
+              "mid",
+          );
+    this.treeRootSelect.value = rootValue;
+
+    const rooted = this.rootedTree();
+    const { tips, depth } = rooted
+      ? this.layoutTree(rooted)
+      : { tips: [], depth: 0 };
+    this.treeShown = { rooted, tips, depth, variant };
+    this.renderTreeTable(tips.map((node) => variant.tips[node.node]));
+
+    const range = tree.compared_range;
+    const root =
+      rootValue === "mid"
+        ? "rooted at the midpoint"
+        : `rooted at ${tree.tips[Number(rootValue)].name}`;
+    // One line: how pairs are compared, the tree, its support.
+    const parts = [
+      `Pairs compared where both are read at Q${tree.min_quality}+` +
+        (range
+          ? ` (${range[0] === range[1] ? fmt(range[0]) : `${fmt(range[0])}–${fmt(range[1])}`} bp)`
+          : "") +
+        "; an indel counts once",
+      `neighbour-joining, ${root}`,
+    ];
+    if (variant.replicates)
+      parts.push(
+        `on branches, bootstrap % of ${fmt(variant.replicates)} (from 50)`,
+      );
+    parts[parts.length - 1] += ".";
+    this.treeNote.replaceChildren(parts.join(" · "));
+    if (tree.left_out.length) {
+      // Folded: with many samples the reasons run to several lines.
+      const details = el("details", "abi-av-tree-left");
+      details.open = Boolean(this.treeLeftOpen);
+      details.appendChild(
+        el("summary", "", `${fmt(tree.left_out.length)} left out: why`),
+      );
+      const list = el("ul");
+      for (const item of tree.left_out)
+        list.appendChild(
+          el("li", "", `${tree.tips[item.tip].name}: ${item.why}`),
+        );
+      details.appendChild(list);
+      details.addEventListener("toggle", () => {
+        this.treeLeftOpen = details.open;
+        requestAnimationFrame(() => this.drawTreeFigure());
+      });
+      this.treeNote.append(" ", details);
+    }
+    if (this.treeModalOpen)
+      this.treeModalTitle.textContent = this.treeModalText();
+    this.renderTreeDetail();
+    this.drawTreeFigure();
+  }
+
+  // The matrix (or groups), one row per tip in the tree's order.
+  renderTreeTable(order) {
+    const tree = this.tree;
+    const head = el("tr");
+    const body = [];
+    this.treeOrder = order;
+    // Groups lettered in the tree's order, top to bottom.
+    const letters = new Map();
+    for (const tip of order) {
+      const group = this.treeGroupOf(tip);
+      if (!letters.has(group))
+        letters.set(group, this.groupLetter(letters.size));
+    }
+    const letterOf = (tip) => letters.get(this.treeGroupOf(tip)) || "";
+    if (prefs.treeBeside === "matrix") {
+      this.treeTable.classList.add("abi-av-tree-matrix");
+      head.appendChild(el("th", "abi-av-tree-corner", ""));
+      for (const tip of order) {
+        const th = el("th", "abi-av-tree-colhead");
+        th.appendChild(el("span", "", this.treeTipName(tip)));
+        th.title = tree.tips[tip].name;
+        head.appendChild(th);
+      }
+      for (const tip of order) {
+        const tr = el("tr");
+        tr.dataset.tip = String(tip);
+        tr.appendChild(el("th", "abi-av-tree-rowhead", this.treeTipName(tip)));
+        for (const other of order) {
+          const { text, level } = this.pairValue(tip, other);
+          const td = el("td", "abi-av-num", text);
+          if (level !== null) {
+            td.dataset.level = String(level);
+            td.dataset.pair = `${tip},${other}`;
+            td.title = `${tree.tips[tip].name} and ${tree.tips[other].name}: ${this.pairText(tip, other)}`;
+          } else if (tip !== other) {
+            td.title = `${tree.tips[tip].name} and ${tree.tips[other].name}: ${this.pairText(tip, other)}`;
+          }
+          tr.appendChild(td);
+        }
+        body.push(tr);
+      }
+    } else {
+      this.treeTable.classList.remove("abi-av-tree-matrix");
+      const reference = tree.reference;
+      const changes = Array.isArray(tree.changes);
+      for (const label of [
+        "Group",
+        "Samples",
+        changes ? `Changes from ${tree.tips[reference].name}` : "Closest",
+      ])
+        head.appendChild(el("th", "", label));
+      for (const tip of order) {
+        const tr = el("tr");
+        tr.dataset.tip = String(tip);
+        tr.appendChild(el("td", "abi-av-tree-group", letterOf(tip)));
+        const group = this.treeGroupOf(tip);
+        const names = this.treeMerged()
+          ? group.map((member) => tree.tips[member].name).join(", ")
+          : group.length > 1
+            ? `${tree.tips[tip].name} (same as ${group
+                .filter((member) => member !== tip)
+                .map((member) => tree.tips[member].name)
+                .join(", ")})`
+            : tree.tips[tip].name;
+        tr.appendChild(el("td", "", names));
+        let what;
+        if (changes) {
+          const change = tree.changes[tip];
+          what =
+            tip === reference
+              ? "—"
+              : !change
+                ? ""
+                : change.total === 0
+                  ? "none where read"
+                  : change.labels.join(", ") +
+                    (change.total > change.labels.length
+                      ? ` and ${fmt(change.total - change.labels.length)} more`
+                      : "");
+        } else {
+          const closest = this.closestTip(tip, order);
+          what =
+            closest === null
+              ? "—"
+              : `${tree.tips[closest].name}: ${fmt(tree.events[tip][closest])} ${tree.events[tip][closest] === 1 ? "difference" : "differences"}`;
+        }
+        tr.appendChild(el("td", "", what));
+        body.push(tr);
+      }
+    }
+    const thead = this.treeTable.querySelector("thead");
+    const tbody = this.treeTable.querySelector("tbody");
+    thead.replaceChildren(head);
+    tbody.replaceChildren(...body);
+    this.markTreeRows();
+  }
+
+  groupLetter(index) {
+    let text = "";
+    let value = index;
+    do {
+      text = String.fromCharCode(65 + (value % 26)) + text;
+      value = Math.floor(value / 26) - 1;
+    } while (value >= 0);
+    return text;
+  }
+
+  // The nearest other tip (by distance, among those compared), or null.
+  closestTip(tip, among) {
+    const tree = this.tree;
+    let best = null;
+    let bestValue = Infinity;
+    for (const other of among) {
+      if (other === tip || tree.compared[tip][other] < tree.min_shared)
+        continue;
+      if (this.treeGroupOf(tip).includes(other) && this.treeMerged()) continue;
+      const value = tree.events[tip][other] / tree.compared[tip][other];
+      if (value < bestValue) {
+        best = other;
+        bestValue = value;
+      }
+    }
+    return best;
+  }
+
+  // Each row's middle, down from the figure's top (they scroll together).
+  treeRowCentres(rows) {
+    const top = this.treeFigure.getBoundingClientRect().top;
+    return rows.map((row) => {
+      const box = row.getBoundingClientRect();
+      return box.top - top + box.height / 2;
+    });
+  }
+
+  // The tree as SVG, its tips level with the table's rows.
+  drawTreeFigure() {
+    if (!this.tree || !this.treeShown) return;
+    const { rooted, tips, depth } = this.treeShown;
+    const rows = [...this.treeTable.querySelectorAll("tbody tr")];
+    if (!rooted || !rows.length || !rows[0].offsetHeight) return;
+    const p = this.palette;
+    const ys = this.treeRowCentres(rows);
+    const height =
+      this.treeTable.getBoundingClientRect().bottom -
+      this.treeFigure.getBoundingClientRect().top +
+      34;
+    const branch = 260;
+    const pad = 14;
+    const scale = depth > 0 ? branch / depth : 0;
+    const x = (value) => pad + value * scale;
+    const yOf = (node) => {
+      if (!node.children.length) return ys[node.y] ?? 0;
+      const first = node.children[0];
+      const last = node.children[node.children.length - 1];
+      return (yOf(first) + yOf(last)) / 2;
+    };
+    const lines = [];
+    const labels = [];
+    const draw = (node) => {
+      const y = yOf(node);
+      if (node.children.length) {
+        const ya = yOf(node.children[0]);
+        const yb = yOf(node.children[node.children.length - 1]);
+        lines.push(
+          `M${x(node.x).toFixed(1)} ${ya.toFixed(1)}V${yb.toFixed(1)}`,
+        );
+        for (const child of node.children) {
+          const yc = yOf(child);
+          lines.push(
+            `M${x(node.x).toFixed(1)} ${yc.toFixed(1)}H${x(child.x).toFixed(1)}`,
+          );
+          draw(child);
+        }
+        if (
+          node.support !== null &&
+          node.support !== undefined &&
+          node.support >= 50
+        )
+          labels.push(
+            `<text class="abi-av-tree-boot" x="${(x(node.x) - 3).toFixed(1)}" y="${(y - 4).toFixed(1)}" text-anchor="end">${node.support}</text>`,
+          );
+      }
+    };
+    draw(rooted);
+    // A short stem for the root.
+    const rootY = yOf(rooted);
+    lines.push(`M${(pad - 8).toFixed(1)} ${rootY.toFixed(1)}H${pad}`);
+    const leaders = tips
+      .map(
+        (node) =>
+          `M${(x(node.x) + 3).toFixed(1)} ${ys[node.y].toFixed(1)}H${pad + branch + 6}`,
+      )
+      .join("");
+    // Scale bar: a round share of difference about 50 px long.
+    let bar = "";
+    if (scale > 0) {
+      const target = 50 / scale;
+      const steps = [
+        0.0001, 0.0002, 0.0005, 0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2,
+        0.5,
+      ];
+      const step = steps.find((value) => value >= target) || 1;
+      const yb = height - 14;
+      const xb = pad + step * scale;
+      const percent = step * 100;
+      bar = `<path class="abi-av-tree-bar" d="M${pad} ${yb}H${xb.toFixed(1)}M${pad} ${yb - 4}V${yb + 4}M${xb.toFixed(1)} ${yb - 4}V${yb + 4}"/><text class="abi-av-tree-scale" x="${(xb + 6).toFixed(1)}" y="${yb + 4}">${percent < 0.1 ? percent.toFixed(2) : percent < 1 ? percent.toFixed(1) : percent.toFixed(0)}% different</text>`;
+    }
+    const width = pad + branch + 10;
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" class="abi-av-tree-svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" role="img" aria-label="Neighbour-joining tree of the samples"><path class="abi-av-tree-leader" d="${leaders}"/><path class="abi-av-tree-lines" d="${lines.join("")}"/>${labels.join("")}${bar}</svg>`;
+    this.treeFigure.innerHTML = svg;
+    this.treeFigure.style.color = p.text;
+  }
+
+  renderTreeDetail() {
+    const tree = this.tree;
+    const pick = this.treePick;
+    const detail = this.treeDetail;
+    detail.replaceChildren();
+    if (!pick) {
+      detail.textContent =
+        "Pick a sample, or a cell of the matrix, to compare two.";
+      return;
+    }
+    if (pick.pair) {
+      const [a, b] = pick.pair;
+      detail.append(
+        el(
+          "span",
+          "",
+          `${tree.tips[a].name} and ${tree.tips[b].name}: ${this.pairText(a, b)}`,
+        ),
+      );
+      const column = tree.first[a][b];
+      if (column >= 0 && tree.compared[a][b] >= tree.min_shared) {
+        const go = el(
+          "button",
+          "abi-tv-btn abi-av-tree-go",
+          `First difference: ${this.positionText(column, column)}`,
+        );
+        go.type = "button";
+        go.dataset.column = String(column);
+        detail.append(" ", go);
+      }
+      return;
+    }
+    const tip = pick.tip;
+    const item = tree.tips[tip];
+    const parts = [item.name];
+    if (item.about) parts.push(item.about);
+    if (item.span) {
+      const first =
+        this.positions[item.span[0]] ?? this.neighbourPosition(item.span[0], 1);
+      const last =
+        this.positions[item.span[1]] ??
+        this.neighbourPosition(item.span[1], -1);
+      if (first !== null && last !== null)
+        parts.push(`covers ${fmt(first)}–${fmt(last)}`);
+    }
+    const group = this.treeGroupOf(tip).filter((other) => other !== tip);
+    if (group.length)
+      parts.push(
+        `identical to ${group.map((other) => tree.tips[other].name).join(", ")} where read`,
+      );
+    const among = tree.members.filter(
+      (other) => other !== tip && !group.includes(other),
+    );
+    const closest = this.closestTip(tip, among);
+    if (closest !== null)
+      parts.push(
+        `next closest: ${tree.tips[closest].name}, ${this.pairText(tip, closest)}`,
+      );
+    const left = tree.left_out.find((entry) => entry.tip === tip);
+    if (left) parts.push(`left out of the tree: ${left.why}`);
+    detail.textContent = parts.join(" · ");
+  }
+
+  // Rows and tips of the picked or pointed-at read's sample.
+  markTreeRows() {
+    if (!this.tree || !this.treeOrder) return;
+    const tree = this.tree;
+    const pickedSample =
+      this.selectedRow === null ? null : this.sampleOfRow[this.selectedRow];
+    const pointedSample =
+      this.hoverRow === null ? null : this.sampleOfRow[this.hoverRow];
+    const pickedTips = new Set();
+    if (this.treePick?.tip !== undefined) pickedTips.add(this.treePick.tip);
+    if (this.treePick?.pair)
+      for (const tip of this.treePick.pair) pickedTips.add(tip);
+    for (const tr of this.treeTable.querySelectorAll("tbody tr[data-tip]")) {
+      const tip = Number(tr.dataset.tip);
+      const samples = this.treeTipMembers(tip).map(
+        (member) => tree.tips[member].sample,
+      );
+      tr.classList.toggle(
+        "abi-av-row-picked",
+        pickedTips.has(tip) ||
+          (pickedTips.size === 0 && samples.includes(pickedSample)),
+      );
+      tr.classList.toggle(
+        "abi-av-row-pointed",
+        pointedSample !== null && samples.includes(pointedSample),
+      );
+    }
+    for (const td of this.treeTable.querySelectorAll("td[data-pair]")) {
+      const [a, b] = td.dataset.pair.split(",").map(Number);
+      const pair = this.treePick?.pair;
+      td.classList.toggle(
+        "abi-av-current",
+        Boolean(pair && pair[0] === a && pair[1] === b),
+      );
+    }
+  }
+
+  pickTreeTip(tip) {
+    this.treePick = { tip };
+    const samples = this.treeTipMembers(tip)
+      .map((member) => this.tree.tips[member].sample)
+      .filter((sample) => sample !== null && sample !== undefined);
+    const first = samples
+      .flatMap((sample) => this.samples[sample]?.rows || [])
+      .find((index) => this.isShown(index));
+    if (first !== undefined) this.selectRow(first, true);
+    this.renderTreeDetail();
+    this.markTreeRows();
+  }
+
+  pointTreeTip(tip) {
+    const samples =
+      tip === null
+        ? null
+        : new Set(
+            this.treeTipMembers(tip)
+              .map((member) => this.tree.tips[member].sample)
+              .filter((sample) => sample !== null && sample !== undefined),
+          );
+    this.hoverSamples = samples && samples.size ? samples : null;
+    this.requestDraw();
+  }
+
+  // ---- reads into samples, and the Samples tab over the whole window -------------
+
+  // By sample name or each read: shown where the page can switch it, and only
+  // when some name is shared by more than one read (otherwise both are one).
+  renderGrouping() {
+    const grouping = this.data && this.data.grouping;
+    const shown = Boolean(
+      this.data &&
+      this.data.grouping_switch &&
+      grouping &&
+      (grouping.shared_names > 0 || grouping.by === "read"),
+    );
+    for (const group of this.groupingSwitches) {
+      group.hidden = !shown;
+      if (!shown) continue;
+      group.title = `${fmt(grouping.shared_names)} sample name${grouping.shared_names === 1 ? " is" : "s are"} shared by more than one read`;
+      for (const button of group.querySelectorAll("[data-grouping]"))
+        button.setAttribute(
+          "aria-pressed",
+          String(button.dataset.grouping === grouping.by),
+        );
+    }
+  }
+
+  requestGrouping(by) {
+    const grouping = this.data && this.data.grouping;
+    if (!this.setTrigger || !grouping || grouping.by === by) return;
+    for (const group of this.groupingSwitches)
+      for (const button of group.querySelectorAll("[data-grouping]"))
+        button.setAttribute(
+          "aria-pressed",
+          String(button.dataset.grouping === by),
+        );
+    this.feedback(
+      by === "read"
+        ? "Each read on its own…"
+        : "Grouping reads by sample name…",
+    );
+    this.setTrigger("grouping", { by });
+  }
+
+  treeModalText() {
+    const samples = this.tree
+      ? this.tree.tips.filter((tip) => tip.kind === "sample").length
+      : 0;
+    return `${this.data.title || "Alignment"} · Samples · ${fmt(samples)}`;
+  }
+
+  // Over the whole page, Streamlit's header too: the tab moves to the end of
+  // the document while it is open, taking the theme's colours along.
+  openTreeModal() {
+    if (!this.tree || this.treeModalOpen) return;
+    this.treeModalOpen = true;
+    const style = getComputedStyle(this.root);
+    for (let index = 0; index < style.length; index += 1) {
+      const name = style[index];
+      if (name.startsWith("--st-"))
+        this.treeModal.style.setProperty(name, style.getPropertyValue(name));
+    }
+    this.treeHome = {
+      parent: this.treeEl.parentNode,
+      next: this.treeEl.nextSibling,
+    };
+    document.body.appendChild(this.treeModal);
+    this.treeModalSlot.appendChild(this.treeEl);
+    this.treeEl.classList.add("abi-av-tree-expanded");
+    this.treeModalTitle.textContent = this.treeModalText();
+    this.treeModal.hidden = false;
+    requestAnimationFrame(() => this.drawTreeFigure());
+    this.treeModalClose.focus({ preventScroll: true });
+  }
+
+  closeTreeModal() {
+    if (!this.treeModalOpen) return;
+    this.treeModalOpen = false;
+    this.treeModal.hidden = true;
+    const home = this.treeHome;
+    if (home && home.parent)
+      home.parent.insertBefore(
+        this.treeEl,
+        home.next && home.next.parentNode === home.parent ? home.next : null,
+      );
+    this.treeEl.classList.remove("abi-av-tree-expanded");
+    this.root.appendChild(this.treeModal);
+    requestAnimationFrame(() => this.drawTreeFigure());
+    if (this.treeEl.isConnected && !this.treeEl.hidden)
+      this.treeExpandBtn.focus({ preventScroll: true });
+  }
+
+  // ---- the Samples tab's downloads ----------------------------------------------
+
+  treeFileStem() {
+    const title = String(this.data.title || "alignment").trim() || "alignment";
+    return title.replace(/[^\w .-]+/g, "_").slice(0, 80);
+  }
+
+  saveFile(name, text, type) {
+    const url = URL.createObjectURL(new Blob([text], { type }));
+    const link = el("a");
+    link.href = url;
+    link.download = name;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 2000);
+  }
+
+  newick() {
+    const { rooted, variant } = this.treeShown;
+    const name = (node) => {
+      const text = this.treeTipName(variant.tips[node.node]);
+      return /^[\w.-]+$/.test(text) ? text : `'${text.replaceAll("'", "''")}'`;
+    };
+    const write = (node) => {
+      const length = `:${Number(node.len.toFixed(6))}`;
+      if (!node.children.length) return `${name(node)}${length}`;
+      const support =
+        node.support !== null && node.support !== undefined
+          ? String(node.support)
+          : "";
+      return `(${node.children.map(write).join(",")})${support}${node === rooted ? "" : length}`;
+    };
+    return `${write(rooted)};\n`;
+  }
+
+  matrixCsv() {
+    const tree = this.tree;
+    const order = this.treeOrder || [];
+    const quote = (text) =>
+      /[",\n]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
+    const lines = [
+      ["", ...order.map((tip) => this.treeTipName(tip))].map(quote).join(","),
+    ];
+    for (const tip of order)
+      lines.push(
+        [
+          quote(this.treeTipName(tip)),
+          ...order.map((other) => {
+            if (tip === other)
+              return prefs.treeValues === "differences" ? "0" : "100";
+            const compared = tree.compared[tip][other];
+            if (compared < tree.min_shared) return "";
+            const events = tree.events[tip][other];
+            return prefs.treeValues === "differences"
+              ? String(events)
+              : (((compared - events) / compared) * 100).toFixed(3);
+          }),
+        ].join(","),
+      );
+    return `${lines.join("\n")}\n`;
+  }
+
+  // The figure with its labels, for a paper or slide: dark ink whatever the
+  // theme, cropped to the tree.
+  treeSvg() {
+    const svg = this.treeFigure.querySelector("svg");
+    if (!svg) return null;
+    const clone = svg.cloneNode(true);
+    const ink = "#1f2328";
+    const font = this.palette.font || "sans-serif";
+    for (const node of clone.querySelectorAll("path")) {
+      node.setAttribute("fill", "none");
+      node.setAttribute("stroke", ink);
+      node.setAttribute(
+        "stroke-width",
+        node.classList.contains("abi-av-tree-lines") ? "1.5" : "1",
+      );
+      if (node.classList.contains("abi-av-tree-leader")) {
+        node.setAttribute("stroke-dasharray", "1 3");
+        node.setAttribute("stroke-opacity", "0.5");
+      }
+    }
+    for (const node of clone.querySelectorAll("text")) {
+      node.setAttribute("fill", ink);
+      node.setAttribute("font-family", font);
+      node.setAttribute("font-size", "10");
+    }
+    // Tip labels, from the table's rows.
+    const rows = [...this.treeTable.querySelectorAll("tbody tr")];
+    const ys = this.treeRowCentres(rows);
+    const x = Number(clone.getAttribute("width"));
+    let widest = 0;
+    rows.forEach((row, index) => {
+      const tip = Number(row.dataset.tip);
+      const label = this.treeTipName(tip);
+      widest = Math.max(widest, label.length);
+      const text = document.createElementNS(
+        "http://www.w3.org/2000/svg",
+        "text",
+      );
+      text.setAttribute("x", String(x));
+      text.setAttribute("y", String((ys[index] + 4).toFixed(1)));
+      text.setAttribute("fill", ink);
+      text.setAttribute("font-family", font);
+      text.setAttribute("font-size", "12");
+      if (this.tree.tips[tip].kind === "reference")
+        text.setAttribute("font-style", "italic");
+      text.textContent = label;
+      clone.appendChild(text);
+    });
+    // Crop the room the table's header takes above the first tip.
+    const top = Math.max(0, Math.floor(Math.min(...ys) - 18));
+    const height = Number(clone.getAttribute("height")) - top;
+    const width = x + Math.ceil(widest * 7.2) + 12;
+    clone.setAttribute("width", String(width));
+    clone.setAttribute("height", String(Math.ceil(height)));
+    clone.setAttribute("viewBox", `0 ${top} ${width} ${Math.ceil(height)}`);
+    clone.removeAttribute("class");
+    return new XMLSerializer().serializeToString(clone);
+  }
+
+  downloadTree(kind) {
+    if (!this.tree || !this.treeShown?.rooted) return;
+    const stem = this.treeFileStem();
+    if (kind === "newick")
+      this.saveFile(`${stem} tree.nwk`, this.newick(), "text/plain");
+    else if (kind === "csv")
+      this.saveFile(
+        `${stem} ${prefs.treeValues === "differences" ? "differences" : "identity"}.csv`,
+        this.matrixCsv(),
+        "text/csv",
+      );
+    else if (kind === "svg") {
+      const svg = this.treeSvg();
+      if (svg) this.saveFile(`${stem} tree.svg`, svg, "image/svg+xml");
+    }
   }
 
   // ---- alleles by sample --------------------------------------------------------
@@ -3616,6 +4602,22 @@ class AlignmentViewer {
       : "forward";
   }
 
+  // What a row is: a read, or (Compare assemblies) a sequence.
+  rowNoun(count) {
+    const noun = (this.data && this.data.row_noun) || "read";
+    return count === 1 ? noun : `${noun}s`;
+  }
+
+  // What opening a row does, when the page says (Compare assemblies: "Open
+  // this assembly"); otherwise null, and the read opens in the Sequence Viewer.
+  openLabel(index) {
+    const labels = this.data && this.data.open_labels;
+    const row = this.rows[index];
+    return labels && row && typeof labels[row.source] === "string"
+      ? labels[row.source]
+      : null;
+  }
+
   requestOpen(index, column) {
     if (!this.setTrigger) return;
     const row = this.rows[index];
@@ -3842,7 +4844,7 @@ class AlignmentViewer {
         rule();
       }
       add(
-        "Open in Sequence Viewer",
+        this.openLabel(target.row) || "Open in Sequence Viewer",
         info.number === null
           ? "O"
           : `${info.gap ? "near " : ""}base ${fmt(info.number)} · O`,
@@ -4055,7 +5057,7 @@ class AlignmentViewer {
     rule();
     const first = row.span ? row.span[0] : 0;
     add(
-      "Open in Sequence Viewer",
+      this.openLabel(index) || "Open in Sequence Viewer",
       kept === null ? "O" : `${fmt(kept)} bp`,
       () => this.requestOpen(index, first),
       { strong: true },
@@ -4422,6 +5424,87 @@ class AlignmentViewer {
       this.hoverSample = null;
       this.requestDraw();
     });
+
+    // The Samples tab: its switches, root, downloads, and its rows and cells.
+    this.listen(this.treeEl, "click", (event) => {
+      const target = event.target;
+      if (target.closest?.(".abi-av-tree-expand")) {
+        this.openTreeModal();
+        return;
+      }
+      const setting = target.closest?.(
+        "[data-tree-beside], [data-tree-values], [data-tree-merge]",
+      );
+      if (setting) {
+        if (setting.dataset.treeBeside)
+          prefs.treeBeside = setting.dataset.treeBeside;
+        if (setting.dataset.treeValues)
+          prefs.treeValues = setting.dataset.treeValues;
+        if (setting.dataset.treeMerge)
+          prefs.treeMerge = setting.dataset.treeMerge === "one";
+        savePrefs();
+        this.renderTree();
+        return;
+      }
+      const download = target.closest?.("[data-tree-download]");
+      if (download) {
+        this.downloadTree(download.dataset.treeDownload);
+        return;
+      }
+      const go = target.closest?.(".abi-av-tree-go");
+      if (go) {
+        const column = Number(go.dataset.column);
+        if (prefs.zoom === "whole") {
+          prefs.zoom = "bases";
+          savePrefs();
+          this.applyZoom();
+        }
+        this.selectColumn(column);
+        this.centreOn(column);
+        return;
+      }
+      const cell = target.closest?.("td[data-pair]");
+      if (cell) {
+        const [a, b] = cell.dataset.pair.split(",").map(Number);
+        this.treePick = { pair: [a, b] };
+        this.renderTreeDetail();
+        this.markTreeRows();
+        return;
+      }
+      const row = target.closest?.(".abi-av-tree-table tbody tr[data-tip]");
+      if (row) this.pickTreeTip(Number(row.dataset.tip));
+    });
+    for (const group of this.groupingSwitches)
+      this.listen(group, "click", (event) => {
+        const button = event.target.closest?.("[data-grouping]");
+        if (button) this.requestGrouping(button.dataset.grouping);
+      });
+    this.listen(this.treeModalClose, "click", () => this.closeTreeModal());
+    this.listen(this.treeModal, "click", (event) => {
+      if (event.target === this.treeModal) this.closeTreeModal();
+    });
+    this.listen(document, "keydown", (event) => {
+      if (this.treeModalOpen && event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        this.closeTreeModal();
+      }
+    });
+    this.listen(this.treeRootSelect, "change", () => {
+      const value = this.treeRootSelect.value;
+      treeRoots.set(this.data.id, value === "mid" ? "mid" : Number(value));
+      this.renderTree();
+    });
+    this.listen(this.treeTable, "pointerover", (event) => {
+      const row = event.target.closest?.("tbody tr[data-tip]");
+      this.pointTreeTip(row ? Number(row.dataset.tip) : null);
+    });
+    this.listen(this.treeTable, "pointerleave", () => this.pointTreeTip(null));
+    // Rows can change height (a window resize wraps the groups' text).
+    if (typeof ResizeObserver !== "undefined") {
+      this.treeResize = new ResizeObserver(() => this.drawTreeFigure());
+      this.treeResize.observe(this.treeTable);
+    }
     this.listen(this.samplesEl, "keydown", (event) => {
       const cell = event.target.closest?.("th[data-site]");
       if (cell && (event.key === "Enter" || event.key === " ")) {

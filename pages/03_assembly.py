@@ -20,7 +20,16 @@ from abi_sauce.alignment_viewer_actions import (
     apply_trim_read,
     render_removal_notice,
 )
-from abi_sauce.alignment_viewer_component import render_alignment_viewer
+from abi_sauce.alignment_viewer_component import (
+    read_open_read_request,
+    render_alignment_viewer,
+)
+from abi_sauce.assembly_compare import (
+    assembly_id_of,
+    comparable,
+    compared_members,
+    format_compared_fasta,
+)
 from abi_sauce.assembly_exports import (
     format_assembly_alignment_fasta,
     reverse_complement_alignment_fasta,
@@ -60,12 +69,14 @@ from abi_sauce.chromatogram_figure import build_chromatogram_figure
 from abi_sauce.consensus_calling import DEFAULT_MIN_CONSENSUS_QUALITY, MIXED_CODES
 from abi_sauce.exceptions import ExportError
 from abi_sauce.export import to_fasta, to_fastq
-from abi_sauce.models import is_sequence_only
+from abi_sauce.models import SequenceRecord, is_sequence_only
 from abi_sauce.read_navigation import clear_alignment_focus, read_alignment_focus
 from abi_sauce.services.assembly_compute import ComputedAssembly
 from abi_sauce.services.assembly_export import prepare_assembly_download
 from abi_sauce.services.batch_trim import PreparedBatch
 from abi_sauce.streamlit_cache import (
+    COMPARE_VIEWER_ID,
+    build_assembly_comparison,
     build_assembly_viewer_payload_for,
     build_cached_figure,
     build_prepared_batch_cache_key,
@@ -118,6 +129,11 @@ _INCLUDE_TRIMMED_ENDS_KEY = "assembly.downloads.include_trimmed_ends"
 _REVERSE_COMPLEMENT_KEY_PREFIX = "assembly.reverse_complement"
 _VIEWER_KEY_PREFIX = "assembly.viewer"
 _OPEN_READ_REQUEST_KEY = "assembly.open_read_request"
+# Compare assemblies: shown instead of one assembly while open.
+_COMPARE_OPEN_KEY = "assembly.compare.open"
+_COMPARE_ASSEMBLIES_KEY = "assembly.compare.assemblies"
+_COMPARE_SEQUENCES_KEY = "assembly.compare.sequences"
+_COMPARE_VIEWER_KEY = "assembly.compare.viewer"
 _TRIM_NOTICE_KEY = "assembly.trim_notice"
 _REMOVE_NOTICE_KEY = "assembly.remove_notice"
 
@@ -873,11 +889,29 @@ def _render_header_tools(
                 help="Every accepted assembly's consensus, as one FASTA or a ZIP.",
                 width="stretch",
             )
+            comparable_count = sum(
+                comparable(computed) for computed in computed_assemblies.values()
+            )
+            compare = st.button(
+                "Compare assemblies…",
+                icon=":material/account_tree:",
+                help=(
+                    "Align the assemblies' consensus sequences with each other: "
+                    "a tree, an identity matrix and where they differ."
+                    if comparable_count >= 2
+                    else "Needs two assemblies with a consensus."
+                ),
+                width="stretch",
+                disabled=comparable_count < 2,
+            )
             _render_blast_all(computed_assemblies, export_selected_ids)
     if open_details:
         _details_dialog(definition.name, details)
     elif export_all:
         _export_dialog(computed_assemblies, export_selected_ids)
+    elif compare:
+        st.session_state[_COMPARE_OPEN_KEY] = True
+        st.rerun()
     return bool(use_classic_chart), bool(show_trimmed_ends)
 
 
@@ -1625,6 +1659,172 @@ def _delete_assembly_dialog(definition: AssemblyDefinition) -> None:
         st.rerun()
 
 
+def _close_compare() -> None:
+    st.session_state[_COMPARE_OPEN_KEY] = False
+
+
+def _open_compared(viewer_key: str) -> None:
+    """Open a row of the comparison: an assembly is shown on its own, a loaded
+    sequence opens in the Sequence Viewer."""
+    request = read_open_read_request(viewer_key)
+    if request is None:
+        return
+    assembly_id = assembly_id_of(request.source)
+    if assembly_id is None:
+        apply_open_read(
+            viewer_key,
+            item_id=COMPARE_VIEWER_ID,
+            item_name="Assemblies compared",
+            page="assembly",
+            request_key=_OPEN_READ_REQUEST_KEY,
+        )
+        return
+    set_selected_assembly_id(st.session_state, assembly_id)
+    st.session_state.pop(_ASSEMBLY_SELECT_WIDGET_KEY, None)
+    _close_compare()
+
+
+def _render_compare_view(
+    *,
+    computed_assemblies: Mapping[str, ComputedAssembly],
+    sequences: Mapping[str, SequenceRecord],
+) -> None:
+    """Compare assemblies: their consensus sequences (and any loaded
+    sequences picked) aligned with each other, in the viewer, which opens on
+    the Samples tab."""
+    options = [
+        assembly_id
+        for assembly_id, computed in computed_assemblies.items()
+        if comparable(computed)
+    ]
+    picked_before = st.session_state.get(_COMPARE_ASSEMBLIES_KEY)
+    if not isinstance(picked_before, list):
+        # First time: every accepted assembly.
+        st.session_state[_COMPARE_ASSEMBLIES_KEY] = [
+            assembly_id
+            for assembly_id in options
+            if computed_assemblies[assembly_id].is_accepted
+        ] or options
+    else:
+        st.session_state[_COMPARE_ASSEMBLIES_KEY] = [
+            assembly_id for assembly_id in picked_before if assembly_id in options
+        ]
+    sequences_before = st.session_state.get(_COMPARE_SEQUENCES_KEY)
+    if isinstance(sequences_before, list):
+        st.session_state[_COMPARE_SEQUENCES_KEY] = [
+            key for key in sequences_before if key in sequences
+        ]
+
+    header = st.container(horizontal=True, vertical_alignment="center", gap="small")
+    with header:
+        st.button(
+            "Assemblies",
+            icon=":material/arrow_back:",
+            help="Back to one assembly at a time",
+            on_click=_close_compare,
+        )
+        picked = cast(
+            list[str],
+            st.multiselect(
+                "Assemblies to compare",
+                options=options,
+                format_func=lambda assembly_id: computed_assemblies[
+                    assembly_id
+                ].definition.name,
+                key=_COMPARE_ASSEMBLIES_KEY,
+                label_visibility="collapsed",
+                placeholder="Pick the assemblies to compare",
+                width=440,
+            ),
+        )
+        picked_sequences: list[str] = []
+        if sequences:
+            picked_sequences = cast(
+                list[str],
+                st.multiselect(
+                    "Loaded sequences",
+                    options=list(sequences),
+                    format_func=lambda key: sequences[key].name or key,
+                    key=_COMPARE_SEQUENCES_KEY,
+                    label_visibility="collapsed",
+                    placeholder="Add loaded sequences (type strains, a parent)",
+                    help=(
+                        "FASTA, GenBank or ApE sequences loaded with the reads, "
+                        "compared as they are: every base counts."
+                    ),
+                    width=320,
+                ),
+            )
+
+    members, unusable = compared_members(
+        computed_assemblies, picked, sequences, picked_sequences
+    )
+    if len(members) < 2:
+        with header:
+            st.space("stretch")
+        st.info(
+            "Pick two or more to compare: assemblies, or an assembly and a "
+            "loaded sequence."
+        )
+        return
+
+    with st.spinner("Aligning the consensus sequences…"):
+        result, payload = build_assembly_comparison(members)
+    included = result.included_member_count
+    lengths = [len(member.record.sequence) for member in members]
+    summary = [
+        f"{included:,} compared",
+        (
+            f"{min(lengths):,}–{max(lengths):,} bp each"
+            if min(lengths) != max(lengths)
+            else f"{lengths[0]:,} bp each"
+        ),
+        f"aligned with {result.aligner or 'the built-in aligner'}",
+    ]
+    left = [member for member in result.members if not member.included]
+    if left or unusable:
+        summary.append(f"{len(left) + len(unusable):,} left out")
+    with header:
+        with st.container(width="stretch"):
+            st.caption(
+                " · ".join(summary),
+                help=(
+                    "Each assembly's kept consensus (its ends trimmed where weak), "
+                    "on the strand it is shown on, with its consensus qualities: "
+                    "bases below Q20 don't count in the Samples tab. Loaded "
+                    "sequences count every base. A row's menu opens the assembly."
+                ),
+            )
+        with st.popover(
+            "", icon=":material/more_vert:", help="Download the comparison"
+        ):
+            st.download_button(
+                "Alignment FASTA",
+                data=format_compared_fasta(result),
+                file_name="assemblies compared.msa.fasta",
+                mime="text/plain",
+                icon=":material/download:",
+                on_click="ignore",
+                width="stretch",
+            )
+    for item in unusable:
+        st.caption(f"{item.name} is left out: {item.reason}.")
+    for member in left:
+        st.caption(
+            f"{member.display_name} is left out: "
+            f"{member.inclusion_reason or 'it could not be aligned with the rest'}."
+        )
+    if payload is None:
+        st.warning("These could not be aligned with each other.")
+        return
+    render_alignment_viewer(
+        payload,
+        key=_COMPARE_VIEWER_KEY,
+        on_open_read=partial(_open_compared, _COMPARE_VIEWER_KEY),
+        panes=True,
+    )
+
+
 parsed_batch = get_active_parsed_batch(st.session_state)
 if parsed_batch is None:
     st.info("Add .ab1 files with + on the left to begin.")
@@ -1697,6 +1897,22 @@ if _focus is not None and _focus["alignment_id"] in assembly_definitions_by_id:
     selected_assembly_id = _focus["alignment_id"]
     set_selected_assembly_id(st.session_state, selected_assembly_id)
     st.session_state.pop(_ASSEMBLY_SELECT_WIDGET_KEY, None)
+    _close_compare()
+elif _focus is not None and _focus["alignment_id"] == COMPARE_VIEWER_ID:
+    # Back from a sequence opened in the comparison.
+    clear_alignment_focus(st.session_state)
+
+if st.session_state.get(_COMPARE_OPEN_KEY):
+    _render_compare_view(
+        computed_assemblies=computed_assemblies,
+        sequences={
+            name: record
+            for name, record in parsed_batch.parsed_records.items()
+            if is_sequence_only(record)
+        },
+    )
+    st.stop()
+
 select_options: list[str] = list(assembly_definitions_by_id)
 select_index = (
     select_options.index(selected_assembly_id)

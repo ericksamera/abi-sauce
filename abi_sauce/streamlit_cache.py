@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 import hashlib
 from typing import Any, TypeAlias, TypeVar, cast
 
@@ -14,6 +14,8 @@ from abi_sauce.alignment_viewer import (
     build_alignment_viewer_payload,
     grid_for_computed_alignment,
     grid_for_computed_assembly,
+    grid_from_multi_assembly,
+    group_rows_by_sample,
     crop_to_kept,
     reverse_complement_grid,
     trimmed_disagreement_count,
@@ -21,7 +23,13 @@ from abi_sauce.alignment_viewer import (
     read_on_strand,
     reference_record_for,
 )
-from abi_sauce.assembly_types import AssemblyStrand, MultiAssemblyResult
+from abi_sauce.assembly_compare import (
+    ComparedMember,
+    assembly_id_of,
+    compare_members,
+    members_digest,
+)
+from abi_sauce.assembly_types import AssemblyConfig, AssemblyStrand, MultiAssemblyResult
 from abi_sauce.assembly_state import AssemblyDefinition
 from abi_sauce.assembly_trace import (
     AssemblyTraceRowSource,
@@ -37,6 +45,7 @@ from abi_sauce.chromatogram import (
     build_chromatogram_view,
 )
 from abi_sauce.models import SequenceRecord, encode_int_sequence
+from abi_sauce.msa import aligner_label, find_mafft
 from abi_sauce.reference_alignment import normalize_reference
 from abi_sauce.services.alignment_compute import (
     ComputedAlignment,
@@ -269,6 +278,7 @@ def _viewer_payload(
     sample_name: str | None = None,
     position_offset: int = 0,
     hidden_disagreements: int = 0,
+    group_by_name: bool = True,
 ) -> dict[str, Any]:
     """The viewer payload of ``grid``, with each read's trace and trims."""
     row_sources = {
@@ -302,6 +312,7 @@ def _viewer_payload(
         sample_name=sample_name,
         position_offset=position_offset,
         hidden_disagreements=hidden_disagreements,
+        group_by_name=group_by_name,
     )
 
 
@@ -353,6 +364,7 @@ def build_alignment_viewer_payload_for(
             item_id=definition.alignment_id,
             title=definition.name,
             reference_record=reference_record,
+            group_by_name=definition.group_by_name,
         ),
     )
 
@@ -413,6 +425,56 @@ def build_assembly_viewer_payload_for(
             position_offset=position_offset,
             hidden_disagreements=hidden_disagreements,
         ),
+    )
+
+
+COMPARE_VIEWER_ID = "assemblies.compare"
+
+
+def build_assembly_comparison(
+    members: Sequence[ComparedMember],
+) -> tuple[MultiAssemblyResult, dict[str, Any] | None]:
+    """Compare assemblies (abi_sauce.assembly_compare), cached: the multiple
+    alignment of the members, and the viewer's payload (None when nothing
+    could be aligned). The viewer opens on the Samples tab."""
+    aligner = aligner_label(find_mafft())
+
+    def build() -> tuple[MultiAssemblyResult, dict[str, Any] | None]:
+        result = compare_members(members)
+        if not result.columns:
+            return result, None
+        grid = replace(
+            grid_from_multi_assembly(result),
+            kind="msa",
+            disagreement_min_quality=AssemblyConfig().disagreement_min_quality,
+            mixed_min_reads=AssemblyConfig().mixed_min_reads,
+        )
+        about = {member.name: member.about for member in members}
+        payload = build_alignment_viewer_payload(
+            grid,
+            alignment_id=COMPARE_VIEWER_ID,
+            title="Assemblies compared",
+            sample_abouts=[
+                about.get(sample.name, "") for sample in group_rows_by_sample(grid.rows)
+            ],
+        )
+        payload["open_labels"] = {
+            member.key: "Open this assembly"
+            for member in members
+            if assembly_id_of(member.key) is not None
+        }
+        payload["open_tab"] = "tree"
+        payload["row_noun"] = "sequence"
+        return result, payload
+
+    return build_cached_figure(
+        figure_key=(
+            "assembly_compare",
+            ALIGNMENT_VIEWER_PAYLOAD_VERSION,
+            aligner,
+            members_digest(members),
+        ),
+        build=build,
     )
 
 

@@ -27,6 +27,7 @@ from abi_sauce.alignment_state import (
     AlignmentEngineKind,
     create_alignment_definition,
     delete_alignment_definition,
+    set_alignment_grouping,
     set_selected_alignment_id,
     sync_alignment_session_state,
     update_alignment_definition,
@@ -37,7 +38,10 @@ from abi_sauce.alignment_viewer_actions import (
     apply_trim_read,
     render_removal_notice,
 )
-from abi_sauce.alignment_viewer_component import render_alignment_viewer
+from abi_sauce.alignment_viewer_component import (
+    read_grouping_request,
+    render_alignment_viewer,
+)
 from abi_sauce.assembly_exports import format_assembly_alignment_fasta
 from abi_sauce.assembly_presenters import (
     assembly_conflicts_to_rows,
@@ -636,6 +640,18 @@ def _apply_open_read(viewer_key: str, definition: AlignmentDefinition) -> None:
     )
 
 
+def _apply_grouping(viewer_key: str, definition: AlignmentDefinition) -> None:
+    """Reads grouped by sample name, or each on its own, from the viewer."""
+    group_by_name = read_grouping_request(viewer_key)
+    if group_by_name is None or group_by_name == definition.group_by_name:
+        return
+    set_alignment_grouping(
+        st.session_state,
+        alignment_id=definition.alignment_id,
+        group_by_name=group_by_name,
+    )
+
+
 def _apply_trim_read(viewer_key: str) -> None:
     apply_trim_read(viewer_key, notice_key=_TRIM_NOTICE_KEY)
 
@@ -750,6 +766,7 @@ def _render_alignment_section(
         focus=focus,
         panes=True,
         tables=tables,
+        on_grouping=partial(_apply_grouping, viewer_key, definition),
         on_remove_read=partial(
             apply_remove_read,
             viewer_key,

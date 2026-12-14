@@ -647,3 +647,318 @@
   outline: 2px solid var(--st-primary-color);
   outline-offset: -2px;
 }
+
+/* ---- Samples: a tree and how alike the samples are ---------------------------
+   The tree (SVG) sits left of a table with one row per tip; the tips are drawn
+   level with the rows, whose names the table holds. Both scroll together. */
+.abi-av-tree:not([hidden]) {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-height: 0;
+  margin-top: 12px;
+}
+
+.abi-av-panes .abi-tv-panel > .abi-av-tree:not([hidden]) {
+  flex: 1 1 auto;
+  margin: 0;
+}
+
+.abi-av-tree-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.abi-av-tree-head [hidden] {
+  display: none;
+}
+
+.abi-av-tree-root {
+  font: inherit;
+  font-size: 13px;
+  color: inherit;
+  background: transparent;
+  border: 1px solid var(--st-border-color);
+  border-radius: calc(var(--st-base-radius, 0.5rem) - 2px);
+  padding: 1px 4px;
+  margin-left: 4px;
+  max-width: 240px;
+}
+
+.abi-av-tree-root option {
+  color: initial;
+}
+
+.abi-av-tree-downloads {
+  display: inline-flex;
+  gap: 6px;
+}
+
+.abi-av-tree-body {
+  display: flex;
+  align-items: flex-start;
+  max-height: 460px;
+  overflow: auto;
+  border: 1px solid var(--st-border-color);
+  border-radius: var(--st-base-radius, 0.5rem);
+}
+
+/* In a short bottom pane the tab scrolls rather than squeezing the tree. */
+.abi-av-panes .abi-av-tree-body {
+  flex: 1 1 0;
+  min-height: 200px;
+  max-height: none;
+}
+
+.abi-av-tree-figure {
+  flex: none;
+}
+
+.abi-av-tree-svg {
+  display: block;
+}
+
+.abi-av-tree-lines {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.5;
+}
+
+.abi-av-tree-leader {
+  fill: none;
+  stroke: currentColor;
+  stroke-opacity: 0.35;
+  stroke-dasharray: 1 3;
+}
+
+.abi-av-tree-bar {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.2;
+}
+
+.abi-av-tree-boot,
+.abi-av-tree-scale {
+  fill: currentColor;
+  font-size: 10px;
+  opacity: 0.75;
+}
+
+.abi-av-tree-side {
+  flex: none;
+}
+
+.abi-av-tree-table {
+  width: auto;
+}
+
+.abi-av-tree-table td,
+.abi-av-tree-table tbody th {
+  padding: 4px 8px;
+  white-space: nowrap;
+}
+
+/* Names stay at the left as the matrix scrolls; they don't stick to the top. */
+.abi-av-tree-table tbody th {
+  position: sticky;
+  top: auto;
+  left: 0;
+  z-index: 1;
+  text-align: left;
+  background: var(--st-secondary-background-color);
+}
+
+.abi-av-tree-table thead .abi-av-tree-corner {
+  left: 0;
+  z-index: 3;
+}
+
+.abi-av-tree-colhead {
+  height: 96px;
+  vertical-align: bottom;
+  padding: 6px 3px !important;
+  text-align: center !important;
+}
+
+.abi-av-tree-colhead span {
+  display: inline-block;
+  max-height: 88px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  writing-mode: vertical-rl;
+  transform: rotate(180deg);
+  font-weight: 500;
+}
+
+.abi-av-tree-matrix td {
+  min-width: 34px;
+  text-align: right;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.abi-av-tree-matrix td:not([data-pair]) {
+  cursor: default;
+  opacity: 0.55;
+}
+
+/* More alike, more colour: identical, ≥ 99.5, ≥ 99, ≥ 98, ≥ 95 and under. */
+.abi-av-tree-matrix td[data-level="5"] {
+  background-color: color-mix(in srgb, #14b8a6 48%, transparent);
+}
+.abi-av-tree-matrix td[data-level="4"] {
+  background-color: color-mix(in srgb, #14b8a6 36%, transparent);
+}
+.abi-av-tree-matrix td[data-level="3"] {
+  background-color: color-mix(in srgb, #14b8a6 26%, transparent);
+}
+.abi-av-tree-matrix td[data-level="2"] {
+  background-color: color-mix(in srgb, #14b8a6 17%, transparent);
+}
+.abi-av-tree-matrix td[data-level="1"] {
+  background-color: color-mix(in srgb, #14b8a6 9%, transparent);
+}
+
+.abi-av-tree-group {
+  font-weight: 600;
+  text-align: center;
+}
+
+.abi-av-tree-table tbody tr[data-tip] {
+  cursor: pointer;
+}
+
+.abi-av-tree-table tbody tr[data-tip]:hover > *,
+.abi-av-tree-table tr.abi-av-row-pointed > * {
+  background-image: linear-gradient(
+    color-mix(in srgb, var(--st-text-color) 6%, transparent),
+    color-mix(in srgb, var(--st-text-color) 6%, transparent)
+  );
+}
+
+.abi-av-tree-table tr.abi-av-row-picked > * {
+  background-image: linear-gradient(
+    color-mix(in srgb, #3b82f6 13%, transparent),
+    color-mix(in srgb, #3b82f6 13%, transparent)
+  );
+}
+
+.abi-av-tree-table tr.abi-av-row-picked > :first-child {
+  box-shadow: inset 3px 0 0 #3b82f6;
+}
+
+.abi-av-tree-table td.abi-av-current {
+  outline: 2px solid var(--st-primary-color);
+  outline-offset: -2px;
+}
+
+.abi-av-tree-detail {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-height: 26px;
+  font-size: 13px;
+}
+
+.abi-av-grouping[hidden] {
+  display: none;
+}
+
+/* Reads left out of the tree: folded under the note. */
+.abi-av-tree-left {
+  display: inline;
+}
+
+.abi-av-tree-left > summary {
+  display: inline;
+  cursor: pointer;
+  text-decoration: underline dotted;
+  text-underline-offset: 3px;
+}
+
+.abi-av-tree-left[open] > summary {
+  display: block;
+}
+
+.abi-av-tree-left ul {
+  margin: 4px 0 2px;
+  padding-left: 20px;
+  max-height: 140px;
+  overflow: auto;
+}
+
+.abi-av-tree-left li {
+  margin: 0;
+  font-size: inherit;
+  line-height: 1.5;
+}
+
+/* The Samples tab over the whole window (⤢ Expand). It sits at the end of the
+   document while open, above Streamlit's header. */
+.abi-av-tree-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 1000100;
+  display: flex;
+  align-items: stretch;
+  justify-content: center;
+  padding: 24px;
+  background: rgba(0, 0, 0, 0.55);
+  box-sizing: border-box;
+}
+
+.abi-av-tree-modal[hidden] {
+  display: none;
+}
+
+.abi-av-tree-modal-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+  min-height: 0;
+  padding: 12px 16px 14px;
+  box-sizing: border-box;
+  border: 1px solid var(--st-border-color);
+  border-radius: 12px;
+  background: var(--st-background-color);
+  color: var(--st-text-color);
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.45);
+}
+
+.abi-av-tree-modal-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-weight: 600;
+}
+
+.abi-av-tree-modal-close {
+  width: 34px;
+  justify-content: center;
+}
+
+.abi-av-tree-modal-slot {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.abi-av-tree-expanded:not([hidden]) {
+  flex: 1 1 auto;
+  margin: 0;
+}
+
+.abi-av-tree-expanded .abi-av-tree-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: none;
+}
+
+.abi-av-tree-expanded .abi-av-tree-expand {
+  display: none;
+}
