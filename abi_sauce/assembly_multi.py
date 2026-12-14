@@ -65,8 +65,13 @@ def assemble_trimmed_multi(
     trim_results_by_source_filename: dict[str, TrimResult],
     config: AssemblyConfig | None = None,
     aligner: Align.PairwiseAligner | None = None,
+    seed_source_filename: str | None = None,
 ) -> MultiAssemblyResult:
-    """Assemble multiple currently trimmed reads onto one seed-aligned grid."""
+    """Assemble multiple currently trimmed reads onto one seed-aligned grid.
+
+    The seed is the longest kept read, or ``seed_source_filename`` when that
+    read has bases kept.
+    """
     resolved_config = AssemblyConfig() if config is None else config
     resolved_aligner = (
         build_assembly_aligner(
@@ -123,7 +128,9 @@ def assemble_trimmed_multi(
             ambiguous_column_count=0,
         )
 
-    seed_member_input = _select_multi_seed_member(non_empty_member_inputs)
+    seed_member_input = _select_multi_seed_member(
+        non_empty_member_inputs, seed_source_filename=seed_source_filename
+    )
     seed_sequence = seed_member_input.display_sequence
 
     placements: list[_PlacedMultiMember] = [_build_seed_multi_member(seed_member_input)]
@@ -294,7 +301,12 @@ def _resolved_multi_member_input(
 
 def _select_multi_seed_member(
     member_inputs: tuple[_ResolvedMultiMemberInput, ...],
+    *,
+    seed_source_filename: str | None = None,
 ) -> _ResolvedMultiMemberInput:
+    for member_input in member_inputs:
+        if member_input.source_filename == seed_source_filename:
+            return member_input
     return sorted(
         member_inputs,
         key=lambda member_input: (

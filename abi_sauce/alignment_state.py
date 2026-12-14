@@ -10,7 +10,9 @@ from abi_sauce.assembly_types import AssemblyConfig
 from abi_sauce.reference_alignment_types import StrandPolicy
 from abi_sauce.services.batch_parse import BatchSignature
 
-AlignmentEngineKind = Literal["pairwise", "reference_single", "reference_multi"]
+# "msa": three reads or more with no reference, aligned with each other
+# (abi_sauce.msa).
+AlignmentEngineKind = Literal["pairwise", "msa", "reference_single", "reference_multi"]
 
 SessionStateReader: TypeAlias = Any
 SessionStateWriter: TypeAlias = Any
@@ -299,7 +301,7 @@ def _derived_name_from_sources(
         return "Alignment"
 
     stems = [Path(source_filename).stem for source_filename in source_filenames]
-    if engine_kind == "pairwise":
+    if engine_kind in ("pairwise", "msa"):
         if len(stems) == 1:
             return stems[0]
         if len(stems) == 2:

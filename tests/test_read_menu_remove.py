@@ -94,6 +94,32 @@ def test_joining_two_reads_keeps_both(
     assert "notice" not in state
 
 
+def test_reads_aligned_with_each_other_come_down_to_a_joined_pair(
+    state: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    alignment = create_alignment_definition(
+        state,
+        name="clones",
+        source_filenames=("a.ab1", "b.ab1", "c.ab1"),
+        engine_kind="msa",
+    )
+
+    def current():
+        return read_alignment_session_state(state).alignments_by_id[
+            alignment.alignment_id
+        ]
+
+    _remove(monkeypatch, "b.ab1", page="alignments", item_id=alignment.alignment_id)
+    assert current().source_filenames == ("a.ab1", "c.ab1")
+    assert current().engine_kind == "pairwise" and current().reference_text is None
+    # Two reads are the least that can be joined.
+    _remove(monkeypatch, "a.ab1", page="alignments", item_id=alignment.alignment_id)
+    assert current().source_filenames == ("a.ab1", "c.ab1")
+    actions.undo_remove_read("notice")
+    assert current().source_filenames == ("a.ab1", "b.ab1", "c.ab1")
+    assert current().engine_kind == "msa"
+
+
 def test_an_assembly_keeps_its_strand_when_its_first_read_goes(
     state: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:

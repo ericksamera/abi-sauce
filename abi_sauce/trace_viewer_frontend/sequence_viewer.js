@@ -25,6 +25,15 @@ const CIRCLE = Object.freeze({
   cy: 240,
   r: 150,
 });
+// The circular map popped out: room at the sides (viewBox units), and more
+// features labelled, in smaller type, closer together.
+const CIRCLE_LARGE = Object.freeze({
+  pad: 90,
+  labels: 30,
+  spacing: 0.14,
+  chars: 40,
+  minShare: 0.004,
+});
 const LINEAR = Object.freeze({ width: 1344, margin: 28, top: 44, lane: 22 });
 const MAX_LABEL_ROWS = 4;
 // Features under a selection listed one by one in its menu.
@@ -287,11 +296,23 @@ const TEMPLATE = `
         <button type="button" role="tab" class="abi-tv-tab" data-tab="circular">Circular map</button>
         <button type="button" role="tab" class="abi-tv-tab" data-tab="features">Features</button>
         <span class="abi-tv-spacer"></span>
+        <button type="button" class="abi-tv-btn abi-sv-popout" title="Open the circular map larger, over the page (Esc closes it)" hidden>⤢ Open larger</button>
         <button type="button" class="abi-tv-btn abi-tv-collapse" aria-expanded="true"></button>
       </div>
       <div class="abi-tv-panel" data-panel="map" role="tabpanel"></div>
       <div class="abi-tv-panel" data-panel="circular" role="tabpanel"><div class="abi-sv-map abi-sv-circmap"></div></div>
       <div class="abi-tv-panel" data-panel="features" role="tabpanel"></div>
+    </div>
+  </div>
+  <div class="abi-tv abi-sv-modal" role="dialog" aria-modal="true" aria-label="Circular map" hidden>
+    <div class="abi-sv-modal-box">
+      <div class="abi-sv-modal-head">
+        <span class="abi-sv-modal-title"></span>
+        <span class="abi-tv-spacer"></span>
+        <button type="button" class="abi-tv-btn abi-sv-modal-close" aria-label="Close" title="Close (Esc)">✕</button>
+      </div>
+      <div class="abi-sv-map abi-sv-modal-map"></div>
+      <div class="abi-sv-modal-foot">Click a feature to show it in the sequence, or the ring to go to that position. Point at a feature for its name.</div>
     </div>
   </div>
   <div class="abi-tv-menu abi-sv-menu" role="menu" hidden></div>
@@ -343,6 +364,13 @@ class SequenceViewer {
       ]),
     );
     this.circEl = $(".abi-sv-circmap");
+    // The circular map, popped out over the page.
+    this.popoutBtn = $(".abi-sv-popout");
+    this.modalEl = $(".abi-sv-modal");
+    this.modalMap = $(".abi-sv-modal-map");
+    this.modalTitle = $(".abi-sv-modal-title");
+    this.modalClose = $(".abi-sv-modal-close");
+    this.modalOpen = false;
 
     // Panes: set from the payload (see setPanes).
     this.panes = false;
@@ -387,6 +415,7 @@ class SequenceViewer {
   }
 
   destroy() {
+    this.modalEl.remove();
     this.resizeObserver?.disconnect();
     clearTimeout(this.settleTimer);
     for (const remove of this.listeners) remove();
@@ -530,6 +559,51 @@ class SequenceViewer {
     }
     for (const [name, panel] of Object.entries(this.panels))
       panel.hidden = name !== tab;
+    this.popoutBtn.hidden = tab !== "circular";
+  }
+
+  // ---- the circular map, popped out ------------------------------------------
+
+  openModal() {
+    if (!this.data || this.data.topology !== "circular") return;
+    this.modalOpen = true;
+    // Over the whole page, Streamlit's header too: the page's own stacking
+    // keeps anything inside it under the header, so the map moves to the end
+    // of the document while it is open, taking the theme's colours along.
+    const style = getComputedStyle(this.root);
+    for (let index = 0; index < style.length; index += 1) {
+      const name = style[index];
+      if (name.startsWith("--st-"))
+        this.modalEl.style.setProperty(name, style.getPropertyValue(name));
+    }
+    document.body.appendChild(this.modalEl);
+    this.modalEl.hidden = false;
+    this.modalTitle.textContent = `${this.data.name} · ${fmt(this.data.length)} bp · circular`;
+    this.renderModalMap();
+    this.modalClose.focus({ preventScroll: true });
+  }
+
+  closeModal() {
+    if (!this.modalOpen) return;
+    this.modalOpen = false;
+    this.modalEl.hidden = true;
+    this.root.appendChild(this.modalEl);
+    this.modalMap.replaceChildren();
+    // Its view marker goes with it.
+    this.viewMarkers = this.viewMarkers.filter(({ nodes }) =>
+      nodes.every((node) => node.isConnected),
+    );
+    if (!this.popoutBtn.hidden) this.popoutBtn.focus({ preventScroll: true });
+  }
+
+  renderModalMap() {
+    if (!this.modalOpen) return;
+    this.viewMarkers = this.viewMarkers.filter(({ nodes }) =>
+      nodes.every((node) => node.isConnected),
+    );
+    this.modalMap.replaceChildren(this.circularMap({ large: true }));
+    this.drawViewMarker();
+    this.markSelection();
   }
 
   showTab(tab) {
@@ -1074,6 +1148,11 @@ class SequenceViewer {
     if (this.panes && this.mode === "viewer" && data.topology === "circular")
       this.circEl.replaceChildren(this.circularMap());
     else this.circEl.replaceChildren();
+    if (this.modalOpen) {
+      if (data.topology === "circular")
+        this.modalMap.replaceChildren(this.circularMap({ large: true }));
+      else this.closeModal();
+    }
     this.drawViewMarker();
     this.markSelection();
   }
@@ -1101,10 +1180,14 @@ class SequenceViewer {
     return `M${x0.toFixed(1)},${y0.toFixed(1)} A${radius},${radius} 0 ${large} 1 ${x1.toFixed(1)},${y1.toFixed(1)}`;
   }
 
-  circularMap() {
+  // The popped-out map (large) has room at the sides for longer labels, and
+  // labels more features in smaller type.
+  circularMap({ large = false } = {}) {
     const data = this.data;
+    const pad = large ? CIRCLE_LARGE.pad : 0;
     const root = svg("svg", {
-      viewBox: `0 0 ${CIRCLE.width} ${CIRCLE.height}`,
+      viewBox: `${-pad} 0 ${CIRCLE.width + 2 * pad} ${CIRCLE.height}`,
+      class: large ? "abi-sv-circle-large" : "",
       role: "img",
       "aria-label": `Circular map of ${data.name}`,
     });
@@ -1215,10 +1298,11 @@ class SequenceViewer {
     const labelled = byLength
       .filter(
         (feature) =>
-          feature.length / data.length >= 0.012 ||
+          feature.length / data.length >=
+            (large ? CIRCLE_LARGE.minShare : 0.012) ||
           ["CDS", "gene"].includes(feature.type),
       )
-      .slice(0, 16)
+      .slice(0, large ? CIRCLE_LARGE.labels : 16)
       .map((feature) => ({
         feature,
         angle: (this.angle(feature.start) + this.angle(feature.end + 1)) / 2,
@@ -1226,7 +1310,10 @@ class SequenceViewer {
       .sort((a, b) => a.angle - b.angle);
     let previous = -Infinity;
     for (const label of labelled) {
-      label.angle = Math.max(label.angle, previous + 0.2);
+      label.angle = Math.max(
+        label.angle,
+        previous + (large ? CIRCLE_LARGE.spacing : 0.2),
+      );
       previous = label.angle;
       const [x0, y0] = this.point(CIRCLE.r + 14, label.angle);
       const [x1, y1] = this.point(CIRCLE.r + 28, label.angle);
@@ -1251,8 +1338,8 @@ class SequenceViewer {
           "text-anchor":
             cosine > 0.15 ? "start" : cosine < -0.15 ? "end" : "middle",
         },
-        label.feature.name.length > 24
-          ? `${label.feature.name.slice(0, 23)}…`
+        label.feature.name.length > (large ? CIRCLE_LARGE.chars : 24)
+          ? `${label.feature.name.slice(0, (large ? CIRCLE_LARGE.chars : 24) - 1)}…`
           : label.feature.name,
       );
       root.appendChild(text);
@@ -1497,9 +1584,10 @@ class SequenceViewer {
 
   markSelection() {
     const id = this.selected ? String(this.selected.id) : null;
-    for (const node of this.root.querySelectorAll(
-      ".abi-sv-mapfeat, .abi-sv-table tbody tr",
-    )) {
+    for (const node of [
+      ...this.root.querySelectorAll(".abi-sv-mapfeat, .abi-sv-table tbody tr"),
+      ...this.modalMap.querySelectorAll(".abi-sv-mapfeat"),
+    ]) {
       node.classList.toggle(
         "abi-sv-selected",
         id !== null && node.dataset.feature === id,
@@ -1864,7 +1952,11 @@ class SequenceViewer {
   bindEvents() {
     const featureClick = (event) => {
       const holder = event.target.closest?.("[data-feature]");
-      if (!holder || !this.root.contains(holder)) return false;
+      if (
+        !holder ||
+        !(this.root.contains(holder) || this.modalEl.contains(holder))
+      )
+        return false;
       const id = Number(holder.dataset.feature);
       if (this.mode === "features") {
         // The dialog only picks: Python closes it and the viewer selects.
@@ -1878,18 +1970,22 @@ class SequenceViewer {
       return true;
     };
     // A click on a map off any feature shows that part of the sequence.
+    // Returns whether it picked a feature or a position.
     const mapClick = (container, circular) => (event) => {
-      if (featureClick(event) || !this.data) return;
+      if (featureClick(event)) return true;
+      if (!this.data) return false;
       const svgEl = container.querySelector("svg");
-      if (!svgEl) return;
+      if (!svgEl) return false;
       const box = svgEl.getBoundingClientRect();
       const viewBox = svgEl.viewBox.baseVal;
-      const x = ((event.clientX - box.left) / box.width) * viewBox.width;
-      const y = ((event.clientY - box.top) / box.height) * viewBox.height;
+      const x =
+        viewBox.x + ((event.clientX - box.left) / box.width) * viewBox.width;
+      const y =
+        viewBox.y + ((event.clientY - box.top) / box.height) * viewBox.height;
       let fraction;
       if (circular()) {
         const distance = Math.hypot(x - CIRCLE.cx, y - CIRCLE.cy);
-        if (distance < 70 || distance > CIRCLE.r + 30) return;
+        if (distance < 70 || distance > CIRCLE.r + 30) return false;
         const angle = Math.atan2(y - CIRCLE.cy, x - CIRCLE.cx) + Math.PI / 2;
         fraction = ((angle + 2 * Math.PI) % (2 * Math.PI)) / (2 * Math.PI);
       } else {
@@ -1898,6 +1994,7 @@ class SequenceViewer {
       this.scrollToPosition(
         clamp(Math.round(fraction * this.data.length) + 1, 1, this.shownLength),
       );
+      return true;
     };
     this.listen(
       this.mapEl,
@@ -1909,6 +2006,24 @@ class SequenceViewer {
       "click",
       mapClick(this.circEl, () => true),
     );
+    // In the popped-out map, a click picks a feature or a position, then the
+    // map closes to show it in the sequence.
+    const modalClick = mapClick(this.modalMap, () => true);
+    this.listen(this.modalMap, "click", (event) => {
+      if (modalClick(event)) this.closeModal();
+    });
+    this.listen(this.popoutBtn, "click", () => this.openModal());
+    this.listen(this.modalClose, "click", () => this.closeModal());
+    this.listen(this.modalEl, "pointerdown", (event) => {
+      // A press on the backdrop, outside the box, closes it.
+      if (event.target === this.modalEl) this.closeModal();
+    });
+    this.listen(document, "keydown", (event) => {
+      if (this.modalOpen && event.key === "Escape") {
+        event.preventDefault();
+        this.closeModal();
+      }
+    });
     this.listen(this.tableBody, "click", featureClick);
     this.listen(this.tableBody, "keydown", (event) => {
       if (event.key === "Enter" || event.key === " ") {

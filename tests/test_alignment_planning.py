@@ -140,10 +140,42 @@ def test_without_a_reference_two_reads_are_joined() -> None:
     (planned,) = plan.alignments
     assert planned.engine_kind == "pairwise" and planned.reference is None
     assert [item.source_filename for item in plan.unplaced] == ["empty.ab1"]
-    three = plan_without_reference(
-        reads=["a_only.ab1", "junction.ab1", "c_only.ab1"], kept=_KEPT, base_name="x"
+    assert plan.notes == ()
+    one = plan_without_reference(
+        reads=["a_only.ab1", "empty.ab1"], kept=_KEPT, base_name="x"
     )
-    assert three.alignments == () and "exactly two reads" in (three.problem or "")
+    assert one.alignments == () and "two reads or more" in (one.problem or "")
+
+
+def test_without_a_reference_three_reads_or_more_are_aligned_with_each_other() -> None:
+    region = _OPERON[200:900]
+    kept = {
+        "s1.ab1": region[10:680],
+        "s2.ab1": _reverse(region[0:650]),
+        "s3.ab1": region[40:700],
+        "c_only.ab1": _KEPT["c_only.ab1"],
+    }
+    plan = plan_without_reference(
+        reads=["s1.ab1", "s2.ab1", "s3.ab1"], kept=kept, base_name="clones"
+    )
+    (planned,) = plan.alignments
+    assert planned.engine_kind == "msa" and planned.reference is None
+    assert planned.source_filenames == ("s1.ab1", "s2.ab1", "s3.ab1")
+    assert plan.problem is None and plan.notes == ()
+
+    # A read that shares nothing with the others is named; so are reads that
+    # don't all overlap (a walk).
+    walk = {
+        "w1.ab1": _OPERON[0:500],
+        "w2.ab1": _reverse(_OPERON[400:900]),
+        "w3.ab1": _OPERON[800:1300],
+        "c_only.ab1": _KEPT["c_only.ab1"],
+    }
+    plan = plan_without_reference(reads=list(walk), kept=walk, base_name="walk")
+    assert plan.alignments[0].engine_kind == "msa"
+    alone, apart = plan.notes
+    assert alone.startswith("c_only shares too little sequence")
+    assert "w1 and w3 don't" in apart and "Assembly page" in apart
 
 
 def test_engines_and_names() -> None:
@@ -151,7 +183,8 @@ def test_engines_and_names() -> None:
     assert engine_for(5, with_reference=True) == "reference_multi"
     assert engine_for(0, with_reference=True) is None
     assert engine_for(2, with_reference=False) == "pairwise"
-    assert engine_for(3, with_reference=False) is None
+    assert engine_for(3, with_reference=False) == "msa"
+    assert engine_for(1, with_reference=False) is None
     assert (
         suggest_base_name(["F4_EM8_20211013_192006.ab1", "H4_EM10_20211013_192008.ab1"])
         == "Run 2021-10-13"

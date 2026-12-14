@@ -4,7 +4,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
-from typing import Literal, Protocol, cast
+from typing import Any, Literal, Protocol, cast
 
 import pandas as pd
 import plotly.graph_objects as go
@@ -43,10 +43,25 @@ from abi_sauce.assembly_presenters import (
     format_assembly_block,
 )
 from abi_sauce.assembly_trace_figure import build_assembly_trace_figure
-from abi_sauce.assembly_types import AssemblyConfig, AssemblyResult
+from abi_sauce.assembly_types import (
+    AssemblyConfig,
+    AssemblyResult,
+    MultiAssemblyResult,
+)
 from abi_sauce.batch_retrim import trial_trim_results
 from abi_sauce.export import to_fasta
 from abi_sauce.models import is_sequence_only
+from abi_sauce.msa import aligner_label, find_mafft, mafft_turned_off
+from abi_sauce.msa_presenters import (
+    MAFFT_INSTALL_HINT,
+    aligner_text,
+    msa_alignment_fasta,
+    msa_problems,
+    msa_reads_table,
+    msa_summary,
+    msa_summary_help,
+    uses_mafft,
+)
 from abi_sauce.read_navigation import (
     clear_alignment_focus,
     read_alignment_focus,
@@ -165,6 +180,8 @@ if isinstance(_trim_notice, str):
 def _engine_label(engine_kind: AlignmentEngineKind) -> str:
     if engine_kind == "pairwise":
         return "Two reads joined, no reference"
+    if engine_kind == "msa":
+        return "Reads aligned with each other, no reference"
     if engine_kind == "reference_single":
         return "One read vs reference"
     return "Many reads vs reference"
@@ -612,6 +629,7 @@ def _render_header_tools(
     summary: str | None,
     downloads: Sequence[_Download] = (),
     details: Sequence[_DetailsTab] = (),
+    summary_help: str | None = None,
 ) -> bool:
     """The rest of the header row: a one-line summary, then a ⋯ menu with the
     downloads, the details dialog and Classic chart. Returns whether Classic
@@ -621,7 +639,7 @@ def _render_header_tools(
         # narrow window), which keeps the ⋯ menu at the row's end.
         if summary:
             with st.container(width="stretch"):
-                st.caption(summary)
+                st.caption(summary, help=summary_help)
         else:
             st.space("stretch")
         with st.popover(
@@ -665,8 +683,10 @@ def _render_alignment_section(
     prepared_batch: PreparedBatch,
     render_classic: Callable[[], None],
     use_classic_chart: bool,
+    tables: Sequence[Mapping[str, Any]] = (),
 ) -> None:
-    """The alignment viewer, or the previous Plotly chart."""
+    """The alignment viewer, or the previous Plotly chart. ``tables`` are more
+    tabs for the viewer's bottom pane (see ``render_alignment_viewer``)."""
     definition = computed_alignment.definition
     render_removal_notice(_REMOVE_NOTICE_KEY, definition.alignment_id)
     if use_classic_chart:
@@ -689,6 +709,7 @@ def _render_alignment_section(
         on_trim_read=partial(_apply_trim_read, viewer_key),
         focus=focus,
         panes=True,
+        tables=tables,
         on_remove_read=partial(
             apply_remove_read,
             viewer_key,
@@ -700,8 +721,8 @@ def _render_alignment_section(
         remove={
             "label": "Remove from alignment",
             "note": "recomputes the calls",
-            # Joining two reads needs both; a reference alignment one read.
-            "min_reads": 2 if definition.engine_kind == "pairwise" else 1,
+            # Reads aligned with each other need two; a reference alignment one.
+            "min_reads": (2 if definition.engine_kind in ("pairwise", "msa") else 1),
         },
     )
     if focus is not None:
@@ -829,6 +850,105 @@ def _render_pairwise_result(
         prepared_batch=prepared_batch,
         render_classic=_render_classic_pairwise,
         use_classic_chart=use_classic_chart,
+    )
+
+
+def _render_msa_result(
+    *,
+    computed_alignment: ComputedAlignment,
+    prepared_batch: PreparedBatch,
+    theme_type: str,
+    header: DeltaGenerator,
+) -> None:
+    """Three reads or more aligned with each other, with no reference."""
+    computed_assembly = computed_alignment.assembly
+    result = None if computed_assembly is None else computed_assembly.result
+    if computed_assembly is None or not isinstance(result, MultiAssemblyResult):
+        st.error(computed_alignment.status_reason or "The alignment is unavailable.")
+        return
+
+    for problem in msa_problems(result):
+        st.warning(problem, icon=":material/info:")
+
+    def _render_gapped() -> None:
+        st.code(
+            msa_alignment_fasta(
+                result, consensus_name=computed_alignment.definition.name
+            ),
+            wrap_lines=False,
+        )
+
+    details: list[_DetailsTab] = [("Gapped alignment", _render_gapped)]
+    downloads: list[_Download] = []
+    consensus_record = computed_assembly.consensus_record
+    if consensus_record is not None and consensus_record.sequence:
+        consensus_fasta = to_fasta(consensus_record, line_width=None)
+        filename_stem = _safe_filename_stem(consensus_record.name)
+        downloads = [
+            _Download("Consensus FASTA", consensus_fasta, f"{filename_stem}.fasta"),
+            _Download(
+                "Alignment FASTA",
+                msa_alignment_fasta(result, consensus_name=consensus_record.name),
+                f"{filename_stem}.msa.fasta",
+            ),
+        ]
+        details.append(
+            ("Consensus", partial(st.code, consensus_fasta, wrap_lines=True))
+        )
+    use_classic_chart = _render_header_tools(
+        header,
+        name=computed_alignment.definition.name,
+        summary=msa_summary(result),
+        summary_help=msa_summary_help(result),
+        downloads=downloads,
+        details=details,
+    )
+
+    def _build_msa_figure() -> go.Figure | None:
+        trace_view = build_selected_assembly_trace_view(
+            prepared_batch, computed_assembly
+        )
+        if trace_view is None:
+            return None
+        figure = build_assembly_trace_figure(trace_view, theme_type=theme_type)
+        figure.update_xaxes(
+            range=_centered_alignment_x_range(
+                alignment_length=trace_view.alignment_length,
+                cell_width=trace_view.cell_width,
+                center_column_index=None,
+            )
+        )
+        figure.update_layout(
+            height=max(
+                _ALIGNED_TRACE_MIN_HEIGHT_PX,
+                _ALIGNED_TRACE_BASE_HEIGHT_PX
+                + (len(trace_view.rows) * _ALIGNED_TRACE_ROW_HEIGHT_PX),
+            ),
+            margin={"l": 24, "r": 24, "t": 24, "b": 56},
+        )
+        return figure
+
+    def _render_classic_msa() -> None:
+        figure = build_cached_figure(
+            figure_key=(
+                "msa",
+                build_prepared_batch_cache_key(prepared_batch),
+                computed_alignment.definition,
+                theme_type,
+            ),
+            build=_build_msa_figure,
+        )
+        if figure is None:
+            st.warning("The classic chart is unavailable for this alignment.")
+            return
+        st.plotly_chart(figure, width="stretch", config={"scrollZoom": False})
+
+    _render_alignment_section(
+        computed_alignment=computed_alignment,
+        prepared_batch=prepared_batch,
+        render_classic=_render_classic_msa,
+        use_classic_chart=use_classic_chart,
+        tables=[msa_reads_table(result)],
     )
 
 
@@ -1186,6 +1306,23 @@ def _plan_lines(plan: AlignmentPlan, sample_of: dict[str, str]) -> None:
                 st.markdown(f"- `{item.source_filename}`: {item.reason}")
 
 
+def _msa_aligner_caption() -> str:
+    """Which aligner a multiple alignment will use here, in one line."""
+    label = aligner_label(find_mafft())
+    if uses_mafft(label):
+        return (
+            f"The reads are aligned all at once with {label}, then each is checked "
+            "against the consensus."
+        )
+    built_in = (
+        "the built-in aligner lines every read up against the read that shares "
+        "the most sequence with the others."
+    )
+    if mafft_turned_off():
+        return f"MAFFT is turned off (ABI_SAUCE_MAFFT=0), so {built_in}"
+    return f"MAFFT isn't installed, so {built_in} {MAFFT_INSTALL_HINT}"
+
+
 def _clear_new_dialog_state() -> None:
     for key in [key for key in st.session_state if str(key).startswith(_NEW_PREFIX)]:
         del st.session_state[key]
@@ -1339,7 +1476,8 @@ def _create_alignment_dialog(
             format_func=lambda value: (
                 "References: each read goes on every reference it fits"
                 if value
-                else "No reference: join two reads"
+                else "No reference: join two reads, or align three or more "
+                "with each other"
             ),
             key=f"{_NEW_PREFIX}mode",
             label_visibility="collapsed",
@@ -1460,6 +1598,11 @@ def _create_alignment_dialog(
                         key=f"{_NEW_PREFIX}pair_identity",
                     )
                 )
+            st.caption(
+                "With three reads or more, each read is checked against the "
+                "consensus where other reads cover it too: one that overlaps "
+                "them by fewer bases, or is less identical, is left out."
+            )
             strand_policy = "auto"
         st.caption(
             "Scoring: match +1, mismatch −1, gap −3 to open and −1 per base, ends "
@@ -1481,14 +1624,21 @@ def _create_alignment_dialog(
         )
         if with_reference
         else plan_without_reference(
-            reads=selected_reads, kept=kept, base_name=base_name.strip() or suggestion
+            reads=selected_reads,
+            kept=kept,
+            base_name=base_name.strip() or suggestion,
+            min_overlap=min_overlap_length,
         )
     )
 
     st.markdown("**What you'll get**")
     _plan_lines(plan, sample_of)
+    for note in plan.notes:
+        st.warning(note, icon=":material/info:")
     if plan.problem:
         st.warning(plan.problem)
+    elif any(planned.engine_kind == "msa" for planned in plan.alignments):
+        st.caption(_msa_aligner_caption())
     elif with_reference:
         st.caption(
             "Which reads fit which reference is a quick screen of shared 15-base "
@@ -1584,7 +1734,9 @@ def _edit_alignment_dialog(
             options=[True, False],
             index=0 if _reference_required(definition.engine_kind) else 1,
             format_func=lambda value: (
-                "A reference" if value else "No reference: join two reads"
+                "A reference"
+                if value
+                else "No reference: join two reads, or align three or more"
             ),
             horizontal=True,
             key=f"{_EDIT_MODE_WIDGET_KEY_PREFIX}.{key_suffix}",
@@ -1683,7 +1835,7 @@ def _edit_alignment_dialog(
         st.warning(
             "Pick at least one read."
             if with_reference
-            else "Without a reference, pick exactly two reads to join."
+            else "Without a reference, pick two reads or more."
         )
     elif not reference_valid:
         st.warning("Pick or add a reference.")
@@ -1833,7 +1985,7 @@ prepared_batch = prepare_batch_for_trim_state(
 if not alignment_definitions_by_id:
     st.info(
         "No alignments yet. Pick reads and the references to place them on, or "
-        "two reads to join without a reference."
+        "reads to align with each other without a reference."
     )
     if st.button("New alignment", type="primary"):
         _create_alignment_dialog(
@@ -1915,10 +2067,21 @@ if delete_clicked:
     _delete_alignment_dialog(selected_definition)
 
 # Only the selected alignment is rendered, so only it is computed (and cached).
-selected_computed_alignment = compute_saved_alignment_for_definition(
-    prepared_batch,
-    selected_definition,
-)
+if selected_definition.engine_kind == "msa":
+    # MAFFT can take a while on a plate of reads (it is cached afterwards).
+    with st.spinner(
+        f"Aligning {len(selected_definition.source_filenames)} reads "
+        f"{aligner_text(aligner_label(find_mafft()))}…"
+    ):
+        selected_computed_alignment = compute_saved_alignment_for_definition(
+            prepared_batch,
+            selected_definition,
+        )
+else:
+    selected_computed_alignment = compute_saved_alignment_for_definition(
+        prepared_batch,
+        selected_definition,
+    )
 
 # Problems get a banner; an alignment that worked doesn't need one.
 status_message = selected_computed_alignment.status_reason
@@ -1943,6 +2106,13 @@ if debug:
 theme_type = str(getattr(getattr(st.context, "theme", None), "type", "light"))
 if selected_definition.engine_kind == "pairwise":
     _render_pairwise_result(
+        computed_alignment=selected_computed_alignment,
+        prepared_batch=prepared_batch,
+        theme_type=theme_type,
+        header=alignment_header,
+    )
+elif selected_definition.engine_kind == "msa":
+    _render_msa_result(
         computed_alignment=selected_computed_alignment,
         prepared_batch=prepared_batch,
         theme_type=theme_type,

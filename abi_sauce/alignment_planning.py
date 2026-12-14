@@ -1,8 +1,10 @@
 """Turn the New alignment dialog's choices into the alignments to create.
 
 The user ticks reads and picks references (or none). The engine follows:
-one read against a reference, several reads against a reference, or two reads
-joined without one. Each read is screened against the references
+one read against a reference, several reads against a reference, two reads
+joined without one, or three reads or more aligned with each other without
+one (a multiple alignment, ``abi_sauce.msa``). Each read is screened against
+the references
 (``reference_screen``) and goes into the alignment of every picked reference it
 fits, so a read in a stretch that two references share is placed on both.
 Reads that go nowhere are listed with the reason.
@@ -17,6 +19,8 @@ from pathlib import Path
 from typing import Final
 
 from abi_sauce.alignment_state import AlignmentEngineKind
+from abi_sauce.assembly_planning import overlap_words
+from abi_sauce.msa import shared_words
 from abi_sauce.reference_screen import FIT_PERCENT, fitting, screen_reads
 
 # Placement rule for reads against a reference: a read is placed when it is at
@@ -61,6 +65,8 @@ class AlignmentPlan:
     unplaced: tuple[UnplacedRead, ...]
     # Why nothing can be created yet, if so.
     problem: str | None = None
+    # Things worth knowing before creating (reads likely left out, say).
+    notes: tuple[str, ...] = ()
 
 
 def engine_for(read_count: int, *, with_reference: bool) -> AlignmentEngineKind | None:
@@ -69,7 +75,9 @@ def engine_for(read_count: int, *, with_reference: bool) -> AlignmentEngineKind 
         if read_count == 1:
             return "reference_single"
         return "reference_multi" if read_count >= 2 else None
-    return "pairwise" if read_count == 2 else None
+    if read_count == 2:
+        return "pairwise"
+    return "msa" if read_count >= 3 else None
 
 
 def suggest_base_name(source_filenames: Sequence[str]) -> str:
@@ -178,24 +186,68 @@ def plan_without_reference(
     reads: Sequence[str],
     kept: Mapping[str, str],
     base_name: str,
+    min_overlap: int = 25,
 ) -> AlignmentPlan:
-    """Two reads joined without a reference (the pairwise engine)."""
+    """Two reads joined, or three or more aligned with each other, with no reference.
+
+    For three or more, the reads are screened with shared 15-base words
+    (either strand): a read that shares too few with every other read to
+    overlap one is likely left out, and reads that don't all overlap each
+    other likely tile a longer region, which a multiple alignment doesn't
+    join.
+    """
     usable = tuple(name for name in reads if kept.get(name, ""))
     unplaced = tuple(
         UnplacedRead(name, "nothing kept after trimming")
         for name in reads
         if name not in usable
     )
-    if len(usable) != 2:
+    engine = engine_for(len(usable), with_reference=False)
+    if engine is None:
         return AlignmentPlan(
             (),
             unplaced,
-            "Without a reference, tick exactly two reads to join. "
-            "To join more, use the Assembly page.",
+            "Without a reference, tick two reads or more: two are joined, and "
+            "three or more are aligned with each other.",
         )
+    notes = _msa_notes(usable, kept, min_overlap) if engine == "msa" else ()
     return AlignmentPlan(
-        (PlannedAlignment(None, usable, "pairwise", base_name),), unplaced
+        (PlannedAlignment(None, usable, engine, base_name),), unplaced, notes=notes
     )
+
+
+def _msa_notes(
+    reads: Sequence[str], kept: Mapping[str, str], min_overlap: int
+) -> tuple[str, ...]:
+    needed = overlap_words(min_overlap)
+    shared = shared_words({name: kept[name] for name in reads})
+    alone = [
+        name for name in reads if all(count < needed for count in shared[name].values())
+    ]
+    notes = [
+        f"{Path(name).stem} shares too little sequence with the other reads to "
+        "overlap any of them, so it will likely be left out."
+        for name in alone
+    ]
+    rest = [name for name in reads if name not in alone]
+    apart = next(
+        (
+            (first, second)
+            for position, first in enumerate(rest)
+            for second in rest[position + 1 :]
+            if shared[first][second] < needed
+        ),
+        None,
+    )
+    if apart is not None:
+        notes.append(
+            f"Not every read overlaps every other ({Path(apart[0]).stem} and "
+            f"{Path(apart[1]).stem} don't), so these reads may cover different "
+            "parts of a longer region. A multiple alignment lines up reads of the "
+            "same stretch; to join a primer walk into one sequence, use the "
+            "Assembly page."
+        )
+    return tuple(notes)
 
 
 __all__ = [

@@ -209,3 +209,82 @@ def test_alignments_judge_which_differences_are_worth_a_look() -> None:
     [weak] = payload["disagreements"]
     assert weak["kind"] == "outvoted"
     assert "Q12, below Q25" in weak["why"]
+
+
+def test_without_a_reference_three_reads_or_more_make_a_multiple_alignment(
+    monkeypatch,
+) -> None:
+    import random
+
+    from abi_sauce.alignment_state import read_alignment_session_state
+    from abi_sauce.models import SequenceUpload
+    from abi_sauce.msa import MAFFT_ENV
+    from abi_sauce.services.batch_parse import parse_uploads
+    from tests.test_alignment_viewer import _read
+
+    # The built-in aligner, whether or not MAFFT is installed here.
+    monkeypatch.setenv(MAFFT_ENV, "0")
+    rng = random.Random(8)
+    amplicon = "".join(rng.choice("ACGT") for _ in range(500))
+    changed = amplicon[:250] + ("A" if amplicon[250] != "A" else "C") + amplicon[251:]
+    records = {
+        "EM2_F.ab1": _read("EM2", amplicon[10:490]),
+        "EM3_F.ab1": _read("EM3", changed[0:470]),
+        "EM4_F.ab1": _read("EM4", amplicon[20:500]),
+        "junk.ab1": _read("junk", "".join(rng.choice("ACGT") for _ in range(300))),
+    }
+    batch = parse_uploads(
+        [SequenceUpload(name, b"x") for name in records],
+        parse_upload=lambda upload: records[upload.filename],
+    )
+    state: dict[str, object] = {}
+    set_active_parsed_batch(state, batch)
+    app = AppTest.from_file(_ALIGNMENTS_PAGE, default_timeout=30)
+    for key, value in state.items():
+        app.session_state[key] = value
+    app.run()
+    [new] = [button for button in app.button if button.label == "New alignment"]
+    new.click().run()
+    app.radio(key="alignments.dialog.new.mode").set_value(False).run()
+    assert not app.exception
+    plan = " ".join(markdown.value for markdown in app.markdown)
+    assert "reads aligned with each other, no reference, 4 reads" in plan
+    warnings = [warning.value for warning in app.warning]
+    assert any(text.startswith("junk shares too little sequence") for text in warnings)
+    assert any(
+        "MAFFT is turned off" in caption.value and "built-in aligner" in caption.value
+        for caption in app.caption
+    )
+    [create] = [button for button in app.button if button.label.startswith("Create")]
+    assert create.label == "Create alignment"
+    create.click().run()
+    assert not app.exception
+
+    (definition,) = read_alignment_session_state(
+        app.session_state
+    ).alignments_by_id.values()
+    assert definition.engine_kind == "msa" and definition.reference_text is None
+    assert len(definition.source_filenames) == 4
+
+    (viewer,) = [
+        element
+        for element in app.main
+        if element.type == "bidi_component"
+        and element.proto.component_name == "abi_sauce_alignment_viewer"  # type: ignore[attr-defined]
+    ]
+    data = json.loads(viewer.proto.json)  # type: ignore[attr-defined]
+    assert data["kind"] == "msa" and data["reference"] is None and data["panes"]
+    assert [row["name"] for row in data["rows"]] == ["EM2", "EM3", "EM4"]
+    # EM3's change is the one disagreement; the junk read is in the Reads tab,
+    # dimmed, with why it was left out.
+    assert [item["start"] for item in data["disagreements"]] == [250]
+    (reads,) = data["tables"]
+    assert [row["source"] for row in reads["rows"]] == list(records)
+    junk = reads["rows"][-1]
+    assert junk["muted"] and junk["cells"][-1].startswith("left out:")
+    assert data["remove"]["min_reads"] == 2
+    summaries = [caption.value for caption in app.caption]
+    assert "3 of 4 reads aligned with the built-in aligner" in " ".join(summaries)
+    assert any(
+        warning.value.startswith("junk was left out:") for warning in app.warning
+    )

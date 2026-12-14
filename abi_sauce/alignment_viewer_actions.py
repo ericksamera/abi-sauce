@@ -167,7 +167,9 @@ def apply_remove_read(
             return
         remaining = tuple(n for n in alignment.source_filenames if n != source)
         engine = engine_for(
-            len(remaining), with_reference=alignment.engine_kind != "pairwise"
+            len(remaining),
+            with_reference=alignment.engine_kind
+            in ("reference_single", "reference_multi"),
         )
         if engine is None:
             return

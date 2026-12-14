@@ -469,3 +469,64 @@
   height: var(--abi-sv-circ-height, 420px);
   margin: 0 auto;
 }
+
+/* The circular map, popped out over the page. */
+.abi-sv-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 1000100;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: rgba(0, 0, 0, 0.55);
+}
+
+.abi-sv-modal-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-width: 100%;
+  max-height: 100%;
+  padding: 12px 16px 14px;
+  border: 1px solid var(--st-border-color);
+  border-radius: 12px;
+  background: var(--st-background-color);
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.45);
+}
+
+.abi-sv-modal-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-weight: 600;
+}
+
+.abi-sv-modal-close {
+  width: 34px;
+  justify-content: center;
+}
+
+.abi-sv-modal-map {
+  border: 0;
+}
+
+/* As large as the window allows, keeping the map's shape (740 × 480 with
+   the room for labels at the sides). */
+.abi-sv-modal-map svg {
+  width: min(calc(100vw - 96px), calc((100vh - 150px) * 740 / 480));
+  height: auto;
+}
+
+.abi-sv-circle-large .abi-sv-maplabel {
+  font-size: 9.5px;
+}
+
+.abi-sv-circle-large .abi-sv-ticktext {
+  font-size: 9px;
+}
+
+.abi-sv-modal-foot {
+  font-size: 12.5px;
+  opacity: 0.7;
+}

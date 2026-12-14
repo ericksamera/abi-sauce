@@ -75,7 +75,9 @@ HIGH_QUALITY: Final[int] = 30
 # row's typical (95th percentile) called peak, so tall peaks are not clipped.
 TRACE_HEADROOM: Final[float] = 1.25
 
-AlignmentKind = Literal["pairwise", "assembly", "reference_single", "reference_multi"]
+AlignmentKind = Literal[
+    "pairwise", "assembly", "msa", "reference_single", "reference_multi"
+]
 DisagreementKind = Literal[
     "variant",
     "unconfirmed",
@@ -512,6 +514,13 @@ def grid_for_computed_alignment(computed: ComputedAlignment) -> AlignmentGrid | 
     assembly = computed.assembly
     if assembly is not None and isinstance(assembly.result, AssemblyResult):
         return grid_from_pairwise(assembly.result)
+    if (
+        assembly is not None
+        and isinstance(assembly.result, MultiAssemblyResult)
+        and assembly.result.columns
+    ):
+        # Reads aligned with each other, no reference: judged like an assembly.
+        return replace(grid_from_multi_assembly(assembly.result), kind="msa")
     return None
 
 
