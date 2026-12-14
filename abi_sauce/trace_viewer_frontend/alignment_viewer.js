@@ -403,8 +403,8 @@ const TEMPLATE = `
       <span class="abi-tv-spacer"></span>
       <button type="button" class="abi-tv-btn abi-av-tree-expand" title="Over the whole window (Esc closes)">⤢ Expand</button>
       <span class="abi-av-tree-downloads">
-        <button type="button" class="abi-tv-btn" data-tree-download="newick" title="The tree as shown, for FigTree, iTOL or R">Newick</button>
-        <button type="button" class="abi-tv-btn" data-tree-download="csv" title="The matrix's values, in the tree's order">Matrix CSV</button>
+        <button type="button" class="abi-tv-btn" data-tree-download="newick" title="The tree as rooted here, every sample by its full name (identical ones on zero-length branches), for FigTree, iTOL or R">Newick</button>
+        <button type="button" class="abi-tv-btn" data-tree-download="csv" title="% identity or differences between every pair of samples, by full name, in the tree's order">Matrix CSV</button>
         <button type="button" class="abi-tv-btn" data-tree-download="svg" title="The tree as a figure">Tree SVG</button>
       </span>
     </div>
@@ -1044,6 +1044,7 @@ class AlignmentViewer {
     this.filterDisagreements();
     this.sampleProteins = data.sample_proteins || [];
     // Samples: one tip per sample, compared where both are read (sample_tree).
+    const before = this.tree;
     this.tree =
       data.tree && Array.isArray(data.tree.tips) && data.tree.tips.length >= 3
         ? data.tree
@@ -1052,6 +1053,23 @@ class AlignmentViewer {
       this.treeId = data.id;
       this.treePick = null;
       this.tabOverride = data.open_tab || null;
+    } else if (this.treePick) {
+      // The same alignment, its tips perhaps changed: keep what was picked
+      // by name, or nothing.
+      const named = (tip) => {
+        const name = before && before.tips[tip] ? before.tips[tip].name : null;
+        const found = this.tree
+          ? this.tree.tips.findIndex((item) => item.name === name)
+          : -1;
+        return found >= 0 ? found : null;
+      };
+      const tips = this.treePick.pair || [this.treePick.tip];
+      const now = tips.map(named);
+      this.treePick = now.some((tip) => tip === null)
+        ? null
+        : this.treePick.pair
+          ? { pair: now }
+          : { tip: now[0] };
     }
     this.sampleFrames = (data.sample_frames || [])
       .map((entry) => ({ ...entry, feature: featureById.get(entry.feature) }))
@@ -3346,9 +3364,16 @@ class AlignmentViewer {
     return this.treeMerged() ? this.treeGroupOf(tip) : [tip];
   }
 
+  // The root: "mid", or a tip's index. It is kept by the tip's name, so that
+  // it stays on the same sample when the tips change (by sample name or each
+  // read); a sample no longer there falls back to the default.
   treeRootKey() {
     const saved = treeRoots.get(this.data.id);
-    if (saved !== undefined) return saved;
+    if (saved === "mid") return "mid";
+    if (saved !== undefined) {
+      const tip = this.tree.tips.findIndex((item) => item.name === saved);
+      if (tip >= 0 && this.tree.members.includes(tip)) return tip;
+    }
     const reference = this.tree.reference;
     return reference !== null && this.tree.members.includes(reference)
       ? reference
@@ -3400,8 +3425,7 @@ class AlignmentViewer {
 
   // The shown tree, rooted: {node, len, support, children}, tips first by
   // their index in the variant's tips.
-  rootedTree() {
-    const variant = this.treeVariant();
+  rootedTree(variant = this.treeVariant()) {
     const count = variant.tips.length;
     if (!count) return null;
     if (count === 1) return { node: 0, len: 0, support: null, children: [] };
@@ -3424,7 +3448,39 @@ class AlignmentViewer {
     let u;
     let v;
     let at;
-    if (rootTip >= 0) {
+    // Every sample identical: no branch to root on.
+    const star = {
+      node: -1,
+      len: 0,
+      support: null,
+      children: variant.tips.map((_tip, node) => ({
+        node,
+        len: 0,
+        support: null,
+        children: [],
+      })),
+    };
+    // Identical samples fan out from one node (the Each tree): rooting at
+    // one of them roots at the set, on the branch to the rest of the tree.
+    const fan = (() => {
+      if (key === "mid" || rootTip < 0) return null;
+      const group = this.treeGroupOf(key);
+      if (group.length < 2) return null;
+      const node = adjacent.get(rootTip)[0].to;
+      const out = adjacent
+        .get(node)
+        .filter(
+          (edge) => !(edge.to < count && group.includes(variant.tips[edge.to])),
+        );
+      return { node, out };
+    })();
+    if (fan && fan.out.length === 1) {
+      u = fan.node;
+      v = fan.out[0].to;
+      at = fan.out[0].len / 2;
+    } else if (fan && !fan.out.length) {
+      return star;
+    } else if (rootTip >= 0) {
       // On the tip's own branch, halfway along.
       const [edge] = adjacent.get(rootTip);
       u = rootTip;
@@ -3452,6 +3508,7 @@ class AlignmentViewer {
       };
       const first = walk(0).far;
       const { far, dist, parent } = walk(first);
+      if (!(dist.get(far) > 0)) return star;
       const half = dist.get(far) / 2;
       let node = far;
       while (parent.get(node) !== first && dist.get(parent.get(node)) > half)
@@ -3681,11 +3738,20 @@ class AlignmentViewer {
     // The others a row's sample is identical to (its group, less itself).
     const others = (tip) =>
       this.treeGroupOf(tip).filter((member) => member !== tip);
+    // The reference (or a tip it is merged into) is marked as such.
+    const isReference = (tip) =>
+      this.treeTipMembers(tip).some(
+        (member) => tree.tips[member].kind === "reference",
+      );
     const nameCell = (tip) => {
       const th = el("th", "abi-av-tree-rowhead", this.treeTipName(tip));
       th.title = this.treeTipMembers(tip)
         .map((member) => tree.tips[member].name)
         .join("\n");
+      if (isReference(tip)) {
+        th.classList.add("abi-av-tree-ref");
+        th.append(" ", el("span", "abi-av-tree-reftag", "reference"));
+      }
       return th;
     };
     this.treeTable.classList.toggle(
@@ -3698,6 +3764,7 @@ class AlignmentViewer {
         const th = el("th", "abi-av-tree-colhead");
         th.appendChild(el("span", "", this.treeTipName(tip)));
         th.title = tree.tips[tip].name;
+        if (isReference(tip)) th.classList.add("abi-av-tree-ref");
         head.appendChild(th);
       }
       for (const tip of order) {
@@ -4201,10 +4268,21 @@ class AlignmentViewer {
     setTimeout(() => URL.revokeObjectURL(url), 2000);
   }
 
+  // The files are for other programs: every sample in the tree, by its full
+  // name, so they match a sample sheet. Identical samples sit on zero-length
+  // branches from one node (the "Each" tree), whatever the view shows.
+  exportTree() {
+    const variant = this.tree.each;
+    const rooted = this.rootedTree(variant);
+    if (rooted) this.layoutTree(rooted);
+    return { rooted, variant };
+  }
+
   newick() {
-    const { rooted, variant } = this.treeShown;
+    const { rooted, variant } = this.exportTree();
+    if (!rooted) return "";
     const name = (node) => {
-      const text = this.treeTipName(variant.tips[node.node]);
+      const text = this.tree.tips[variant.tips[node.node]].name;
       return /^[\w.-]+$/.test(text) ? text : `'${text.replaceAll("'", "''")}'`;
     };
     const write = (node) => {
@@ -4221,16 +4299,25 @@ class AlignmentViewer {
 
   matrixCsv() {
     const tree = this.tree;
-    const order = this.treeOrder || [];
+    const { rooted, variant } = this.exportTree();
+    const tips = [];
+    const walk = (node) => {
+      if (!node.children.length) tips.push(variant.tips[node.node]);
+      else node.children.forEach(walk);
+    };
+    if (rooted) walk(rooted);
+    // In the tree's order, then those left out of it (blank where a pair
+    // shares too few bases to compare).
+    const order = [...tips, ...tree.left_out.map((item) => item.tip)];
     const quote = (text) =>
       /[",\n]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
     const lines = [
-      ["", ...order.map((tip) => this.treeTipName(tip))].map(quote).join(","),
+      ["", ...order.map((tip) => tree.tips[tip].name)].map(quote).join(","),
     ];
     for (const tip of order)
       lines.push(
         [
-          quote(this.treeTipName(tip)),
+          quote(tree.tips[tip].name),
           ...order.map((other) => {
             if (tip === other)
               return prefs.treeValues === "differences" ? "0" : "100";
@@ -5603,6 +5690,8 @@ class AlignmentViewer {
       const go = target.closest?.(".abi-av-tree-go");
       if (go) {
         const column = Number(go.dataset.column);
+        // It is shown in the alignment, which the expanded view covers.
+        if (this.treeModalOpen) this.closeTreeModal();
         if (prefs.zoom === "whole") {
           prefs.zoom = "bases";
           savePrefs();
@@ -5654,7 +5743,10 @@ class AlignmentViewer {
     });
     this.listen(this.treeRootSelect, "change", () => {
       const value = this.treeRootSelect.value;
-      treeRoots.set(this.data.id, value === "mid" ? "mid" : Number(value));
+      treeRoots.set(
+        this.data.id,
+        value === "mid" ? "mid" : this.tree.tips[Number(value)].name,
+      );
       this.renderTree();
     });
     this.listen(this.treeTable, "pointerover", (event) => {

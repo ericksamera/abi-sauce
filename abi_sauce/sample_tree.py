@@ -479,6 +479,45 @@ def _variant(
     )
 
 
+def fan_out(merged: TreeVariant, groups: Sequence[Sequence[int]]) -> TreeVariant:
+    """The merged tree with every sample: each group of identical samples (led
+    by the tip that stands for it) becomes an inner node with its members on
+    zero-length branches, with no support inside it."""
+    group_of = {group[0]: tuple(group) for group in groups}
+    tips: list[int] = []
+    for lead in merged.tips:
+        tips.extend(group_of.get(lead, (lead,)))
+    old_count = len(merged.tips)
+    new_count = len(tips)
+    inner = max(
+        (node for edge in merged.edges for node in edge[:2] if node >= old_count),
+        default=old_count - 1,
+    )
+    next_node = new_count + (inner - old_count + 1)
+    node_of: dict[int, int] = {}
+    edges: list[tuple[int, int, float, float | None]] = []
+    position = {sample: index for index, sample in enumerate(tips)}
+    for old, lead in enumerate(merged.tips):
+        members = group_of.get(lead, (lead,))
+        if len(members) == 1:
+            node_of[old] = position[lead]
+            continue
+        node_of[old] = next_node
+        edges.extend((next_node, position[member], 0.0, None) for member in members)
+        next_node += 1
+
+    def renumber(node: int) -> int:
+        return node_of[node] if node < old_count else new_count + (node - old_count)
+
+    edges[:0] = [
+        (renumber(a), renumber(b), length, support)
+        for a, b, length, support in merged.edges
+    ]
+    return TreeVariant(
+        tips=tuple(tips), edges=tuple(edges), replicates=merged.replicates
+    )
+
+
 def build_sample_tree(
     inputs: Sequence[TreeInput],
     length: int,
@@ -493,18 +532,18 @@ def build_sample_tree(
     pairs = compare_tips(tips)
     members, left_out = choose_members(tips, pairs, min_shared=min_shared)
     groups = identical_groups(tips, pairs, members)
-    each = _variant(members, tips, pairs, length=length, replicates=replicates)
-    merged = (
-        each
-        if all(len(group) == 1 for group in groups)
-        else _variant(
-            [group[0] for group in groups],
-            tips,
-            pairs,
-            length=length,
-            replicates=replicates,
-        )
+    # One tree: identical samples are one tip in it, and shown each on its own
+    # they fan out from that tip's place on zero-length branches. Joining them
+    # one by one would order them by chance and give the order bootstrap
+    # values that mean nothing.
+    merged = _variant(
+        [group[0] for group in groups],
+        tips,
+        pairs,
+        length=length,
+        replicates=replicates,
     )
+    each = fan_out(merged, groups)
     return SampleTree(
         tips=tips,
         pairs=pairs,
@@ -673,6 +712,7 @@ __all__ = [
     "changes_from",
     "choose_members",
     "compare_tips",
+    "fan_out",
     "identical_groups",
     "neighbour_joining",
     "splits",

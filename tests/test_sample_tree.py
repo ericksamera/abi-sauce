@@ -367,3 +367,74 @@ def test_the_alignments_page_offers_the_switch() -> None:
     payload = _component_payload(app, "abi_sauce_alignment_viewer")
     assert payload["grouping_switch"] is True
     assert payload["grouping"] == {"by": "name", "shared_names": 0}
+
+
+# ---- every sample, identical ones on one node ------------------------------------
+
+
+def test_identical_samples_fan_out_from_one_node_without_support() -> None:
+    from abi_sauce.sample_tree import fan_out
+
+    rng = random.Random(8)
+    length = 900
+    root = [rng.choice("ACGT") for _ in range(length)]
+
+    def mutate(sequence: list[str], count: int) -> str:
+        out = list(sequence)
+        for _ in range(count):
+            index = rng.randrange(length)
+            out[index] = rng.choice([b for b in "ACGT" if b != out[index]])
+        return "".join(out)
+
+    a, b, c = mutate(root, 30), mutate(root, 30), mutate(root, 30)
+    sequences = {
+        "a1": a,
+        "a2": a,
+        "a3": a,
+        "b1": b,
+        "b2": b,
+        "c1": c,
+        "x": mutate(root, 5),
+    }
+    inputs = [
+        TreeInput(name, "sample", (TreeRow(sequence, [40] * length),), index)
+        for index, (name, sequence) in enumerate(sequences.items())
+    ]
+    tree = build_sample_tree(inputs, length)
+    assert tree.groups == ((0, 1, 2), (3, 4), (5,), (6,))
+    assert tree.merged.tips == (0, 3, 5, 6)
+    each = tree.each
+    # Every sample, each identical set together, led by the merged tree's tip.
+    assert each.tips == (0, 1, 2, 3, 4, 5, 6)
+    fans = {}
+    for a_node, b_node, length_, support in each.edges:
+        if b_node < len(each.tips) and length_ == 0 and support is None:
+            fans.setdefault(a_node, set()).add(each.tips[b_node])
+    assert {0, 1, 2} in fans.values() and {3, 4} in fans.values()
+
+    # The same splits, with the same support, as the merged tree (where a
+    # group is its leading tip).
+    def named(variant, groups):
+        found = {}
+        for (a_node, b_node), mask in splits(
+            [(x, y, z) for x, y, z, _s in variant.edges], len(variant.tips)
+        ).items():
+            side = {variant.tips[i] for i in range(len(variant.tips)) if mask >> i & 1}
+            leads = frozenset(g[0] for g in groups if set(g) <= side)
+            if len(leads) and all(set(g) <= side or not set(g) & side for g in groups):
+                support = next(
+                    s for x, y, _z, s in variant.edges if (x, y) == (a_node, b_node)
+                )
+                found[leads] = support
+        return found
+
+    merged_splits = named(tree.merged, tree.groups)
+    each_splits = {
+        leads: support
+        for leads, support in named(each, tree.groups).items()
+        if support is not None
+    }
+    assert each_splits == {k: v for k, v in merged_splits.items() if v is not None}
+    # Nothing new: fanning out a tree with no identical samples changes nothing.
+    single = fan_out(tree.merged, [(lead,) for lead in tree.merged.tips])
+    assert single == tree.merged

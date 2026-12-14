@@ -1004,3 +1004,18 @@
 .abi-av-tree-table tr.abi-av-tree-match-on > th {
   box-shadow: inset 3px 0 0 #f59e0b;
 }
+
+/* The reference: italic, with a tag. */
+.abi-av-tree-table .abi-av-tree-ref {
+  font-style: italic;
+}
+
+.abi-av-tree-reftag {
+  font-style: normal;
+  font-weight: 500;
+  font-size: 11px;
+  padding: 0 6px;
+  border-radius: 999px;
+  vertical-align: 1px;
+  background: color-mix(in srgb, var(--st-text-color) 12%, transparent);
+}
