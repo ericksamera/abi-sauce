@@ -256,10 +256,14 @@ def align_trimmed_reads_to_reference(
 
     accepted = True
     rejection_reason = None
-    if included_member_count < 2:
+    # One placed read is a result like any other: the reads that weren't
+    # placed are listed with it.
+    if included_member_count < 1:
         accepted = False
         rejection_reason = (
-            "fewer than 2 reads passed shared-reference placement thresholds"
+            "No read fits the reference: none is at least "
+            f"{resolved_config.min_percent_identity:g}% identical to it over "
+            f"{resolved_config.min_overlap_length:,} bases (Advanced, in Edit)."
         )
     elif not columns:
         accepted = False

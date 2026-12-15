@@ -49,8 +49,20 @@ def test_gaps_vote_inside_a_read_with_the_quality_around_them() -> None:
     # The gaps take the lower of the bases either side.
     assert votes[2] == [Vote("-", 30), Vote("A", 35), Vote("-", 10)]
     calls = call_consensus(rows)
-    assert "".join(call.base for call in calls) == "AC-GT"
-    assert calls[2] == ConsensusCall("-", 5, "ambiguous")  # 40 - 35: not sure
+    # 40 - 35: not sure, and the extra base is a good call: N, not dropped.
+    assert "".join(call.base for call in calls) == "ACNGT"
+    assert calls[2] == ConsensusCall("N", 5, "ambiguous")
+    # A weak extra base (Q15) is dropped: the gaps lead it by Q25.
+    rows[1][2] = ("A", 15)
+    weak = call_consensus(rows)[2]
+    assert (weak.base, weak.quality) == ("-", 25)
+    # Weak on both sides (Q15 against gaps of Q20 and Q10 less a Q15 lead)
+    # still drops it: the reads calling a base add up to less than Q20.
+    rows[0][3] = ("G", 15)
+    weak = call_consensus(rows)[2]
+    assert weak.base == "-" and weak.quality < 20
+    rows[0][3] = ("G", 30)
+    rows[1][2] = ("A", 35)
     # The extra base wins when the reads around it are poor there.
     rows[0][1] = ("C", 5)
     rows[2][3] = ("G", 4)
@@ -61,3 +73,21 @@ def test_reads_without_qualities_count_as_q20() -> None:
     calls = call_consensus([[("A", None), ("C", None)], [("A", None), ("G", None)]])
     assert [call.base for call in calls] == ["A", "N"]
     assert calls[0].quality == 40
+
+
+def test_a_base_and_a_gap_that_tie_give_n() -> None:
+    # Two reads of equal quality, one with a base the other lacks: which
+    # character sorts first doesn't decide it.
+    rows = [
+        [("A", 40), ("C", 40), ("G", 40)],
+        [("A", 40), ("-", None), ("G", 40)],
+    ]
+    call = call_consensus(rows)[1]
+    assert (call.base, call.quality) == ("N", 0)
+    # Bases that tie are N as before.
+    rows[1][1] = ("T", 40)
+    assert call_consensus(rows)[1].base == "N"
+    # A gap that leads by the threshold still drops the column.
+    rows[1][1] = ("-", None)
+    rows[0][1] = ("C", 15)
+    assert call_consensus(rows)[1].base == "-"

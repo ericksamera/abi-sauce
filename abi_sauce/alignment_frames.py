@@ -124,6 +124,10 @@ class ProteinOutcome:
     complete: bool  # covers the feature from codon 1 to its stop
     detail: str
     indels: tuple[tuple[int, int], ...]  # column runs of indels, reading order
+    # Bases changed on the reference's codon grid, as (column, reference base,
+    # base): in codons whose amino acid changed (or became a stop), or, for a
+    # synonymous outcome with no indel, the silent ones.
+    substitutions: tuple[tuple[int, str, str], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -234,6 +238,8 @@ def translate_in_frame(
     codons: list[FrameCodon] = []
     observed: list[str] = []
     grid: list[int | None] = []
+    changed_bases: list[tuple[int, str, str]] = []
+    silent_bases: list[tuple[int, str, str]] = []
     after: tuple[int, int] | None = None
     stopped_at: int | None = None  # index into bases of the stop codon's last base
     for j in range(len(bases) // 3):
@@ -258,6 +264,13 @@ def translate_in_frame(
         else:
             state = "changed"
         codons.append(FrameCodon(min(columns), max(columns), aa, state, aligned))
+        if aligned and state in ("changed", "stop", "in"):
+            differing = [
+                (b.column, reference[b.column], b.base)
+                for b in trio
+                if b.base != reference[b.column]
+            ]
+            (silent_bases if state == "in" else changed_bases).extend(differing)
         observed.append(aa)
         grid.append(
             trio[0].cds_index // 3 + 1 if aligned else None  # type: ignore[operator]
@@ -300,6 +313,9 @@ def translate_in_frame(
         and (codons[-1].aa == "*" or last_index == len(entries) - 1),
         indels=_runs(translated_indels, order),
         grid=grid,
+        changed_bases=tuple(
+            changed_bases or (silent_bases if not translated_indels else [])
+        ),
     )
     return FeatureFrame(
         codons=tuple(codons),
@@ -355,6 +371,7 @@ def _protein_outcome(
     complete: bool,
     indels: tuple[tuple[int, int], ...],
     grid: Sequence[int | None],
+    changed_bases: tuple[tuple[int, str, str], ...] = (),
 ) -> ProteinOutcome:
     """Name what ``observed`` does to ``protein``.
 
@@ -379,6 +396,7 @@ def _protein_outcome(
             complete=complete,
             detail=detail,
             indels=indels,
+            substitutions=changed_bases,
         )
 
     first_change = next(

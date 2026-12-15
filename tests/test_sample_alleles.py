@@ -382,3 +382,25 @@ def test_a_samples_reads_are_read_together_the_better_call_winning() -> None:
     # The allele table still shows that S1's reads disagree there.
     alleles = _by_sample(payload, _site_at(payload, 6))
     assert alleles["S1"]["state"] == "conflict"
+
+
+def test_a_protein_change_names_what_caused_it() -> None:
+    from tests.test_alignment_viewer import GENE, _with
+
+    # S1: A→T at 7 in codon 2 (GAA → GTA, Glu → Val) in both reads; FS: −C at
+    # 28; WT: the reference.
+    missense = GENE[:6] + "T" + GENE[7:]
+    silent = GENE[:7] + "G" + GENE[8:]  # GAA → GAG: still Glu
+    payload = _gene_samples_payload(
+        _row("S1", missense, source="S1_F.ab1"),
+        _row("S1", missense, source="S1_R.ab1", strand="reverse_complement"),
+        _row("FS", _with({28})),
+        _row("WT", GENE),
+        _row("SYN", silent),
+    )
+    (protein,) = payload["sample_proteins"]
+    causes = {group["name"]: group["causes"] for group in protein["groups"]}
+    assert causes["Glu2Val"] == ["A→T at 7"]
+    assert causes["Arg10Glyfs*4"] == ["deletion at 28"]
+    assert causes["No change"] == []
+    assert causes["Synonymous"] == ["A→G at 8"]

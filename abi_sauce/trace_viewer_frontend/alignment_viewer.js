@@ -892,8 +892,9 @@ class AlignmentViewer {
     tabs.push("disagreements");
     // Alleles by sample needs two samples and a site where they could differ.
     if (this.samples.length > 1 && !this.samplesEl.hidden) tabs.push("alleles");
-    // Samples: a tree once there are three samples (or two and a reference).
-    if (this.tree) tabs.push("tree");
+    // Samples: a tree once there are three samples (or two and a reference),
+    // or the way to one (see treeHint).
+    if (this.tree || this.treeHint) tabs.push("tree");
     for (const table of this.pageTables) tabs.push(table.tab);
     return tabs;
   }
@@ -907,7 +908,7 @@ class AlignmentViewer {
       proteins: `Protein by sample · ${fmt(this.proteinCount)}`,
       disagreements: `Disagreements · ${fmt(this.disagreements.length)}`,
       alleles: "Alleles by sample",
-      tree: `Samples · ${fmt(this.tree ? this.tree.tips.filter((tip) => tip.kind === "sample").length : 0)}`,
+      tree: `Samples · ${fmt(this.tree ? this.tree.tips.filter((tip) => tip.kind === "sample").length : this.samples.length)}`,
     };
     for (const table of this.pageTables)
       labels[table.tab] = `${table.label} · ${fmt(table.count)}`;
@@ -1049,6 +1050,17 @@ class AlignmentViewer {
       data.tree && Array.isArray(data.tree.tips) && data.tree.tips.length >= 3
         ? data.tree
         : null;
+    // Too few samples for a tree, though each read on its own would make one
+    // (every read one sample, say): the Samples tab still shows, to offer
+    // Each read.
+    const grouping = data.grouping;
+    this.treeHint = Boolean(
+      !this.tree &&
+      data.grouping_switch &&
+      grouping &&
+      grouping.by === "name" &&
+      grouping.read_tips >= 3,
+    );
     if (this.treeId !== data.id) {
       this.treeId = data.id;
       this.treePick = null;
@@ -3291,7 +3303,14 @@ class AlignmentViewer {
           el("td", "", protein.name),
           change,
           pill,
-          el("td", "", group.indels.length ? group.indels.join(" · ") : "none"),
+          // What changed the protein: indels, and bases changed in a codon.
+          el(
+            "td",
+            "",
+            (group.causes || group.indels).length
+              ? (group.causes || group.indels).join(" · ")
+              : "–",
+          ),
         );
         rows.push(tr);
       }
@@ -3609,9 +3628,20 @@ class AlignmentViewer {
   }
 
   renderTree() {
-    this.treeEl.hidden = !this.tree;
+    this.treeEl.hidden = !this.tree && !this.treeHint;
+    this.treeEl.classList.toggle("abi-av-tree-empty", !this.tree);
     if (!this.tree) {
       this.treeFigure.replaceChildren();
+      if (this.treeHint) {
+        const count = this.samples.length;
+        const names =
+          count <= 3
+            ? ` (${this.samples.map((sample) => sample.name).join(", ")})`
+            : "";
+        this.treeNote.replaceChildren(
+          `The ${fmt(this.rows.length)} reads make ${fmt(count)} sample${count === 1 ? "" : "s"}${names}: too few for a tree. Each read makes every read its own sample.`,
+        );
+      }
       return;
     }
     const tree = this.tree;
@@ -4176,7 +4206,7 @@ class AlignmentViewer {
     for (const group of this.groupingSwitches) {
       group.hidden = !shown;
       if (!shown) continue;
-      group.title = `${fmt(grouping.shared_names)} sample name${grouping.shared_names === 1 ? " is" : "s are"} shared by more than one read`;
+      group.title = `${fmt(grouping.shared_names)} sample${grouping.shared_names === 1 ? " has" : "s have"} more than one read (the sample name less a primer label, such as _LCO1490 or -F)`;
       for (const button of group.querySelectorAll("[data-grouping]"))
         button.setAttribute(
           "aria-pressed",

@@ -288,3 +288,49 @@ def test_without_a_reference_three_reads_or_more_make_a_multiple_alignment(
     assert any(
         warning.value.startswith("junk was left out:") for warning in app.warning
     )
+
+
+def test_a_new_alignment_can_make_each_read_its_own_sample(monkeypatch) -> None:
+    import random
+
+    from abi_sauce.alignment_state import read_alignment_session_state
+    from abi_sauce.models import SequenceUpload
+    from abi_sauce.msa import MAFFT_ENV
+    from abi_sauce.services.batch_parse import parse_uploads
+    from tests.test_alignment_viewer import _read
+
+    monkeypatch.setenv(MAFFT_ENV, "0")
+    rng = random.Random(9)
+    amplicon = "".join(rng.choice("ACGT") for _ in range(500))
+    # One specimen read with two COI primers, and another specimen.
+    records = {
+        "HyB-48_LCO.ab1": _read("HyB-48-A-SK_LCO1490", amplicon[10:490]),
+        "HyB-48_HCO.ab1": _read("HyB-48-A-SK_HCO2198", amplicon[0:470]),
+        "Ath-02_LCO.ab1": _read("Ath-02-A-BC_LCO1490", amplicon[20:500]),
+    }
+    batch = parse_uploads(
+        [SequenceUpload(name, b"x") for name in records],
+        parse_upload=lambda upload: records[upload.filename],
+    )
+    state: dict[str, object] = {}
+    set_active_parsed_batch(state, batch)
+    app = AppTest.from_file(_ALIGNMENTS_PAGE, default_timeout=30)
+    for key, value in state.items():
+        app.session_state[key] = value
+    app.run()
+    [new] = [button for button in app.button if button.label == "New alignment"]
+    new.click().run()
+    app.radio(key="alignments.dialog.new.mode").set_value(False).run()
+    plan = " ".join(markdown.value for markdown in app.markdown)
+    # The two primers' reads are one sample, as on the Assembly page.
+    assert "3 reads from 2 samples (HyB-48-A-SK, Ath-02-A-BC_LCO1490)" in plan
+    app.radio(key="alignments.dialog.new.group_by_name").set_value(False).run()
+    plan = " ".join(markdown.value for markdown in app.markdown)
+    assert "3 reads each its own sample" in plan
+    [create] = [button for button in app.button if button.label.startswith("Create")]
+    create.click().run()
+    assert not app.exception
+    (definition,) = read_alignment_session_state(
+        app.session_state
+    ).alignments_by_id.values()
+    assert definition.group_by_name is False

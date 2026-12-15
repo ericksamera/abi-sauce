@@ -6,6 +6,7 @@ from urllib.parse import quote
 import streamlit as st
 
 from abi_sauce.batch_download_ui import render_batch_download_controls
+from abi_sauce.models import is_sequence_only
 from abi_sauce.streamlit_cache import prepare_batch_for_trim_state
 from abi_sauce.viewer_state import get_batch_trim_state
 from abi_sauce.services.batch_export import prepare_batch_download
@@ -182,17 +183,26 @@ def _build_blast_url() -> str | None:
     )
 
 
-@st.dialog("Export sequences", width="small")
+@st.dialog("Export reads", width="small")
 def _export_dialog() -> None:
     prepared_batch = _prepare_active_batch()
     if prepared_batch is None:
         st.caption("Nothing to export yet.")
         return
+    sequences = sum(
+        is_sequence_only(record) for record in prepared_batch.parsed_records.values()
+    )
+    if sequences:
+        st.caption(
+            f"The trimmed reads. The {sequences:,} loaded "
+            f"sequence{'' if sequences == 1 else 's'} (references, plasmids) "
+            "download from the Sequence Viewer."
+        )
     render_batch_download_controls(
         prepared_batch=prepared_batch,
         key_prefix="abi_sauce.sidebar_download",
         default_filename_stem="abi-sauce-trim",
-        button_label="Export Sequences",
+        button_label="Export reads",
         compact=True,
     )
 
@@ -270,7 +280,7 @@ with rail_and_page:
             if st.button(
                 "",
                 icon=":material/download:",
-                help="Export sequences",
+                help="Export reads",
                 type="tertiary",
                 key="rail_export",
             ):
@@ -281,7 +291,7 @@ with rail_and_page:
                     "",
                     blast_url,
                     icon=":material/travel_explore:",
-                    help="BLAST trimmed sequences",
+                    help="BLAST the trimmed reads",
                     type="tertiary",
                 )
         if st.button(

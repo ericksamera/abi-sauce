@@ -43,6 +43,7 @@ from abi_sauce.alignment_viewer_component import (
     render_alignment_viewer,
 )
 from abi_sauce.assembly_exports import format_assembly_alignment_fasta
+from abi_sauce.assembly_planning import guess_samples
 from abi_sauce.assembly_presenters import (
     assembly_conflicts_to_rows,
     format_assembly_block,
@@ -1349,7 +1350,9 @@ def _fits_text(
     return " · ".join(f"{references[key].name} {percents[key]:.0f}%" for key in fits)
 
 
-def _plan_lines(plan: AlignmentPlan, sample_of: dict[str, str]) -> None:
+def _plan_lines(
+    plan: AlignmentPlan, sample_of: dict[str, str], *, by_name: bool = True
+) -> None:
     for planned in plan.alignments:
         samples: list[str] = []
         for filename in planned.source_filenames:
@@ -1363,11 +1366,15 @@ def _plan_lines(plan: AlignmentPlan, sample_of: dict[str, str]) -> None:
             if planned.reference is not None and planned.reference.circular
             else ""
         )
+        from_samples = (
+            f"from {len(samples)} sample{'' if len(samples) == 1 else 's'} "
+            f"({', '.join(samples)})"
+            if by_name
+            else "each its own sample"
+        )
         st.markdown(
             f"- **{planned.name}**: {_engine_label(planned.engine_kind).lower()}, "
-            f"{reads} read{'' if reads == 1 else 's'} from "
-            f"{len(samples)} sample{'' if len(samples) == 1 else 's'} "
-            f"({', '.join(samples)}){circular}"
+            f"{reads} read{'' if reads == 1 else 's'} {from_samples}{circular}"
         )
     if plan.unplaced:
         count = len(plan.unplaced)
@@ -1449,6 +1456,32 @@ def _add_reference_form() -> None:
     st.rerun(scope="fragment")
 
 
+def _grouping_choice(key: str, *, value: bool) -> bool:
+    """Whether reads with the same sample name are read as one sample."""
+    return bool(
+        st.radio(
+            "Samples",
+            options=[True, False],
+            index=0 if value else 1,
+            format_func=lambda by_name: (
+                "Reads with the same sample name are one sample"
+                if by_name
+                else "Each read is its own sample"
+            ),
+            horizontal=True,
+            key=key,
+            help=(
+                "A sample's reads are read together in Alleles by sample, Protein "
+                "by sample and the Samples tree. The sample name is the ABI "
+                "sample name, less a primer label when that pairs reads: "
+                "HyB-48-A-SK_LCO1490 and HyB-48-A-SK_HCO2198 are HyB-48-A-SK. "
+                "If reads are grouped that shouldn't be, make each read its own "
+                "sample; the Samples tab can switch this later too."
+            ),
+        )
+    )
+
+
 def _worth_a_look_input(key: str, value: int, *, with_reference: bool) -> int:
     """How much the reads that differ must add up to for the viewer to stop."""
     return int(
@@ -1493,10 +1526,15 @@ def _create_alignment_dialog(
         {name: sequence for name, sequence in kept.items() if sequence},
         {reference.key: reference.screen_sequence for reference in references},
     )
-    sample_of = {
-        name: prepared_batch.parsed_records[name].name or Path(name).stem
-        for name in record_names
-    }
+    # Each read's sample, as the alignment will group them (see
+    # alignment_viewer.row_sample_names): the ABI sample name, less a primer
+    # label when that pairs reads.
+    sample_of = guess_samples(
+        {
+            name: prepared_batch.parsed_records[name].name or Path(name).stem
+            for name in record_names
+        }
+    )
 
     st.markdown("**1 · Reads**")
     rows = pd.DataFrame(
@@ -1548,6 +1586,7 @@ def _create_alignment_dialog(
         if bool(use)
     ]
     trim_choice = render_trim_choice(_NEW_PREFIX, ticked=selected_reads)
+    group_by_name = _grouping_choice(f"{_NEW_PREFIX}group_by_name", value=True)
 
     st.markdown("**2 · Compare with**")
     with_reference = bool(
@@ -1716,7 +1755,7 @@ def _create_alignment_dialog(
     )
 
     st.markdown("**What you'll get**")
-    _plan_lines(plan, sample_of)
+    _plan_lines(plan, sample_of, by_name=group_by_name)
     for note in plan.notes:
         st.warning(note, icon=":material/info:")
     if plan.problem:
@@ -1776,6 +1815,7 @@ def _create_alignment_dialog(
                 reference_circular=(
                     planned.reference is not None and planned.reference.circular
                 ),
+                group_by_name=group_by_name,
             )
             for planned in plan.alignments
         ]
@@ -1814,6 +1854,10 @@ def _edit_alignment_dialog(
             format_func=lambda filename: record_annotations_by_name[filename],
             key=f"{_EDIT_READS_WIDGET_KEY_PREFIX}.{key_suffix}",
         ),
+    )
+    group_by_name = _grouping_choice(
+        f"alignments.dialog.edit.group_by_name.{key_suffix}",
+        value=definition.group_by_name,
     )
     with_reference = bool(
         st.radio(
@@ -2003,6 +2047,7 @@ def _edit_alignment_dialog(
             reference_text=reference_text,
             strand_policy=strand_policy,
             reference_circular=reference_circular,
+            group_by_name=group_by_name,
         )
         st.rerun()
 

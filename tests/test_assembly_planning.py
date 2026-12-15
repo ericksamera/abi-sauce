@@ -181,3 +181,39 @@ def test_nothing_to_join_says_how_to_group_reads() -> None:
     assert plan_assemblies(
         reads=[], kept=kept, sample_of={}, per_sample=True, base_name="x"
     ).problem == ("Tick the reads to assemble.")
+
+
+def test_coi_barcoding_primers_are_primer_labels() -> None:
+    # Folmer's primers carry no F or R; the specimen is what comes before.
+    assert guess_samples(
+        {
+            "a.ab1": "HyB-48-A-SK_LCO1490",
+            "b.ab1": "HyB-48-A-SK_HCO2198",
+            "c.ab1": "X1_jgLCO1490",
+            "d.ab1": "X1_jgHCO2198",
+            "e.ab1": "Fish7_FishF1",
+            "f.ab1": "Fish7_FishR1",
+            "g.ab1": "Ath-02-A-BC_LCO1490",  # forward only: keeps its name
+        }
+    ) == {
+        "a.ab1": "HyB-48-A-SK",
+        "b.ab1": "HyB-48-A-SK",
+        "c.ab1": "X1",
+        "d.ab1": "X1",
+        "e.ab1": "Fish7",
+        "f.ab1": "Fish7",
+        "g.ab1": "Ath-02-A-BC_LCO1490",
+    }
+    assert guess_samples_from_files(
+        [
+            "HyB-48-A-SK_LCO1490_B5_20261214.ab1",
+            "HyB-48-A-SK_HCO2198_C5_20261214.ab1",
+            "S3_mlCOIintF_A1.ab1",
+            "S3_jgHCO2198_A2.ab1",
+        ]
+    ) == {
+        "HyB-48-A-SK_LCO1490_B5_20261214.ab1": "HyB-48-A-SK",
+        "HyB-48-A-SK_HCO2198_C5_20261214.ab1": "HyB-48-A-SK",
+        "S3_mlCOIintF_A1.ab1": "S3",
+        "S3_jgHCO2198_A2.ab1": "S3",
+    }

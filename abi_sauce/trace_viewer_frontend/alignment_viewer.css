@@ -1019,3 +1019,10 @@
   vertical-align: 1px;
   background: color-mix(in srgb, var(--st-text-color) 12%, transparent);
 }
+
+/* The Samples tab with too few samples for a tree: only the way to one. */
+.abi-av-tree-empty .abi-av-tree-head > :not(.abi-av-grouping),
+.abi-av-tree-empty .abi-av-tree-body,
+.abi-av-tree-empty .abi-av-tree-detail {
+  display: none;
+}

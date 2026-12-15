@@ -4,7 +4,12 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Literal
 
-from abi_sauce.models import SequenceOrientation, SequenceRecord, SequenceUpload
+from abi_sauce.models import (
+    SequenceOrientation,
+    SequenceRecord,
+    SequenceUpload,
+    is_sequence_only,
+)
 from abi_sauce.trimming import TrimResult
 
 ExportFormat = Literal["fasta", "fastq"]
@@ -188,10 +193,15 @@ def build_batch_export_policy(
     *,
     trim_results: Mapping[str, TrimResult],
 ) -> BatchExportPolicy:
-    """Build pure batch export eligibility from trimmed results."""
+    """Build pure batch export eligibility from trimmed results.
+
+    Reads only: loaded FASTA/GenBank sequences (references, plasmids) are not
+    exported or BLASTed with the reads; the Sequence Viewer downloads them.
+    """
     records = tuple(
         _build_export_record(source_filename=source_filename, trim_result=trim_result)
         for source_filename, trim_result in sorted(trim_results.items())
+        if not is_sequence_only(trim_result.record)
     )
     return BatchExportPolicy(records=records)
 

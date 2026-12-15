@@ -17,6 +17,11 @@ gaps of the reads around it.
 
 Where the consensus quality is below a threshold (Q20 by default), the
 consensus says N rather than guess; where a gap wins, the column has no base.
+A gap that leads by less than the threshold drops the column only when the
+reads calling a base add up to less than it too (a weak over-called base);
+otherwise the column is N, since the reads can't tell whether a base is there.
+A tie is never broken by which character sorts first: a base and a gap that
+tie give N.
 An N read base, or a mixed-base call (W, K, R, Y, M, S...), carries no choice
 of base and does not vote.
 
@@ -199,13 +204,22 @@ def call_column(
     depth = len(votes)
     if not scores:
         return ConsensusCall("N", 0, "ambiguous", depth)
-    ranked = sorted(scores, key=lambda base: (-scores[base], -counts[base], base))
+    # On equal scores a base ranks before a gap, so a tie is N, not no base.
+    ranked = sorted(
+        scores,
+        key=lambda base: (-scores[base], base == GAP, -counts[base], base),
+    )
     top = ranked[0]
     runner_up = scores[ranked[1]] if len(ranked) > 1 else 0
     quality = min(MAX_CONSENSUS_QUALITY, scores[top] - runner_up)
     if quality < min_quality:
-        # Not sure enough: no base if a gap leads, otherwise N.
-        return ConsensusCall(GAP if top == GAP else "N", quality, "ambiguous", depth)
+        # Not sure enough: N, or no base when a gap leads and the reads calling
+        # a base are weak too (an over-called base).
+        strongest_base = max(
+            (score for base, score in scores.items() if base != GAP), default=0
+        )
+        no_base = top == GAP and strongest_base < min_quality
+        return ConsensusCall(GAP if no_base else "N", quality, "ambiguous", depth)
     resolution: ConflictResolution
     if len(ranked) == 1:
         resolution = "single_read" if counts[top] == 1 else "concordant"

@@ -212,3 +212,31 @@ def test_a_deletion_against_a_base_of_equal_quality_is_ambiguous() -> None:
     column = _reference_column(result, 51)
     assert column.consensus_base == "N"
     assert column.resolution == "ambiguous"
+
+
+def test_one_placed_read_is_a_result_and_none_says_why() -> None:
+    raw_records_by_source_filename, trim_results_by_source_filename = make_inputs()
+    config = AssemblyConfig(min_overlap_length=6, min_percent_identity=80.0)
+
+    def aligned(*names: str):
+        return align_trimmed_reads_to_reference(
+            source_filenames=names,
+            raw_records_by_source_filename=raw_records_by_source_filename,
+            trim_results_by_source_filename=trim_results_by_source_filename,
+            reference_text=">ref\nAACCGGTT\n",
+            strand_policy="forward",
+            config=config,
+        )
+
+    # One read fits, the other doesn't: the one is shown, like any result.
+    one = aligned("read_1.ab1", "read_bad.ab1")
+    assert one.accepted is True and one.rejection_reason is None
+    assert (one.included_member_count, one.excluded_member_count) == (1, 1)
+    assert one.consensus_sequence == "AACCGGTT"
+    # None fits: rejected, saying what it takes to be placed.
+    none = aligned("read_bad.ab1")
+    assert none.accepted is False
+    assert none.rejection_reason == (
+        "No read fits the reference: none is at least 80% identical to it over "
+        "6 bases (Advanced, in Edit)."
+    )

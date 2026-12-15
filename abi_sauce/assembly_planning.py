@@ -48,9 +48,18 @@ _16S = (
     r"(?:8|27|63|104|338|341|357|515|518|519|530|533|685|704|785|799|805|806"
     r"|907|926|1046|1100|1114|1369|1385|1389|1391|1392|1406|1492|1525)"
 )
+# COI barcoding primers: Folmer's LCO1490 and HCO2198 (and the jg and dg
+# versions), LepF1/LepR1, mlCOIintF, FishF1/FishR2, BirdF1/BirdR1. They carry
+# no F or R, so they are named one by one.
+_BARCODE = (
+    r"(?:jg|dg)?(?:lco|hco)[\s\-]?(?:1490|2198)"
+    r"|m?lep[\s\-]?[fr]1"
+    r"|(?:ml)?coi[\s\-]?int[\s\-]?[fr]?"
+    r"|(?:fish|bird)[\s\-]?[fr][12]"
+)
 # A primer label: a direction alone (F, rev), a vector primer (M13F, M13-21,
-# T7term, SP6, BGH-R), a 16S or ITS primer (27F, 1492R, ITS4), or a gene
-# primer ending in a direction (hisD-F, hisDR2).
+# T7term, SP6, BGH-R), a 16S, ITS or COI primer (27F, 1492R, ITS4, LCO1490),
+# or a gene primer ending in a direction (hisD-F, hisDR2).
 _LABEL = (
     _DIRECTION
     + r"|m13[\s_\-]?(?:"
@@ -62,6 +71,8 @@ _LABEL = (
     + _16S
     + r"[fr]"
     + r"|its[1-5]f?"
+    + r"|"
+    + _BARCODE
     + r"|[a-z][a-z0-9]{0,9}[\s_\-]?"
     + _DIRECTION
     + r"\d?"
@@ -111,6 +122,8 @@ _NAMED_PRIMER = (
     + _16S
     + r"(?:[\s\-]?[fr])?"
     + r"|its[1-5]f?"
+    + r"|"
+    + _BARCODE
 )
 _FILE_NAMED_PRIMER: Final[re.Pattern[str]] = re.compile(
     r"(?:" + _NAMED_PRIMER + r")", re.IGNORECASE

@@ -130,6 +130,7 @@ def create_alignment_definition(
     reference_text: str | None = None,
     strand_policy: StrandPolicy = "auto",
     reference_circular: bool = False,
+    group_by_name: bool = True,
 ) -> AlignmentDefinition:
     """Create and persist one new saved alignment definition."""
     current_state = read_alignment_session_state(session_state)
@@ -154,6 +155,7 @@ def create_alignment_definition(
         strand_policy=strand_policy,
         reference_circular=bool(reference_circular)
         and _normalized_optional_text(reference_text) is not None,
+        group_by_name=bool(group_by_name),
     )
     alignments_by_id = dict(current_state.alignments_by_id)
     alignments_by_id[definition.alignment_id] = definition

@@ -15,13 +15,13 @@ from abi_sauce.alignment_viewer import (
     grid_for_computed_alignment,
     grid_for_computed_assembly,
     grid_from_multi_assembly,
-    group_rows_by_sample,
     crop_to_kept,
     reverse_complement_grid,
     trimmed_disagreement_count,
     with_kept_consensus,
     read_on_strand,
     reference_record_for,
+    rows_as_samples,
 )
 from abi_sauce.assembly_compare import (
     ComparedMember,
@@ -450,13 +450,15 @@ def build_assembly_comparison(
             mixed_min_reads=AssemblyConfig().mixed_min_reads,
         )
         about = {member.name: member.about for member in members}
+        # Each assembly is its own sample: their names are not guessed at.
         payload = build_alignment_viewer_payload(
             grid,
             alignment_id=COMPARE_VIEWER_ID,
             title="Assemblies compared",
             sample_abouts=[
-                about.get(sample.name, "") for sample in group_rows_by_sample(grid.rows)
+                about.get(sample.name, "") for sample in rows_as_samples(grid.rows)
             ],
+            group_by_name=False,
         )
         payload["open_labels"] = {
             member.key: "Open this assembly"

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import random
+from dataclasses import replace
 
 import numpy as np
 
@@ -289,8 +290,8 @@ def test_each_read_can_be_its_own_sample() -> None:
     each = build_alignment_viewer_payload(
         grid, alignment_id="a", title="t", group_by_name=False
     )
-    assert by_name["grouping"] == {"by": "name", "shared_names": 1}
-    assert each["grouping"] == {"by": "read", "shared_names": 1}
+    assert by_name["grouping"] == {"by": "name", "shared_names": 1, "read_tips": 4}
+    assert each["grouping"] == {"by": "read", "shared_names": 1, "read_tips": 4}
     assert [sample["name"] for sample in by_name["samples"]] == ["EM2", "EM3"]
     assert [sample["name"] for sample in each["samples"]] == ["EM2", "B1_EM2_R", "EM3"]
     # Merged, EM2's two reads disagree at 31 at the same quality: N there.
@@ -366,7 +367,7 @@ def test_the_alignments_page_offers_the_switch() -> None:
     assert not app.exception
     payload = _component_payload(app, "abi_sauce_alignment_viewer")
     assert payload["grouping_switch"] is True
-    assert payload["grouping"] == {"by": "name", "shared_names": 0}
+    assert payload["grouping"] == {"by": "name", "shared_names": 0, "read_tips": 3}
 
 
 # ---- every sample, identical ones on one node ------------------------------------
@@ -438,3 +439,67 @@ def test_identical_samples_fan_out_from_one_node_without_support() -> None:
     # Nothing new: fanning out a tree with no identical samples changes nothing.
     single = fan_out(tree.merged, [(lead,) for lead in tree.merged.tips])
     assert single == tree.merged
+
+
+def test_reads_of_one_specimen_with_different_primers_are_one_sample() -> None:
+    from abi_sauce.alignment_viewer import (
+        group_rows_by_sample,
+        row_sample_names,
+        rows_as_samples,
+        shared_name_count,
+    )
+
+    reference = "ACGTTGCAAC" * 12
+    rows = (
+        replace(_row("HyB-48-A-SK_LCO1490", reference), source_filename="a.ab1"),
+        replace(_row("HyB-48-A-SK_HCO2198", reference), source_filename="b.ab1"),
+        replace(_row("Ath-02-A-BC_LCO1490", reference), source_filename="c.ab1"),
+    )
+    # As the New assembly dialog guesses them: the primer label comes off when
+    # it pairs reads.
+    assert row_sample_names(rows) == [
+        "HyB-48-A-SK",
+        "HyB-48-A-SK",
+        "Ath-02-A-BC_LCO1490",
+    ]
+    assert [(s.name, s.rows) for s in group_rows_by_sample(rows)] == [
+        ("HyB-48-A-SK", (0, 1)),
+        ("Ath-02-A-BC_LCO1490", (2,)),
+    ]
+    assert shared_name_count(rows) == 1
+    # Each read on its own keeps each read's name.
+    assert [s.name for s in rows_as_samples(rows)] == [
+        "HyB-48-A-SK_LCO1490",
+        "HyB-48-A-SK_HCO2198",
+        "Ath-02-A-BC_LCO1490",
+    ]
+
+
+def test_too_few_samples_for_a_tree_still_offer_each_read() -> None:
+    reference = "ACGTTGCAAC" * 12
+    variant = reference[:30] + "G" + reference[31:]
+    # Four reads of one sample, no reference: no tree by sample, but each read
+    # on its own would make one.
+    grid = AlignmentGrid(
+        kind="msa",
+        reference_name=None,
+        reference=None,
+        reference_start=1,
+        consensus=reference,
+        rows=tuple(
+            replace(_row("EM2", bases), source_filename=f"EM2_{index}.ab1")
+            for index, bases in enumerate((reference, reference, variant, variant))
+        ),
+    )
+    payload = build_alignment_viewer_payload(grid, alignment_id="a", title="t")
+    assert payload["tree"] is None
+    assert payload["grouping"] == {"by": "name", "shared_names": 1, "read_tips": 4}
+    each = build_alignment_viewer_payload(
+        grid, alignment_id="a", title="t", group_by_name=False
+    )
+    assert each["tree"] is not None
+    # An assembly's reads are one template: no offer.
+    assembly = build_alignment_viewer_payload(
+        grid, alignment_id="a", title="t", sample_name="EM2"
+    )
+    assert assembly["grouping"]["read_tips"] == 0

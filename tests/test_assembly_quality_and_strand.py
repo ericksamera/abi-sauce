@@ -12,7 +12,7 @@ from abi_sauce.alignment_viewer import (
 from abi_sauce.assembly_exports import reverse_complement_alignment_fasta
 from abi_sauce.assembly_pairwise import assemble_trimmed_pair
 from abi_sauce.assembly_state import AssemblyDefinition
-from abi_sauce.assembly_types import AssemblyConfig
+from abi_sauce.assembly_types import AssemblyConfig, AssemblyResult
 from abi_sauce.export import to_fastq
 from abi_sauce.models import SequenceRecord, SequenceUpload
 from abi_sauce.services.assembly_compute import compute_saved_assembly
@@ -31,23 +31,27 @@ def _rc(sequence: str) -> str:
 def test_a_single_reads_extra_base_is_outvoted() -> None:
     template = "ACGTACCGTTAGCATGCAGT" * 3
     left = make_record(name="left", sequence=template, qualities=[40] * 60)
-    # The right read has an extra G at Q25 in the middle of a stretch the
+    # The right read has an extra G at Q15 in the middle of a stretch the
     # left read covers at Q40; and a Q8 base on its own at the end.
     extra = template[:30] + "G" + template[30:] + "T"
-    right = make_record(
-        name="right",
-        sequence=extra,
-        qualities=[40] * 30 + [25] + [40] * 30 + [8],
-    )
-    result = assemble_trimmed_pair(
-        left_source_filename="left.ab1",
-        left_raw_record=left,
-        left_trim_result=trim_sequence_record(left, TrimConfig()),
-        right_source_filename="right.ab1",
-        right_raw_record=right,
-        right_trim_result=trim_sequence_record(right, TrimConfig()),
-        config=AssemblyConfig(min_overlap_length=20, min_percent_identity=90.0),
-    )
+
+    def assembled(extra_quality: int) -> AssemblyResult:
+        right = make_record(
+            name="right",
+            sequence=extra,
+            qualities=[40] * 30 + [extra_quality] + [40] * 30 + [8],
+        )
+        return assemble_trimmed_pair(
+            left_source_filename="left.ab1",
+            left_raw_record=left,
+            left_trim_result=trim_sequence_record(left, TrimConfig()),
+            right_source_filename="right.ab1",
+            right_raw_record=right,
+            right_trim_result=trim_sequence_record(right, TrimConfig()),
+            config=AssemblyConfig(min_overlap_length=20, min_percent_identity=90.0),
+        )
+
+    result = assembled(15)
     assert result.accepted
     # The extra G is gone; the lone Q8 base is N.
     assert result.consensus_sequence == template + "N"
@@ -55,7 +59,14 @@ def test_a_single_reads_extra_base_is_outvoted() -> None:
     assert result.consensus_qualities[0] == 80
     assert result.consensus_qualities[-1] == 8
     gap_column = next(column for column in result.columns if column.left_base == "-")
-    assert (gap_column.consensus_base, gap_column.consensus_quality) == ("-", 15)
+    assert (gap_column.consensus_base, gap_column.consensus_quality) == ("-", 25)
+    # A good extra base (Q25) that the gap leads by only Q15: the reads can't
+    # tell whether a base is there, so it is N rather than dropped.
+    unsure = assembled(25)
+    assert unsure.consensus_sequence == template[:30] + "N" + template[30:] + "N"
+    # And an equal one (Q40 against Q40) is N, not decided by "-" sorting first.
+    tie = assembled(40)
+    assert tie.consensus_sequence == template[:30] + "N" + template[30:] + "N"
 
 
 def _batch(records: dict[str, SequenceRecord]):

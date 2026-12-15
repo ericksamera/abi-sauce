@@ -51,6 +51,7 @@ from abi_sauce.alignment_frames import (
     translate_codon,
     translate_in_frame,
 )
+from abi_sauce.assembly_planning import guess_samples
 from abi_sauce.assembly_trace import AssemblyTraceRowSource
 from abi_sauce.assembly_types import AssemblyResult, MultiAssemblyResult
 from abi_sauce.circular import wrapped_position
@@ -69,7 +70,7 @@ from abi_sauce.trace_coordinates import oriented_trim_interval
 from abi_sauce.trace_viewer import display_trim_windows
 from abi_sauce.trimming import TrimResult
 
-ALIGNMENT_VIEWER_PAYLOAD_VERSION: Final[int] = 11
+ALIGNMENT_VIEWER_PAYLOAD_VERSION: Final[int] = 12
 TRACE_SAMPLES_PER_COLUMN: Final[int] = 10
 LOW_QUALITY: Final[int] = 20
 # One read at this quality (or two at LOW_QUALITY) is enough to count an allele
@@ -1622,20 +1623,35 @@ def rows_as_samples(rows: Sequence[AlignmentGridRow]) -> list[SampleGroup]:
     return out
 
 
+def row_sample_names(rows: Sequence[AlignmentGridRow]) -> list[str]:
+    """Each read's sample, as the New assembly dialog guesses it from ABI
+    sample names (abi_sauce.assembly_planning): the name, less a trailing
+    primer label when that puts the read with another one, so
+    ``HyB-48-A-SK_LCO1490`` and ``HyB-48-A-SK_HCO2198`` are ``HyB-48-A-SK``
+    and ``TBG-56_27-F`` and ``TBG-56_1492-R`` are ``TBG-56``."""
+    guessed = guess_samples(
+        {
+            str(index): row.name.strip() or row.source_filename
+            for index, row in enumerate(rows)
+        }
+    )
+    return [guessed[str(index)] for index in range(len(rows))]
+
+
 def shared_name_count(rows: Sequence[AlignmentGridRow]) -> int:
-    """How many sample names more than one read has."""
+    """How many samples (see ``row_sample_names``) have more than one read."""
     counts: dict[str, int] = {}
-    for row in rows:
-        name = row.name.strip() or row.source_filename
+    for name in row_sample_names(rows):
         counts[name] = counts.get(name, 0) + 1
     return sum(count > 1 for count in counts.values())
 
 
 def group_rows_by_sample(rows: Sequence[AlignmentGridRow]) -> list[SampleGroup]:
-    """Group reads by sample name, in the order samples first appear."""
+    """Group reads by sample (see ``row_sample_names``), in the order samples
+    first appear."""
     grouped: dict[str, list[int]] = {}
-    for index, row in enumerate(rows):
-        grouped.setdefault(row.name.strip() or row.source_filename, []).append(index)
+    for index, name in enumerate(row_sample_names(rows)):
+        grouped.setdefault(name, []).append(index)
     return [SampleGroup(name, tuple(indices)) for name, indices in grouped.items()]
 
 
@@ -1988,6 +2004,8 @@ def _sample_proteins_payload(
     proteins = []
     for item, frames in sample_frames:
         groups: dict[str, dict[str, Any]] = {}
+        # Per outcome: each change's label and its column, for the order.
+        causes: dict[str, dict[str, int]] = {}
         for sample_index, frame in enumerate(frames):
             if frame is None:
                 continue
@@ -2001,7 +2019,14 @@ def _sample_proteins_payload(
                     _columns_label(first, last, positions)
                     for first, last in outcome.indels
                 ]
+                causes[outcome.name] = {}
             group["samples"].append(sample_index)
+            for column, label in _change_labels(outcome, positions):
+                causes[outcome.name].setdefault(label, column)
+        for name, group in groups.items():
+            group["causes"] = _listed(
+                sorted(causes[name], key=lambda label: causes[name][label])
+            )
         if groups:
             proteins.append(
                 {
@@ -2016,6 +2041,33 @@ def _sample_proteins_payload(
                 }
             )
     return proteins
+
+
+_MOST_CAUSES: Final[int] = 4
+
+
+def _change_labels(
+    outcome: ProteinOutcome, positions: Sequence[int | None]
+) -> list[tuple[int, str]]:
+    """What changed the protein, as (column, label): each indel, and each base
+    changed on the reference's codon grid (``A→G at 450``)."""
+    labels: list[tuple[int, str]] = []
+    for first, last in outcome.indels:
+        where = _columns_label(first, last, positions)
+        placed = any(p is not None for p in positions[first : last + 1])
+        labels.append((first, f"deletion at {where}" if placed else where))
+    for column, reference_base, base in outcome.substitutions:
+        position = positions[column]
+        if position is not None:
+            labels.append((column, f"{reference_base}→{base} at {position:,}"))
+    return labels
+
+
+def _listed(labels: Sequence[str]) -> list[str]:
+    """At most a few labels, then how many more."""
+    if len(labels) <= _MOST_CAUSES:
+        return list(labels)
+    return [*labels[: _MOST_CAUSES - 1], f"{len(labels) - _MOST_CAUSES + 1} more"]
 
 
 def _indel_label(
@@ -2305,11 +2357,18 @@ def build_alignment_viewer_payload(
         "low_quality": LOW_QUALITY,
         "tree": sample_tree_for(grid, samples, abouts=sample_abouts),
         # How reads became samples: by their sample name, or each on its own;
-        # and how many names more than one read shares (when none, the two
-        # are the same).
+        # how many samples have more than one read (when none, the two are
+        # the same); and how many tips each read on its own would make, so
+        # that the Samples tab can offer that when the samples are too few
+        # for a tree.
         "grouping": {
             "by": "name" if group_by_name else "read",
             "shared_names": shared_name_count(grid.rows),
+            "read_tips": (
+                len(grid.rows) + (grid.reference is not None)
+                if sample_name is None and grid.kind in _TREE_KINDS
+                else 0
+            ),
         },
     }
 
@@ -2339,6 +2398,7 @@ __all__ = [
     "grid_from_reference_multi",
     "grid_from_reference_single",
     "group_rows_by_sample",
+    "row_sample_names",
     "rows_as_samples",
     "shared_name_count",
     "read_on_strand",
