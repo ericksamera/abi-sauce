@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from functools import lru_cache
 
 
 def clamp_unit(value: float) -> float:
@@ -55,15 +56,47 @@ def resample_signal_window(
     if raw_right <= raw_left:
         raise ValueError("raw_right must be > raw_left")
 
-    x_values = linspace(cell_left, cell_right, sample_count)
-    raw_positions = linspace(raw_left, raw_right, sample_count)
+    # Callers resample every channel over the same cell, so reuse the x grid.
+    x_values = _cached_linspace(cell_left, cell_right, sample_count)
     resolved_signal_scale = float(signal_scale) if signal_scale > 0 else 1.0
 
-    sampled_signal = tuple(
-        interpolate_signal(signal, raw_position) / resolved_signal_scale
-        for raw_position in raw_positions
-    )
-    if clamp_to_unit:
-        sampled_signal = tuple(clamp_unit(value) for value in sampled_signal)
+    # Inlined ``linspace`` + ``interpolate_signal``: the same float operations in
+    # the same order (results are bit-identical), without a function call and a
+    # tuple per sample. This runs once per base per channel for every trace view.
+    signal_length = len(signal)
+    sampled: list[float]
+    if signal_length == 0:
+        sampled = [0.0 / resolved_signal_scale] * sample_count
+    elif signal_length == 1:
+        sampled = [float(signal[0]) / resolved_signal_scale] * sample_count
+    else:
+        raw_start = float(raw_left)
+        raw_step = (float(raw_right) - raw_start) / float(sample_count - 1)
+        upper_position = float(signal_length - 1)
+        last_index = signal_length - 1
+        sampled = []
+        append = sampled.append
+        for index in range(sample_count):
+            clamped_position = max(
+                0.0, min(raw_start + (raw_step * float(index)), upper_position)
+            )
+            left_index = int(clamped_position)
+            right_index = min(left_index + 1, last_index)
+            if right_index == left_index:
+                value = float(signal[left_index])
+            else:
+                left_value = float(signal[left_index])
+                value = left_value + (
+                    (float(signal[right_index]) - left_value)
+                    * (clamped_position - float(left_index))
+                )
+            append(value / resolved_signal_scale)
 
-    return x_values, sampled_signal
+    if clamp_to_unit:
+        return x_values, tuple(max(0.0, min(value, 1.0)) for value in sampled)
+    return x_values, tuple(sampled)
+
+
+@lru_cache(maxsize=64)
+def _cached_linspace(start: float, end: float, count: int) -> tuple[float, ...]:
+    return linspace(start, end, count)

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from Bio import Align
 
@@ -20,6 +20,7 @@ from abi_sauce.assembly_types import (
     MultiAssemblyMemberCell,
     MultiAssemblyResult,
 )
+from abi_sauce.consensus_calling import call_consensus
 from abi_sauce.models import SequenceRecord
 from abi_sauce.oriented_reads import PreparedTrimmedRead, prepare_trimmed_reads
 from abi_sauce.trace_coordinates import trace_position_for_oriented_query_index
@@ -64,8 +65,13 @@ def assemble_trimmed_multi(
     trim_results_by_source_filename: dict[str, TrimResult],
     config: AssemblyConfig | None = None,
     aligner: Align.PairwiseAligner | None = None,
+    seed_source_filename: str | None = None,
 ) -> MultiAssemblyResult:
-    """Assemble multiple currently trimmed reads onto one seed-aligned grid."""
+    """Assemble multiple currently trimmed reads onto one seed-aligned grid.
+
+    The seed is the longest kept read, or ``seed_source_filename`` when that
+    read has bases kept.
+    """
     resolved_config = AssemblyConfig() if config is None else config
     resolved_aligner = (
         build_assembly_aligner(
@@ -122,7 +128,9 @@ def assemble_trimmed_multi(
             ambiguous_column_count=0,
         )
 
-    seed_member_input = _select_multi_seed_member(non_empty_member_inputs)
+    seed_member_input = _select_multi_seed_member(
+        non_empty_member_inputs, seed_source_filename=seed_source_filename
+    )
     seed_sequence = seed_member_input.display_sequence
 
     placements: list[_PlacedMultiMember] = [_build_seed_multi_member(seed_member_input)]
@@ -179,7 +187,6 @@ def assemble_trimmed_multi(
                 column_index=column_index,
                 column_cells_by_member=bucket_column,
                 included_member_indices=included_member_indices,
-                quality_margin=resolved_config.quality_margin,
             )
             if column is None:
                 continue
@@ -198,7 +205,6 @@ def assemble_trimmed_multi(
                 for placement in included_placements
             },
             included_member_indices=included_member_indices,
-            quality_margin=resolved_config.quality_margin,
         )
         if column is None:
             continue
@@ -209,8 +215,39 @@ def assemble_trimmed_multi(
             )
         column_index += 1
 
+    # Every included read votes in each column it spans, gaps included,
+    # weighted by quality (abi_sauce.consensus_calling).
+    calls = call_consensus(
+        [
+            [
+                (
+                    "-" if cell.is_gap else cell.base,
+                    None if cell.is_gap else cell.quality,
+                )
+                for cell in (column.member_cells[position] for column in columns)
+            ]
+            for position in range(len(included_member_indices))
+        ],
+        min_quality=resolved_config.min_consensus_quality,
+        strands=[
+            placement.member.chosen_orientation for placement in included_placements
+        ],
+        mixed=resolved_config.mixed_base_rule(),
+    )
+    columns = [
+        replace(
+            column,
+            consensus_base=call.base,
+            resolution=call.resolution,
+            ambiguous=call.base == "N",
+            consensus_quality=call.quality,
+        )
+        for column, call in zip(columns, calls, strict=True)
+    ]
     gapped_consensus = "".join(column.consensus_base for column in columns)
     consensus_sequence = "".join(base for base in gapped_consensus if base != "-")
+    consensus_qualities = tuple(call.quality for call in calls if call.base != "-")
+    consensus_depths = tuple(call.depth for call in calls if call.base != "-")
     ambiguous_column_count = sum(column.ambiguous for column in columns)
     included_member_count = len(included_member_indices)
     rejected_reason = None
@@ -238,6 +275,8 @@ def assemble_trimmed_multi(
         included_member_count=included_member_count,
         excluded_member_count=len(member_inputs) - included_member_count,
         ambiguous_column_count=ambiguous_column_count,
+        consensus_qualities=consensus_qualities,
+        consensus_depths=consensus_depths,
     )
 
 
@@ -262,7 +301,12 @@ def _resolved_multi_member_input(
 
 def _select_multi_seed_member(
     member_inputs: tuple[_ResolvedMultiMemberInput, ...],
+    *,
+    seed_source_filename: str | None = None,
 ) -> _ResolvedMultiMemberInput:
+    for member_input in member_inputs:
+        if member_input.source_filename == seed_source_filename:
+            return member_input
     return sorted(
         member_inputs,
         key=lambda member_input: (
@@ -370,6 +414,9 @@ def _place_member_against_multi_seed(
         best_member_alignment.alignment,
         target_sequence=seed_member_input.display_sequence,
         query_sequence=best_member_alignment.sequence,
+        target_qualities=seed_member_input.display_qualities,
+        query_qualities=best_member_alignment.qualities,
+        min_quality=config.identity_min_quality,
     )
     rejection_reason = _multi_member_rejection_reason(
         overlap_length=overlap_length,
@@ -637,7 +684,6 @@ def _build_multi_assembly_column(
     column_index: int,
     column_cells_by_member: dict[int, _ProjectedMultiCell],
     included_member_indices: tuple[int, ...],
-    quality_margin: int,
 ) -> MultiAssemblyColumn | None:
     ordered_projected_cells = tuple(
         column_cells_by_member.get(member_index, _gap_multi_projected_cell())
@@ -658,11 +704,10 @@ def _build_multi_assembly_column(
             0 if cell.quality is None else cell.quality
         )
 
-    consensus_base, resolution = _resolve_multi_consensus_column(
-        support_counts=support_counts,
-        quality_sums=quality_sums,
-        quality_margin=quality_margin,
-    )
+    # Called once every column is built, when each read's span and the bases
+    # around its gaps are known (assemble_trimmed_multi).
+    consensus_base = "N"
+    resolution: ConflictResolution = "ambiguous"
     return MultiAssemblyColumn(
         column_index=column_index,
         consensus_base=consensus_base,
@@ -694,36 +739,6 @@ def _build_multi_assembly_column(
         gap_member_count=len(ordered_projected_cells) - len(non_gap_projected_cells),
         ambiguous=consensus_base == "N",
     )
-
-
-def _resolve_multi_consensus_column(
-    *,
-    support_counts: Counter[str],
-    quality_sums: dict[str, int],
-    quality_margin: int,
-) -> tuple[str, ConflictResolution]:
-    ranked_bases = sorted(
-        support_counts,
-        key=lambda base: (-support_counts[base], -quality_sums.get(base, 0), base),
-    )
-    if len(ranked_bases) == 1:
-        base = ranked_bases[0]
-        return (
-            (base, "single_read") if support_counts[base] == 1 else (base, "concordant")
-        )
-
-    top_base = ranked_bases[0]
-    next_base = ranked_bases[1]
-    top_support = support_counts[top_base]
-    next_support = support_counts[next_base]
-    top_quality = quality_sums.get(top_base, 0)
-    next_quality = quality_sums.get(next_base, 0)
-
-    if top_support > next_support:
-        return top_base, "majority_resolved"
-    if (top_quality - next_quality) >= quality_margin:
-        return top_base, "quality_resolved"
-    return "N", "ambiguous"
 
 
 def _mean_quality(qualities: list[int] | None) -> float:

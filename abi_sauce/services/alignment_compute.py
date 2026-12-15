@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal
 
 from abi_sauce.alignment_state import AlignmentDefinition
+from abi_sauce.assembly_exports import consensus_record_from_multi_result
 from abi_sauce.assembly_state import AssemblyDefinition as SavedAssemblyDefinition
+from abi_sauce.msa import align_reads
 from abi_sauce.services.assembly_compute import (
     ComputedAssembly,
     compute_saved_assembly,
@@ -66,6 +68,8 @@ def compute_saved_alignment(
 
     if definition.engine_kind == "pairwise":
         return _compute_saved_pairwise_alignment(prepared_batch, definition)
+    if definition.engine_kind == "msa":
+        return _compute_saved_msa(prepared_batch, definition)
     if definition.engine_kind == "reference_single":
         return _compute_saved_reference_alignment(prepared_batch, definition)
     if definition.engine_kind == "reference_multi":
@@ -111,6 +115,59 @@ def _compute_saved_pairwise_alignment(
     )
 
 
+def _compute_saved_msa(
+    prepared_batch: PreparedBatch,
+    definition: AlignmentDefinition,
+) -> ComputedAlignment:
+    """Three reads or more aligned with each other (abi_sauce.msa).
+
+    The result is a multi-read assembly result on the first read's strand,
+    so it is shown and exported as an assembly would be.
+    """
+    assembly_definition = SavedAssemblyDefinition(
+        assembly_id=definition.alignment_id,
+        name=definition.name,
+        source_filenames=definition.source_filenames,
+        config=definition.assembly_config,
+        engine_kind="multi",
+    )
+    try:
+        result = align_reads(
+            source_filenames=definition.source_filenames,
+            raw_records_by_source_filename=prepared_batch.parsed_records,
+            trim_results_by_source_filename=prepared_batch.trim_results,
+            config=definition.assembly_config,
+        )
+    except Exception as exc:  # noqa: BLE001  # pragma: no cover - defensive boundary
+        return ComputedAlignment(
+            definition=definition, status="error", status_reason=str(exc)
+        )
+    consensus_record = None
+    if result.consensus_sequence:
+        consensus_record = replace(
+            consensus_record_from_multi_result(result, name=definition.name),
+            description=(
+                f"consensus of a multiple alignment of {result.included_member_count} "
+                f"reads ({result.aligner or 'built-in'})"
+            ),
+        )
+    status: AlignmentComputationStatus = "ok" if result.accepted else "rejected"
+    reason = None if result.accepted else (result.rejection_reason or "not aligned")
+    return ComputedAlignment(
+        definition=definition,
+        status=status,
+        status_reason=reason,
+        assembly=ComputedAssembly(
+            definition=assembly_definition,
+            result=result,
+            status=status,
+            status_reason=reason,
+            consensus_record=consensus_record,
+            full_consensus_record=consensus_record,
+        ),
+    )
+
+
 def _compute_saved_reference_alignment(
     prepared_batch: PreparedBatch,
     definition: AlignmentDefinition,
@@ -121,6 +178,7 @@ def _compute_saved_reference_alignment(
             source_filename=definition.source_filenames[0],
             reference_text=definition.reference_text or "",
             strand_policy=definition.strand_policy,
+            circular=definition.reference_circular,
         )
     except ValueError as exc:
         return ComputedAlignment(
@@ -155,6 +213,7 @@ def _compute_saved_reference_multi_alignment(
             reference_name=definition.reference_name,
             strand_policy=definition.strand_policy,
             config=definition.assembly_config,
+            circular=definition.reference_circular,
         )
     except ValueError as exc:
         return ComputedAlignment(
@@ -196,6 +255,7 @@ def _definition_ineligible_reasons(
 
     if definition.engine_kind not in {
         "pairwise",
+        "msa",
         "reference_single",
         "reference_multi",
     }:
@@ -218,6 +278,8 @@ def _definition_ineligible_reasons(
 
     if definition.engine_kind == "pairwise" and len(definition.source_filenames) != 2:
         reasons.append("pairwise alignment currently requires exactly 2 reads")
+    if definition.engine_kind == "msa" and len(definition.source_filenames) < 2:
+        reasons.append("a multiple alignment requires at least 2 reads")
     if (
         definition.engine_kind == "reference_single"
         and len(definition.source_filenames) != 1

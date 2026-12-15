@@ -5,4 +5,4 @@ dependencies:
   - biopython
   - plotly
   - pip:
-    - streamlit
+      - streamlit

@@ -9,9 +9,12 @@ from abi_sauce.batch import (
     build_batch_export_policy,
     build_batch_summary,
 )
-from abi_sauce.models import SequenceRecord, SequenceUpload
+from abi_sauce.models import SequenceRecord, SequenceUpload, is_sequence_only
 from abi_sauce.services.batch_parse import BatchSignature, ParsedBatch
 from abi_sauce.trimming import TrimConfig, TrimResult, trim_sequence_record
+
+# Plain sequences (FASTA/GenBank) are kept whole whatever the batch trim says.
+_SEQUENCE_ONLY_TRIM_CONFIG = TrimConfig(min_length=0)
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,8 +79,12 @@ def resolve_effective_trim_configs(
     resolved_trim_configs_by_name = dict(trim_configs_by_name or {})
 
     return {
-        name: resolved_trim_configs_by_name.get(name, resolved_default_trim_config)
-        for name in parsed_batch.parsed_records
+        name: (
+            _SEQUENCE_ONLY_TRIM_CONFIG
+            if is_sequence_only(record)
+            else resolved_trim_configs_by_name.get(name, resolved_default_trim_config)
+        )
+        for name, record in parsed_batch.parsed_records.items()
     }
 
 

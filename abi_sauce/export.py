@@ -1,13 +1,25 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-from io import BytesIO
+from datetime import date, datetime
+from io import BytesIO, StringIO
+import re
 from typing import Literal
 import zipfile
 
+from Bio import SeqIO
+from Bio.Seq import Seq
+from Bio.SeqFeature import CompoundLocation, SeqFeature, SimpleLocation
+from Bio.SeqRecord import SeqRecord as BioSeqRecord
+
 from abi_sauce.exceptions import ExportError
-from abi_sauce.models import SequenceRecord
+from abi_sauce.models import SequenceFeature, SequenceRecord
 from abi_sauce.orientation import materialize_oriented_record
+from abi_sauce.parsers.sequence_files import (
+    NO_DIRECTION_NOTE,
+    feature_name_from_qualifiers,
+)
+from abi_sauce.sequence_viewer import feature_colour
 
 
 def to_fasta(record: SequenceRecord, *, line_width: int | None = 80) -> str:
@@ -38,6 +50,90 @@ def to_fastq(record: SequenceRecord) -> str:
 
     quality_string = "".join(_encode_phred_quality(score) for score in qualities)
     return f"@{header}\n{oriented_record.sequence}\n+\n{quality_string}\n"
+
+
+def to_genbank(record: SequenceRecord, *, today: date | None = None) -> str:
+    """Serialize a sequence record and its features as GenBank text.
+
+    The record is written as it is shown (reverse-complemented if so). Each
+    feature keeps its file qualifiers, gets ``/label`` for its name and ApE's
+    colour qualifiers for its colour. A feature with no direction is written
+    forward with ``/note="no direction"``, which reads back as undirected.
+    """
+    oriented_record = materialize_oriented_record(record)
+    header = _header_for_record(oriented_record)
+    locus = re.sub(r"[^A-Za-z0-9_.-]", "_", header)[:60] or "sequence"
+    bio_record = BioSeqRecord(
+        Seq(oriented_record.sequence),
+        id=locus,
+        name=locus,
+        description=" ".join(oriented_record.description.split()) or header,
+    )
+    when = today or datetime.now().astimezone().date()
+    bio_record.annotations = {
+        "molecule_type": "DNA",
+        "topology": oriented_record.topology or "linear",
+        "date": when.strftime("%d-%b-%Y").upper(),
+    }
+    bio_record.features = [
+        _bio_feature(feature) for feature in oriented_record.features
+    ]
+    handle = StringIO()
+    SeqIO.write(bio_record, handle, "genbank")
+    return handle.getvalue()
+
+
+def genbank_file_name(record_name: str) -> str:
+    """A ``.gb`` file name for a record, from the name it is listed under."""
+    pieces = [piece.strip() for piece in record_name.split(" › ") if piece.strip()]
+    if not pieces:
+        return "sequence.gb"
+    first = pieces[0]
+    stem, dot, suffix = first.rpartition(".")
+    if dot and stem and suffix.isalnum() and len(suffix) <= 8:
+        pieces[0] = stem
+    name = _safe_filename(" ".join(pieces))
+    return f"{name or 'sequence'}.gb"
+
+
+def _bio_feature(feature: SequenceFeature) -> SeqFeature:
+    strand = -1 if feature.strand == -1 else 1
+    locations = [
+        SimpleLocation(start, end, strand=strand) for start, end in feature.parts
+    ]
+    location = (
+        locations[0] if len(locations) == 1 else CompoundLocation(locations, "join")
+    )
+    qualifiers: dict[str, list[str | None]] = {}
+
+    def add(key: str, value: str | None) -> None:
+        qualifiers.setdefault(key, []).append(value)
+
+    # A name that the file's own qualifiers already give needs no /label.
+    if (
+        not feature.qualifiers
+        or feature_name_from_qualifiers(feature.kind, feature.qualifiers)
+        != feature.name
+    ):
+        add("label", feature.name)
+    if feature.note:
+        add("note", feature.note)
+    for key, value in feature.qualifiers:
+        if key == "ApEinfo_label":
+            value = feature.name
+        add(key, value if value != "" else None)
+    if feature.kind == "CDS" or feature.codon_start != 1:
+        add("codon_start", str(feature.codon_start))
+    if feature.kind == "CDS" or feature.translation_table != 1:
+        add("transl_table", str(feature.translation_table))
+    if feature.file_translation:
+        add("translation", feature.file_translation)
+    if feature.strand == 0:
+        add("note", NO_DIRECTION_NOTE)
+    colour = feature_colour(feature)
+    add("ApEinfo_fwdcolor", colour)
+    add("ApEinfo_revcolor", colour)
+    return SeqFeature(location, type=feature.kind, qualifiers=qualifiers)
 
 
 def to_fasta_batch(

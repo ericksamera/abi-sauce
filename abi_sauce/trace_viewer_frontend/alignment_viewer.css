@@ -1,0 +1,1028 @@
+/* abi-sauce alignment viewer. Built on trace_viewer.css (toolbar, buttons,
+   badges, status bar); every selector here is prefixed with abi-av. */
+
+.abi-av-seg {
+  display: inline-flex;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--st-border-color);
+  border-radius: var(--st-base-radius, 0.5rem);
+}
+
+.abi-av-segbtn,
+.abi-av-stepbtn {
+  font: inherit;
+  font-size: 13px;
+  color: inherit;
+  background: transparent;
+  border: 0;
+  border-radius: calc(var(--st-base-radius, 0.5rem) - 2px);
+  padding: 1px 10px;
+  line-height: 1.7;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.abi-av-segbtn[aria-pressed="true"],
+.abi-av-stepbtn[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--st-text-color) 14%, transparent);
+  font-weight: 600;
+}
+
+.abi-av-segbtn:focus-visible,
+.abi-av-stepbtn:focus-visible,
+.abi-av-table tbody tr:focus-visible {
+  outline: 2px solid var(--st-primary-color);
+  outline-offset: -2px;
+}
+
+.abi-av-counter {
+  min-width: 150px;
+  text-align: center;
+}
+
+.abi-av-no-coding .abi-av-if-coding {
+  display: none;
+}
+/* Columns with nothing to show: no reference, or no coding feature. */
+.abi-av-no-reference .abi-av-disagreements :is(th, td):nth-child(2),
+.abi-av-no-coding
+  .abi-av-disagreements
+  :is(th, td):is(:nth-child(5), :nth-child(6)) {
+  display: none;
+}
+
+.abi-av-overview {
+  display: block;
+  width: 100%;
+  height: 46px;
+  box-sizing: border-box;
+  margin: 0 0 8px;
+  border: 1px solid var(--st-border-color);
+  border-radius: var(--st-base-radius, 0.5rem);
+  background: var(--abi-tv-panel);
+  cursor: pointer;
+  touch-action: none;
+}
+
+.abi-av-main {
+  border: 1px solid var(--st-border-color);
+  border-radius: var(--st-base-radius, 0.5rem);
+  overflow: hidden;
+}
+
+.abi-av-canvas {
+  display: block;
+  width: 100%;
+  cursor: grab;
+  touch-action: pan-y;
+}
+
+.abi-av-canvas:active {
+  cursor: grabbing;
+}
+
+.abi-av-canvas:focus-visible {
+  outline: 2px solid var(--st-primary-color);
+  outline-offset: -2px;
+}
+
+.abi-av-detail {
+  opacity: 0.85;
+}
+
+.abi-av-tablewrap {
+  margin-top: 12px;
+  max-height: 320px;
+  overflow: auto;
+  border: 1px solid var(--st-border-color);
+  border-radius: var(--st-base-radius, 0.5rem);
+}
+
+.abi-av-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+
+.abi-av-table th {
+  position: sticky;
+  top: 0;
+  text-align: left;
+  font-weight: 600;
+  padding: 8px 12px;
+  background: var(--st-secondary-background-color);
+  white-space: nowrap;
+}
+
+.abi-av-table td {
+  padding: 7px 12px;
+  border-top: 1px solid var(--st-border-color);
+  vertical-align: top;
+}
+
+.abi-av-table tbody tr[data-index] {
+  cursor: pointer;
+}
+
+.abi-av-table tbody tr[data-index]:hover {
+  background: color-mix(in srgb, var(--st-text-color) 6%, transparent);
+}
+
+.abi-av-table tbody tr.abi-av-current {
+  background: color-mix(in srgb, var(--st-text-color) 12%, transparent);
+}
+
+.abi-av-num {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.abi-av-code {
+  font-family: var(--st-code-font);
+  word-break: break-all;
+}
+
+.abi-av-empty {
+  opacity: 0.75;
+}
+
+.abi-tv-badge-info {
+  color: var(--st-blue-text-color, #1d4ed8);
+  background: var(--st-blue-background-color, rgba(59, 130, 246, 0.16));
+}
+
+.abi-tv-badge-split {
+  color: var(--st-violet-text-color, #6d28d9);
+  background: var(--st-violet-background-color, rgba(168, 85, 247, 0.16));
+}
+
+.abi-tv-badge-neutral {
+  color: inherit;
+  background: color-mix(in srgb, var(--st-text-color) 10%, transparent);
+}
+
+.abi-av-sub {
+  font-size: 12px;
+  opacity: 0.75;
+}
+
+.abi-av-strong {
+  font-weight: 600;
+}
+
+/* Protein by sample sits above the viewer: what each sample makes. */
+.abi-av-proteins {
+  margin: 0 0 14px;
+}
+
+.abi-av-proteins[hidden] {
+  display: none;
+}
+
+.abi-av-proteins-title {
+  font-weight: 600;
+  font-size: 15px;
+  margin: 0 0 6px;
+}
+
+.abi-av-proteins .abi-av-tablewrap {
+  margin-top: 0;
+}
+
+/* Base menu (right-click a base). Built on the trace viewer's .abi-tv-menu. */
+
+.abi-av-menu {
+  min-width: 320px;
+  max-width: 420px;
+}
+
+.abi-av-menu .abi-tv-menu-head {
+  opacity: 1;
+}
+
+.abi-av-menu-title {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 16px;
+  font-weight: 600;
+}
+
+.abi-av-menu-call {
+  font-family: var(--st-code-font, monospace);
+  font-size: 13px;
+  font-weight: 400;
+  white-space: nowrap;
+}
+
+.abi-av-menu-low {
+  color: var(--abi-tv-flag);
+}
+
+.abi-av-menu-sub {
+  margin-top: 2px;
+  font-size: 13px;
+  opacity: 0.75;
+}
+
+.abi-av-menu-heading {
+  padding: 6px 10px 2px;
+  font-size: 12px;
+  font-weight: 600;
+  opacity: 0.7;
+}
+
+.abi-av-menu-list {
+  max-height: 248px;
+  overflow-y: auto;
+}
+
+.abi-av-menu .abi-tv-menu-item.abi-av-strong > span:first-child {
+  font-weight: 600;
+}
+
+.abi-av-menu .abi-tv-menu-item.abi-av-indent > span:first-child {
+  padding-left: 16px;
+}
+
+.abi-av-feedback {
+  font-size: 13px;
+  opacity: 0.8;
+}
+
+.abi-av-feedback:empty {
+  display: none;
+}
+
+.abi-av-more {
+  min-width: 34px;
+}
+
+.abi-av-more[hidden] {
+  display: none;
+}
+
+/* Alleles by sample: the panel under the status bar for the selected column,
+   and the table of every site. Reads that share a sample name are one sample. */
+
+.abi-av-alleles {
+  margin-top: 8px;
+  padding: 8px 12px;
+  border: 1px solid var(--st-border-color);
+  border-radius: var(--st-base-radius, 0.5rem);
+  background: var(--abi-tv-panel);
+  font-size: 13px;
+}
+
+.abi-av-alleles[hidden],
+.abi-av-samples[hidden] {
+  display: none;
+}
+
+.abi-av-alleles-head {
+  margin-bottom: 6px;
+}
+
+.abi-av-allele-list {
+  display: grid;
+  grid-template-columns: max-content max-content max-content 1fr;
+  column-gap: 12px;
+  row-gap: 4px;
+  align-items: baseline;
+}
+
+.abi-av-allele {
+  display: contents;
+}
+
+.abi-av-allele-code {
+  font-family: var(--st-code-font, monospace);
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--st-text-color) 8%, transparent);
+  white-space: nowrap;
+}
+
+.abi-av-al-differs .abi-av-allele-code {
+  color: var(--st-red-text-color, #b91c1c);
+  background: var(--st-red-background-color, rgba(239, 68, 68, 0.14));
+}
+
+.abi-av-al-conflict .abi-av-allele-code {
+  color: var(--st-orange-text-color, #b45309);
+  background: var(--st-orange-background-color, rgba(245, 158, 11, 0.16));
+}
+
+.abi-av-al-none .abi-av-allele-code,
+.abi-av-al-none .abi-av-allele-what {
+  opacity: 0.6;
+}
+
+.abi-av-allele-what {
+  white-space: nowrap;
+}
+
+.abi-av-allele-count {
+  font-variant-numeric: tabular-nums;
+  opacity: 0.7;
+}
+
+.abi-av-allele-who {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+}
+
+.abi-av-sample {
+  white-space: nowrap;
+}
+
+.abi-av-low {
+  color: var(--abi-tv-flag);
+}
+
+.abi-av-samples {
+  margin-top: 16px;
+}
+
+.abi-av-samples .abi-av-tablewrap {
+  margin-top: 6px;
+}
+
+.abi-av-samples-note {
+  margin: 0;
+}
+
+.abi-av-matrix {
+  width: auto;
+}
+
+.abi-av-matrix th[data-site],
+.abi-av-matrix td {
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.abi-av-matrix .abi-av-matrix-name {
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  background: var(--st-secondary-background-color);
+  text-align: left;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.abi-av-matrix thead .abi-av-matrix-name {
+  z-index: 2;
+}
+
+.abi-av-cell .abi-av-code {
+  font-weight: 600;
+  word-break: normal;
+}
+
+.abi-av-cell.abi-av-al-same .abi-av-code {
+  font-weight: 400;
+  opacity: 0.55;
+}
+
+.abi-av-cell.abi-av-al-differs .abi-av-code {
+  color: var(--st-red-text-color, #b91c1c);
+}
+
+.abi-av-cell.abi-av-al-conflict .abi-av-code {
+  color: var(--st-orange-text-color, #b45309);
+}
+
+.abi-av-cell.abi-av-al-none {
+  opacity: 0.45;
+}
+
+.abi-av-cell.abi-av-al-lowq .abi-av-code {
+  text-decoration: underline dotted var(--abi-tv-flag);
+  text-underline-offset: 3px;
+}
+
+.abi-av-matrix .abi-av-current {
+  background: color-mix(in srgb, var(--st-text-color) 10%, transparent);
+}
+
+.abi-av-matrix th[data-site]:focus-visible {
+  outline: 2px solid var(--st-primary-color);
+  outline-offset: -2px;
+}
+
+.abi-av-samples-head {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+}
+
+.abi-av-samples-head .abi-av-proteins-title {
+  margin: 0;
+}
+
+.abi-av-matrix .abi-av-matrix-protein {
+  white-space: nowrap;
+  border-right: 1px solid var(--st-border-color);
+}
+
+.abi-av-matrix td.abi-av-matrix-protein {
+  cursor: default;
+}
+
+.abi-av-trimmed-note {
+  margin: 8px 0 6px;
+}
+
+.abi-av-step[hidden] {
+  display: none;
+}
+
+/* The step-through switch and the previous / next buttons wrap as one. */
+.abi-av-navgroup {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: nowrap;
+}
+
+/* Showing or hiding reads: what the viewer shows, and the way back. */
+.abi-av-viewbar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin: 0 0 8px;
+  padding: 8px 12px;
+  border-radius: var(--st-base-radius, 0.5rem);
+  background: color-mix(in srgb, #3b82f6 13%, transparent);
+  font-size: 14px;
+}
+
+.abi-av-viewbar[hidden] {
+  display: none;
+}
+
+.abi-av-viewbar-text {
+  flex: 1 1 320px;
+}
+
+.abi-tv-menu-item.abi-av-danger > span:first-child {
+  color: color-mix(in srgb, #dc2626 70%, var(--st-text-color));
+}
+
+/* Which read you're on: the picked read's sample, and the pointed-at read's.
+   An overlay image keeps the sticky name cell's own background solid. */
+.abi-av-matrix tbody .abi-av-matrix-name {
+  cursor: pointer;
+}
+
+.abi-av-matrix tbody tr:hover > *,
+.abi-av-matrix tr.abi-av-row-pointed > * {
+  background-image: linear-gradient(
+    color-mix(in srgb, var(--st-text-color) 5%, transparent),
+    color-mix(in srgb, var(--st-text-color) 5%, transparent)
+  );
+}
+
+.abi-av-matrix tr.abi-av-row-picked > * {
+  background-image: linear-gradient(
+    color-mix(in srgb, #3b82f6 13%, transparent),
+    color-mix(in srgb, #3b82f6 13%, transparent)
+  );
+}
+
+.abi-av-matrix tr.abi-av-row-picked > .abi-av-matrix-name {
+  box-shadow: inset 3px 0 0 #3b82f6;
+}
+
+/* ---- panes (the Alignments page) --------------------------------------------
+   The root gets its height from JS (window height less its top). The main
+   pane takes what the fixed rows and the bottom pane leave, and scrolls: the
+   canvas stays in view (sticky) and draws the reads scrolled under the ruler,
+   features, reference and consensus; a spacer gives the pane its height. */
+.abi-av-spacer {
+  display: none;
+}
+
+.abi-av-panes {
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+}
+
+.abi-av-panes > * {
+  flex: none;
+}
+
+.abi-av-panes > .abi-av-main {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--st-text-color) 35%, transparent)
+    transparent;
+}
+
+.abi-av-panes .abi-av-canvas {
+  position: sticky;
+  top: 0;
+}
+
+.abi-av-panes .abi-av-spacer {
+  display: block;
+}
+
+.abi-av-panes .abi-av-overview {
+  margin-bottom: 6px;
+}
+
+.abi-av-panes .abi-av-status {
+  margin-top: 6px;
+  padding: 5px 12px;
+}
+
+.abi-av-divider[hidden],
+.abi-av-bottom[hidden],
+.abi-av-bottom .abi-tv-tab[hidden] {
+  display: none;
+}
+
+/* The tables in the bottom pane's tabs: each table scrolls in its own box,
+   under a note that stays put. */
+.abi-av-panes .abi-tv-panel:not([hidden]) {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.abi-av-panes .abi-tv-panel > * {
+  flex: none;
+}
+
+.abi-av-panes .abi-tv-panel .abi-av-tablewrap {
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: none;
+  margin: 0;
+}
+
+.abi-av-panes .abi-av-proteins:not([hidden]),
+.abi-av-panes .abi-av-samples:not([hidden]) {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex: 0 1 auto;
+  min-height: 0;
+  margin: 0;
+}
+
+.abi-av-panes .abi-av-proteins-name,
+.abi-av-panes .abi-av-samples-head .abi-av-proteins-title {
+  display: none;
+}
+
+.abi-av-panes .abi-av-proteins-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 400;
+}
+
+.abi-av-panes .abi-av-proteins-title:has(.abi-av-proteins-note:empty) {
+  display: none;
+}
+
+.abi-av-panes .abi-av-trimmed-note {
+  margin: 0;
+}
+
+.abi-av-panes .abi-av-alleles {
+  margin: 0;
+  max-height: 45%;
+  overflow: auto;
+}
+
+.abi-av-panes .abi-av-samples-head {
+  align-items: center;
+}
+
+.abi-av-panes .abi-av-samples-head .abi-av-samples-note {
+  flex: 0 1 auto;
+}
+
+/* A page's own table in the bottom pane (an assembly's reads): rows linked to
+   the reads are picked by a click and banded when pointed at. */
+.abi-av-page-table .abi-av-num {
+  text-align: right;
+}
+
+.abi-av-page-table tbody tr[data-row] {
+  cursor: pointer;
+}
+
+.abi-av-page-table tbody tr[data-row]:hover > *,
+.abi-av-page-table tr.abi-av-row-pointed > * {
+  background: color-mix(in srgb, var(--st-text-color) 5%, transparent);
+}
+
+.abi-av-page-table tr.abi-av-row-picked > * {
+  background: color-mix(in srgb, #3b82f6 13%, transparent);
+}
+
+.abi-av-page-table tr.abi-av-row-picked > :first-child {
+  box-shadow: inset 3px 0 0 #3b82f6;
+}
+
+.abi-av-page-table tr.abi-av-muted > * {
+  opacity: 0.6;
+}
+
+.abi-av-page-table tbody tr[data-row]:focus-visible {
+  outline: 2px solid var(--st-primary-color);
+  outline-offset: -2px;
+}
+
+/* ---- Samples: a tree and how alike the samples are ---------------------------
+   The tree (SVG) sits left of a table with one row per tip; the tips are drawn
+   level with the rows, whose names the table holds. Both scroll together. */
+.abi-av-tree:not([hidden]) {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-height: 0;
+  margin-top: 12px;
+}
+
+.abi-av-panes .abi-tv-panel > .abi-av-tree:not([hidden]) {
+  flex: 1 1 auto;
+  margin: 0;
+}
+
+.abi-av-tree-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.abi-av-tree-head [hidden] {
+  display: none;
+}
+
+.abi-av-tree-root {
+  font: inherit;
+  font-size: 13px;
+  color: inherit;
+  background: transparent;
+  border: 1px solid var(--st-border-color);
+  border-radius: calc(var(--st-base-radius, 0.5rem) - 2px);
+  padding: 1px 4px;
+  margin-left: 4px;
+  max-width: 240px;
+}
+
+.abi-av-tree-root option {
+  color: initial;
+}
+
+.abi-av-tree-downloads {
+  display: inline-flex;
+  gap: 6px;
+}
+
+.abi-av-tree-body {
+  display: flex;
+  align-items: flex-start;
+  max-height: 460px;
+  overflow-x: hidden;
+  overflow-y: auto;
+  border: 1px solid var(--st-border-color);
+  border-radius: var(--st-base-radius, 0.5rem);
+}
+
+/* In a short bottom pane the tab scrolls rather than squeezing the tree. */
+.abi-av-panes .abi-av-tree-body {
+  flex: 1 1 0;
+  min-height: 200px;
+  max-height: none;
+}
+
+.abi-av-tree-figure {
+  flex: none;
+}
+
+.abi-av-tree-svg {
+  display: block;
+}
+
+.abi-av-tree-lines {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.5;
+}
+
+.abi-av-tree-leader {
+  fill: none;
+  stroke: currentColor;
+  stroke-opacity: 0.35;
+  stroke-dasharray: 1 3;
+}
+
+.abi-av-tree-bar {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.2;
+}
+
+.abi-av-tree-boot,
+.abi-av-tree-scale {
+  fill: currentColor;
+  font-size: 10px;
+  opacity: 0.75;
+}
+
+/* The table takes what the tree leaves, and scrolls sideways on its own. */
+.abi-av-tree-side {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow-x: auto;
+}
+
+.abi-av-tree-table {
+  width: auto;
+}
+
+.abi-av-tree-table td,
+.abi-av-tree-table tbody th {
+  padding: 4px 8px;
+  white-space: nowrap;
+}
+
+/* Names stay at the left as the matrix scrolls; they don't stick to the top. */
+.abi-av-tree-table tbody th {
+  position: sticky;
+  top: auto;
+  left: 0;
+  z-index: 1;
+  text-align: left;
+  background: var(--st-secondary-background-color);
+}
+
+.abi-av-tree-table thead .abi-av-tree-corner {
+  left: 0;
+  z-index: 3;
+}
+
+.abi-av-tree-colhead {
+  height: 96px;
+  vertical-align: bottom;
+  padding: 6px 3px !important;
+  text-align: center !important;
+}
+
+.abi-av-tree-colhead span {
+  display: inline-block;
+  max-height: 88px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  writing-mode: vertical-rl;
+  transform: rotate(180deg);
+  font-weight: 500;
+}
+
+.abi-av-tree-matrix td {
+  min-width: 34px;
+  text-align: right;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.abi-av-tree-matrix td:not([data-pair]) {
+  cursor: default;
+  opacity: 0.55;
+}
+
+/* More alike, more colour: identical, ≥ 99.5, ≥ 99, ≥ 98, ≥ 95 and under. */
+.abi-av-tree-matrix td[data-level="5"] {
+  background-color: color-mix(in srgb, #14b8a6 48%, transparent);
+}
+.abi-av-tree-matrix td[data-level="4"] {
+  background-color: color-mix(in srgb, #14b8a6 36%, transparent);
+}
+.abi-av-tree-matrix td[data-level="3"] {
+  background-color: color-mix(in srgb, #14b8a6 26%, transparent);
+}
+.abi-av-tree-matrix td[data-level="2"] {
+  background-color: color-mix(in srgb, #14b8a6 17%, transparent);
+}
+.abi-av-tree-matrix td[data-level="1"] {
+  background-color: color-mix(in srgb, #14b8a6 9%, transparent);
+}
+
+.abi-av-tree-group {
+  font-weight: 600;
+  text-align: center;
+}
+
+.abi-av-tree-table tbody tr[data-tip] {
+  cursor: pointer;
+}
+
+.abi-av-tree-table tbody tr[data-tip]:hover > *,
+.abi-av-tree-table tr.abi-av-row-pointed > * {
+  background-image: linear-gradient(
+    color-mix(in srgb, var(--st-text-color) 6%, transparent),
+    color-mix(in srgb, var(--st-text-color) 6%, transparent)
+  );
+}
+
+.abi-av-tree-table tr.abi-av-row-picked > * {
+  background-image: linear-gradient(
+    color-mix(in srgb, #3b82f6 13%, transparent),
+    color-mix(in srgb, #3b82f6 13%, transparent)
+  );
+}
+
+.abi-av-tree-table tr.abi-av-row-picked > :first-child {
+  box-shadow: inset 3px 0 0 #3b82f6;
+}
+
+.abi-av-tree-table td.abi-av-current {
+  outline: 2px solid var(--st-primary-color);
+  outline-offset: -2px;
+}
+
+.abi-av-tree-detail {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-height: 26px;
+  font-size: 13px;
+}
+
+.abi-av-grouping[hidden] {
+  display: none;
+}
+
+/* Reads left out of the tree: folded under the note. */
+.abi-av-tree-left {
+  display: inline;
+}
+
+.abi-av-tree-left > summary {
+  display: inline;
+  cursor: pointer;
+  text-decoration: underline dotted;
+  text-underline-offset: 3px;
+}
+
+.abi-av-tree-left[open] > summary {
+  display: block;
+}
+
+.abi-av-tree-left ul {
+  margin: 4px 0 2px;
+  padding-left: 20px;
+  max-height: 140px;
+  overflow: auto;
+}
+
+.abi-av-tree-left li {
+  margin: 0;
+  font-size: inherit;
+  line-height: 1.5;
+}
+
+/* The Samples tab over the whole window (⤢ Expand). It sits at the end of the
+   document while open, above Streamlit's header. */
+.abi-av-tree-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 1000100;
+  display: flex;
+  align-items: stretch;
+  justify-content: center;
+  padding: 24px;
+  background: rgba(0, 0, 0, 0.55);
+  box-sizing: border-box;
+}
+
+.abi-av-tree-modal[hidden] {
+  display: none;
+}
+
+.abi-av-tree-modal-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+  min-height: 0;
+  padding: 12px 16px 14px;
+  box-sizing: border-box;
+  border: 1px solid var(--st-border-color);
+  border-radius: 12px;
+  background: var(--st-background-color);
+  color: var(--st-text-color);
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.45);
+}
+
+.abi-av-tree-modal-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-weight: 600;
+}
+
+.abi-av-tree-modal-close {
+  width: 34px;
+  justify-content: center;
+}
+
+.abi-av-tree-modal-slot {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.abi-av-tree-expanded:not([hidden]) {
+  flex: 1 1 auto;
+  margin: 0;
+}
+
+.abi-av-tree-expanded .abi-av-tree-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: none;
+}
+
+.abi-av-tree-expanded .abi-av-tree-expand {
+  display: none;
+}
+
+/* Find a sample. */
+.abi-av-tree-findbox {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.abi-av-tree-find {
+  font: inherit;
+  font-size: 13px;
+  color: inherit;
+  width: 170px;
+  padding: 2px 8px;
+  background: transparent;
+  border: 1px solid var(--st-border-color);
+  border-radius: calc(var(--st-base-radius, 0.5rem) - 2px);
+}
+
+.abi-av-tree-find:focus-visible {
+  outline: 2px solid var(--st-primary-color);
+  outline-offset: -1px;
+}
+
+.abi-av-tree-found {
+  min-width: 52px;
+}
+
+.abi-av-tree-table tr.abi-av-tree-match > th {
+  background-image: linear-gradient(
+    color-mix(in srgb, #f59e0b 22%, transparent),
+    color-mix(in srgb, #f59e0b 22%, transparent)
+  );
+}
+
+.abi-av-tree-table tr.abi-av-tree-match-on > th {
+  box-shadow: inset 3px 0 0 #f59e0b;
+}
+
+/* The reference: italic, with a tag. */
+.abi-av-tree-table .abi-av-tree-ref {
+  font-style: italic;
+}
+
+.abi-av-tree-reftag {
+  font-style: normal;
+  font-weight: 500;
+  font-size: 11px;
+  padding: 0 6px;
+  border-radius: 999px;
+  vertical-align: 1px;
+  background: color-mix(in srgb, var(--st-text-color) 12%, transparent);
+}
+
+/* The Samples tab with too few samples for a tree: only the way to one. */
+.abi-av-tree-empty .abi-av-tree-head > :not(.abi-av-grouping),
+.abi-av-tree-empty .abi-av-tree-body,
+.abi-av-tree-empty .abi-av-tree-detail {
+  display: none;
+}

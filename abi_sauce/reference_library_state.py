@@ -19,6 +19,8 @@ class StoredReference:
     reference_id: str
     name: str
     reference_text: str
+    # A plasmid: reads may run across its origin (abi_sauce.circular).
+    circular: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,8 +79,13 @@ def store_reference(
     *,
     name: str,
     reference_text: str,
+    circular: bool | None = None,
 ) -> StoredReference:
-    """Store one reusable reference in session state, deduping exact duplicates."""
+    """Store one reusable reference in session state, deduping exact duplicates.
+
+    Storing a duplicate again keeps its id. ``circular`` replaces its topology;
+    None (a FASTA file, which doesn't say) keeps it, and a new one is linear.
+    """
     normalized_name = _normalized_required_text(name, field_name="name")
     normalized_reference_text = _normalized_required_text(
         reference_text,
@@ -86,17 +93,28 @@ def store_reference(
     )
     current_state = read_reference_library_state(session_state)
 
-    for stored_reference in current_state.references_by_id.values():
-        if (
-            stored_reference.name == normalized_name
+    existing = next(
+        (
+            stored_reference
+            for stored_reference in current_state.references_by_id.values()
+            if stored_reference.name == normalized_name
             and stored_reference.reference_text == normalized_reference_text
-        ):
-            return stored_reference
+        ),
+        None,
+    )
+    if existing is not None and (circular is None or existing.circular == circular):
+        return existing
+    circular = bool(circular)
 
     stored_reference = StoredReference(
-        reference_id=f"reference-{uuid4().hex[:8]}",
+        reference_id=(
+            f"reference-{uuid4().hex[:8]}"
+            if existing is None
+            else existing.reference_id
+        ),
         name=normalized_name,
         reference_text=normalized_reference_text,
+        circular=circular,
     )
     references_by_id = dict(current_state.references_by_id)
     references_by_id[stored_reference.reference_id] = stored_reference

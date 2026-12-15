@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Final, Literal, TypeAlias
 from uuid import uuid4
@@ -34,6 +34,9 @@ class AssemblyDefinition:
     source_filenames: tuple[str, ...]
     config: AssemblyConfig = AssemblyConfig()
     engine_kind: AssemblyEngineKind = "pairwise"
+    # An assembly reads on the strand of its first read (source_filenames[0]);
+    # True shows and exports the reverse complement of that.
+    reverse_complement: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -130,6 +133,7 @@ def create_assembly_definition(
     source_filenames: Iterable[str],
     config: AssemblyConfig,
     engine_kind: AssemblyEngineKind = "pairwise",
+    reverse_complement: bool = False,
 ) -> AssemblyDefinition:
     """Create and persist one new saved assembly definition."""
     current_state = read_assembly_session_state(session_state)
@@ -147,6 +151,7 @@ def create_assembly_definition(
         source_filenames=source_filenames_tuple,
         config=config,
         engine_kind=engine_kind,
+        reverse_complement=reverse_complement,
     )
     assemblies_by_id = dict(current_state.assemblies_by_id)
     assemblies_by_id[definition.assembly_id] = definition
@@ -170,8 +175,12 @@ def update_assembly_definition(
     source_filenames: Iterable[str],
     config: AssemblyConfig,
     engine_kind: AssemblyEngineKind = "pairwise",
+    reverse_complement: bool | None = None,
 ) -> AssemblyDefinition:
-    """Update and persist one existing saved assembly definition."""
+    """Update and persist one existing saved assembly definition.
+
+    ``reverse_complement`` None keeps the assembly's current orientation.
+    """
     current_state = read_assembly_session_state(session_state)
     if assembly_id not in current_state.assemblies_by_id:
         raise KeyError(assembly_id)
@@ -192,6 +201,11 @@ def update_assembly_definition(
         source_filenames=source_filenames_tuple,
         config=config,
         engine_kind=engine_kind,
+        reverse_complement=(
+            current_state.assemblies_by_id[assembly_id].reverse_complement
+            if reverse_complement is None
+            else reverse_complement
+        ),
     )
 
     assemblies_by_id = dict(current_state.assemblies_by_id)
@@ -206,6 +220,28 @@ def update_assembly_definition(
         ),
     )
     return updated_definition
+
+
+def set_assembly_reverse_complement(
+    session_state: SessionStateWriter,
+    *,
+    assembly_id: str,
+    reverse_complement: bool,
+) -> AssemblyDefinition | None:
+    """Show and export one assembly reverse-complemented, or not."""
+    current_state = read_assembly_session_state(session_state)
+    definition = current_state.assemblies_by_id.get(assembly_id)
+    if definition is None:
+        return None
+    updated = replace(definition, reverse_complement=bool(reverse_complement))
+    write_assembly_session_state(
+        session_state,
+        replace(
+            current_state,
+            assemblies_by_id={**current_state.assemblies_by_id, assembly_id: updated},
+        ),
+    )
+    return updated
 
 
 def delete_assembly_definition(

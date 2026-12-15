@@ -448,3 +448,22 @@ def test_build_chromatogram_column_view_respects_reverse_complement_display_spac
     )
     assert view.trim_boundaries.left == 1.0
     assert view.trim_boundaries.right == 3.0
+
+
+def test_build_chromatogram_column_view_reuses_a_provided_raw_view() -> None:
+    record = SequenceRecord(
+        record_id="reuse_id",
+        name="reuse",
+        description="raw view reuse",
+        sequence="ACGTAC",
+        source_format="abi",
+        qualities=[30, 31, 32, 33, 34, 35],
+        trace_data=make_trace_data(base_positions=[2, 9, 16, 23, 30, 37]),
+    )
+    trim_result = trim_sequence_record(record, TrimConfig(left_trim=1))
+
+    assert build_chromatogram_column_view(
+        record,
+        trim_result,
+        raw_view=build_chromatogram_view(record, trim_result),
+    ) == build_chromatogram_column_view(record, trim_result)

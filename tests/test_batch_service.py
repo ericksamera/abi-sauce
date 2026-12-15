@@ -385,3 +385,37 @@ def test_prepare_batch_download_propagates_serializer_errors() -> None:
             concatenate_batch=True,
             filename_stem="bad-batch",
         )
+
+
+def test_loaded_sequences_are_not_exported_or_blasted_with_the_reads() -> None:
+    parsed = make_parsed_batch()
+    reference = SequenceRecord(
+        record_id="ref",
+        name="hisX_reference",
+        description="a reference",
+        sequence="ACGTACGTAC",
+        source_format="genbank",
+    )
+    parsed = ParsedBatch(
+        uploads=parsed.uploads,
+        parsed_records={**parsed.parsed_records, "hisX_reference.gb": reference},
+        parse_errors=parsed.parse_errors,
+        signature=parsed.signature,
+    )
+    prepared_batch = apply_trim_config(parsed, TrimConfig(min_length=1))
+
+    artifact = prepare_batch_download(
+        prepared_batch,
+        export_format="fasta",
+        concatenate_batch=True,
+        filename_stem="blast-batch",
+        require_min_length=True,
+        fasta_line_width=None,
+    )
+
+    # Neither exported nor listed as left out: it isn't a read.
+    assert artifact.data == ">trace_a\nACGTAC\n>trace_b\nACGT\n"
+    assert all(
+        filename != "hisX_reference.gb"
+        for filename, _reasons in artifact.ineligible_reasons
+    )

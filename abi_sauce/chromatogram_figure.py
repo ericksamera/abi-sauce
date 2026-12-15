@@ -14,6 +14,7 @@ from abi_sauce.chromatogram import (
     ChromatogramQualitySegment,
     ChromatogramView,
 )
+from abi_sauce.plotly_payload import trace_dict
 
 _DEFAULT_INITIAL_VISIBLE_BASES: Final[int] = 50
 _DEFAULT_INITIAL_BASE_PADDING_MULTIPLIER: Final[float] = 1.0
@@ -123,7 +124,8 @@ def build_chromatogram_figure(
 
     if called_peak_positions:
         figure.add_trace(
-            go.Scattergl(
+            trace_dict(
+                "scattergl",
                 x=called_peak_positions,
                 y=called_peak_heights,
                 mode="markers",
@@ -141,7 +143,8 @@ def build_chromatogram_figure(
         )
 
     figure.add_trace(
-        go.Scattergl(
+        trace_dict(
+            "scattergl",
             x=[base_call.position for base_call in view.base_calls],
             y=[base_label_y] * len(view.base_calls),
             text=[base_call.base for base_call in view.base_calls],
@@ -159,7 +162,8 @@ def build_chromatogram_figure(
 
     if view.has_quality_overlay:
         figure.add_trace(
-            go.Bar(
+            trace_dict(
+                "bar",
                 x=[segment.center for segment in view.quality_segments],
                 y=[segment.quality for segment in view.quality_segments],
                 width=[segment.width for segment in view.quality_segments],
@@ -286,7 +290,8 @@ def build_chromatogram_column_figure(
     peak_columns = [column for column in view.columns if column.peak_height is not None]
     if peak_columns:
         figure.add_trace(
-            go.Scattergl(
+            trace_dict(
+                "scattergl",
                 x=[column.cell_center for column in peak_columns],
                 y=[column.peak_height for column in peak_columns],
                 mode="markers",
@@ -314,7 +319,8 @@ def build_chromatogram_column_figure(
         )
 
     figure.add_trace(
-        go.Scattergl(
+        trace_dict(
+            "scattergl",
             x=[column.cell_center for column in view.columns],
             y=[base_label_y] * len(view.columns),
             text=[column.base for column in view.columns],
@@ -340,7 +346,8 @@ def build_chromatogram_column_figure(
     quality_columns = [column for column in view.columns if column.quality is not None]
     if quality_columns:
         figure.add_trace(
-            go.Bar(
+            trace_dict(
+                "bar",
                 x=[column.cell_center for column in quality_columns],
                 y=[column.quality for column in quality_columns],
                 width=[view.cell_width] * len(quality_columns),
@@ -612,7 +619,8 @@ def _add_channel_traces(
     retained_range = view.retained_sample_range
     if retained_range is None and view.has_any_retained_samples:
         figure.add_trace(
-            go.Scattergl(
+            trace_dict(
+                "scattergl",
                 x=view.x_values,
                 y=channel.signal,
                 mode="lines",
@@ -625,7 +633,8 @@ def _add_channel_traces(
         return
 
     figure.add_trace(
-        go.Scattergl(
+        trace_dict(
+            "scattergl",
             x=view.x_values,
             y=channel.signal,
             mode="lines",
@@ -648,7 +657,8 @@ def _add_channel_traces(
         return
 
     figure.add_trace(
-        go.Scattergl(
+        trace_dict(
+            "scattergl",
             x=retained_x,
             y=retained_y,
             mode="lines",
@@ -735,7 +745,8 @@ def _add_column_channel_traces(
     )
     if any(value is not None for value in y_values):
         figure.add_trace(
-            go.Scattergl(
+            trace_dict(
+                "scattergl",
                 x=x_values,
                 y=y_values,
                 mode="lines",
@@ -764,7 +775,8 @@ def _add_column_channel_traces(
         return
 
     figure.add_trace(
-        go.Scattergl(
+        trace_dict(
+            "scattergl",
             x=retained_x_values,
             y=retained_y_values,
             mode="lines",

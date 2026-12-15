@@ -7,6 +7,7 @@ from abi_sauce.alignment_policy import (
     build_semiglobal_aligner,
     select_best_oriented_alignment,
 )
+from abi_sauce.circular import CircularFrame, align_on_circle
 from abi_sauce.models import SequenceRecord
 from abi_sauce.oriented_reads import prepare_trimmed_read
 from abi_sauce.reference_alignment_presenters import (
@@ -74,8 +75,14 @@ def align_trimmed_read_to_reference(
     strand_policy: StrandPolicy = "auto",
     aligner: Align.PairwiseAligner | None = None,
     context_window: int = 5,
+    circular: bool = False,
 ) -> AlignmentResult:
-    """Align one trimmed read against a reference and return summary + columns."""
+    """Align one trimmed read against a reference and return summary + columns.
+
+    With ``circular``, the read may run across the reference's origin: it is
+    shown on the reference rotated to start where the read does (see
+    abi_sauce.circular), with positions in the reference's own numbering.
+    """
     normalized_reference_name, reference_sequence = normalize_reference(reference_text)
     resolved_reference_name = (
         normalized_reference_name if reference_name is None else reference_name
@@ -90,13 +97,27 @@ def align_trimmed_read_to_reference(
 
     resolved_aligner = build_aligner() if aligner is None else aligner
     allowed_strands = alignment_strands_for_policy(strand_policy)
-    best_query_alignment = select_best_oriented_alignment(
-        target_sequence=reference_sequence,
-        display_query_sequence=prepared_query_read.display_sequence,
-        display_query_qualities=prepared_query_read.display_qualities,
-        aligner=resolved_aligner,
-        allowed_strands=allowed_strands,
-    )
+    frame: CircularFrame | None = None
+    if circular:
+        frame, reference_sequence, (best_query_alignment,) = align_on_circle(
+            reference_sequence=reference_sequence,
+            queries=[
+                (
+                    prepared_query_read.display_sequence,
+                    prepared_query_read.display_qualities,
+                )
+            ],
+            aligner=resolved_aligner,
+            allowed_strands=allowed_strands,
+        )
+    else:
+        best_query_alignment = select_best_oriented_alignment(
+            target_sequence=reference_sequence,
+            display_query_sequence=prepared_query_read.display_sequence,
+            display_query_qualities=prepared_query_read.display_qualities,
+            aligner=resolved_aligner,
+            allowed_strands=allowed_strands,
+        )
 
     if best_query_alignment is None:
         raise ValueError("No alignment could be generated.")
@@ -124,6 +145,7 @@ def align_trimmed_read_to_reference(
         oriented_query_qualities=best_query_alignment.qualities,
         strand=best_query_alignment.strand,
         context_window=context_window,
+        frame=frame,
     )
 
     aligned_columns = matches + mismatches + insertions + deletions
@@ -147,6 +169,9 @@ def align_trimmed_read_to_reference(
         aligned_query=aligned_query,
         events=tuple(events),
         columns=tuple(columns),
+        circular=frame is not None,
+        origin_offset=0 if frame is None else frame.offset,
+        split=frame is not None and bool(frame.split),
     )
 
 
@@ -160,6 +185,7 @@ def _extract_alignment_details(
     oriented_query_qualities: list[int] | None,
     strand: ChosenStrand,
     context_window: int,
+    frame: CircularFrame | None = None,
 ) -> tuple[
     str,
     str,
@@ -175,8 +201,20 @@ def _extract_alignment_details(
     int | None,
     int | None,
 ]:
-    target_indices = alignment.indices[0]
-    query_indices = alignment.indices[1]
+    def ref_pos_of(target_index: int) -> int | None:
+        """The 1-based reference position, in the reference's own numbering."""
+        if target_index < 0:
+            return None
+        return target_index + 1 if frame is None else frame.position(target_index)
+
+    target_indices = [int(value) for value in alignment.indices[0]]
+    query_indices = [int(value) for value in alignment.indices[1]]
+    # Nearest non-gap neighbours per column, precomputed in O(n). Scanning per gap
+    # column was O(n^2) across long terminal overhangs.
+    previous_target_indices, next_target_indices = _nearest_non_gap_indices(
+        target_indices
+    )
+    previous_query_indices, next_query_indices = _nearest_non_gap_indices(query_indices)
 
     aligned_reference_chars: list[str] = []
     aligned_query_chars: list[str] = []
@@ -245,8 +283,9 @@ def _extract_alignment_details(
         )
         flank_q_left, flank_q_right = _flanking_qualities_for_column(
             oriented_query_qualities,
-            query_indices,
-            column_index=column_index - 1,
+            current_index=resolved_query_index,
+            previous_index=previous_query_indices[column_index - 1],
+            next_index=next_query_indices[column_index - 1],
         )
         trace_x = trace_position_for_oriented_query_index(
             raw_record=raw_record,
@@ -258,12 +297,20 @@ def _extract_alignment_details(
         )
         context_ref = _context_window(
             reference_sequence,
-            _context_index_for_column(target_indices, column_index - 1),
+            _context_index_for_column(
+                current_index=resolved_target_index,
+                previous_index=previous_target_indices[column_index - 1],
+                next_index=next_target_indices[column_index - 1],
+            ),
             window=context_window,
         )
         context_query = _context_window(
             oriented_query_sequence,
-            _context_index_for_column(query_indices, column_index - 1),
+            _context_index_for_column(
+                current_index=resolved_query_index,
+                previous_index=previous_query_indices[column_index - 1],
+                next_index=next_query_indices[column_index - 1],
+            ),
             window=context_window,
         )
 
@@ -279,9 +326,7 @@ def _extract_alignment_details(
                 query_index=(
                     None if resolved_query_index < 0 else resolved_query_index
                 ),
-                ref_pos=(
-                    None if resolved_target_index < 0 else resolved_target_index + 1
-                ),
+                ref_pos=ref_pos_of(resolved_target_index),
                 query_pos=(
                     None if resolved_query_index < 0 else resolved_query_index + 1
                 ),
@@ -292,9 +337,7 @@ def _extract_alignment_details(
         )
         events.append(
             AlignmentEvent(
-                ref_pos=(
-                    None if resolved_target_index < 0 else resolved_target_index + 1
-                ),
+                ref_pos=ref_pos_of(resolved_target_index),
                 query_pos=(
                     None if resolved_query_index < 0 else resolved_query_index + 1
                 ),
@@ -311,8 +354,12 @@ def _extract_alignment_details(
             )
         )
 
-    reference_start = None if not reference_positions else reference_positions[0] + 1
-    reference_end = None if not reference_positions else reference_positions[-1] + 1
+    reference_start = (
+        None if not reference_positions else ref_pos_of(reference_positions[0])
+    )
+    reference_end = (
+        None if not reference_positions else ref_pos_of(reference_positions[-1])
+    )
     query_start = None if not query_positions else query_positions[0] + 1
     query_end = None if not query_positions else query_positions[-1] + 1
 
@@ -333,16 +380,37 @@ def _extract_alignment_details(
     )
 
 
+def _nearest_non_gap_indices(
+    indices: list[int],
+) -> tuple[list[int | None], list[int | None]]:
+    """Return, per column, the nearest non-gap index strictly before and after it."""
+    previous_indices: list[int | None] = []
+    last_seen: int | None = None
+    for value in indices:
+        previous_indices.append(last_seen)
+        if value >= 0:
+            last_seen = value
+
+    next_indices: list[int | None] = [None] * len(indices)
+    next_seen: int | None = None
+    for position in range(len(indices) - 1, -1, -1):
+        next_indices[position] = next_seen
+        if indices[position] >= 0:
+            next_seen = indices[position]
+
+    return previous_indices, next_indices
+
+
 def _flanking_qualities_for_column(
     qualities: list[int] | None,
-    indices,
     *,
-    column_index: int,
+    current_index: int,
+    previous_index: int | None,
+    next_index: int | None,
 ) -> tuple[int | None, int | None]:
     if qualities is None:
         return (None, None)
 
-    current_index = int(indices[column_index])
     if current_index >= 0:
         left = qualities[current_index - 1] if current_index - 1 >= 0 else None
         right = (
@@ -353,41 +421,23 @@ def _flanking_qualities_for_column(
             None if right is None else int(right),
         )
 
-    previous_index = None
-    for scan_index in range(column_index - 1, -1, -1):
-        value = int(indices[scan_index])
-        if value >= 0:
-            previous_index = value
-            break
-
-    next_index = None
-    for scan_index in range(column_index + 1, len(indices)):
-        value = int(indices[scan_index])
-        if value >= 0:
-            next_index = value
-            break
-
     left = None if previous_index is None else int(qualities[previous_index])
     right = None if next_index is None else int(qualities[next_index])
     return (left, right)
 
 
-def _context_index_for_column(indices, column_index: int) -> int | None:
-    current_index = int(indices[column_index])
+def _context_index_for_column(
+    *,
+    current_index: int,
+    previous_index: int | None,
+    next_index: int | None,
+) -> int | None:
+    """Return the column's own index, else the next non-gap, else the previous."""
     if current_index >= 0:
         return current_index
-
-    for scan_index in range(column_index + 1, len(indices)):
-        value = int(indices[scan_index])
-        if value >= 0:
-            return value
-
-    for scan_index in range(column_index - 1, -1, -1):
-        value = int(indices[scan_index])
-        if value >= 0:
-            return value
-
-    return None
+    if next_index is not None:
+        return next_index
+    return previous_index
 
 
 def _context_window(sequence: str, index: int | None, *, window: int) -> str:

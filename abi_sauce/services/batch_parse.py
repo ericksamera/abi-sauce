@@ -1,13 +1,20 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, replace
 import hashlib
 from typing import Protocol
 
-from abi_sauce.exceptions import AbiParseError
+from abi_sauce.exceptions import ParseError
 from abi_sauce.models import SequenceRecord, SequenceUpload
 from abi_sauce.parsers.abi import parse_ab1_upload
+from abi_sauce.parsers.sequence_files import (
+    SEQUENCE_FILE_SUFFIXES,
+    parse_sequence_upload,
+)
+
+ParsedUpload = SequenceRecord | Sequence[SequenceRecord]
+TRACE_FILE_SUFFIXES: tuple[str, ...] = ("ab1", "abi")
 
 BatchSignature = tuple[tuple[str, int, str], ...]
 
@@ -61,12 +68,42 @@ def _content_digest(content: bytes) -> str:
     return hashlib.blake2b(content, digest_size=16).hexdigest()
 
 
+def parse_upload_by_suffix(upload: SequenceUpload) -> ParsedUpload:
+    """Parse one upload as an ABI trace or as a FASTA/GenBank sequence file."""
+    if upload.suffix in SEQUENCE_FILE_SUFFIXES:
+        return parse_sequence_upload(upload)
+    return parse_ab1_upload(upload)
+
+
+def record_keys_for_upload(
+    upload: SequenceUpload,
+    records: Sequence[SequenceRecord],
+) -> list[str]:
+    """Return one unique batch key per record parsed from ``upload``.
+
+    A file with one record is keyed by its filename; a multi-record file by
+    ``"<filename> › <record name>"``.
+    """
+    if len(records) == 1:
+        return [upload.filename]
+    keys: list[str] = []
+    for record in records:
+        base_key = f"{upload.filename} › {record.name}"
+        key = base_key
+        suffix = 2
+        while key in keys:
+            key = f"{base_key} ({suffix})"
+            suffix += 1
+        keys.append(key)
+    return keys
+
+
 def parse_uploaded_batch(
     uploaded_files: Iterable[UploadedFileLike],
     *,
-    parse_upload: Callable[[SequenceUpload], SequenceRecord] = parse_ab1_upload,
+    parse_upload: Callable[[SequenceUpload], ParsedUpload] = parse_upload_by_suffix,
 ) -> ParsedBatch:
-    """Normalize and parse one batch of uploaded ABI files."""
+    """Normalize and parse one batch of uploaded trace and sequence files."""
     return parse_uploads(
         normalize_uploaded_files(uploaded_files),
         parse_upload=parse_upload,
@@ -76,7 +113,7 @@ def parse_uploaded_batch(
 def parse_uploads(
     uploads: Iterable[SequenceUpload],
     *,
-    parse_upload: Callable[[SequenceUpload], SequenceRecord] = parse_ab1_upload,
+    parse_upload: Callable[[SequenceUpload], ParsedUpload] = parse_upload_by_suffix,
 ) -> ParsedBatch:
     """Parse normalized uploads into records plus parse failures."""
     uploads_tuple = tuple(uploads)
@@ -85,9 +122,17 @@ def parse_uploads(
 
     for upload in uploads_tuple:
         try:
-            parsed_records[upload.filename] = parse_upload(upload)
-        except AbiParseError as exc:
+            parsed = parse_upload(upload)
+        except ParseError as exc:
             parse_errors[upload.filename] = str(exc)
+            continue
+        records = [parsed] if isinstance(parsed, SequenceRecord) else list(parsed)
+        for key, record in zip(
+            record_keys_for_upload(upload, records),
+            records,
+            strict=True,
+        ):
+            parsed_records[key] = record
 
     return ParsedBatch(
         uploads=uploads_tuple,
@@ -120,9 +165,12 @@ __all__ = [
     "BatchSignature",
     "ParsedBatch",
     "UploadedFileLike",
+    "TRACE_FILE_SUFFIXES",
     "build_batch_signature",
     "normalize_uploaded_files",
+    "parse_upload_by_suffix",
     "parse_uploaded_batch",
     "parse_uploads",
+    "record_keys_for_upload",
     "replace_parsed_batch_record",
 ]

@@ -3,7 +3,8 @@ import streamlit as st
 from plotly.subplots import make_subplots
 
 from abi_sauce.demo_batch import can_load_demo_sample, load_demo_sample
-from abi_sauce.models import SequenceRecord
+from abi_sauce.models import SequenceRecord, is_sequence_only
+from abi_sauce.sequence_viewer import SOURCE_FORMAT_LABELS
 from abi_sauce.streamlit_cache import prepare_batch_for_trim_state
 from abi_sauce.upload_state import get_active_parsed_batch
 from abi_sauce.viewer_state import get_batch_trim_state
@@ -45,6 +46,24 @@ def _build_record_rows(
             "crl_score": _annotation_number(record, "crl_score"),
         }
         for filename, record in parsed_records.items()
+    ]
+
+
+def _build_sequence_rows(
+    sequence_records: dict[str, SequenceRecord],
+) -> list[dict[str, object]]:
+    return [
+        {
+            "filename": filename,
+            "name": record.name,
+            "format": SOURCE_FORMAT_LABELS.get(
+                record.source_format, record.source_format
+            ),
+            "length": len(record.sequence),
+            "topology": record.topology or "linear",
+            "features": len(record.features),
+        }
+        for filename, record in sequence_records.items()
     ]
 
 
@@ -128,7 +147,7 @@ def _build_qc_distribution_figure(record_rows: list[dict[str, object]]) -> go.Fi
                 marker={"size": 5},
                 customdata=sample_labels,
                 hovertemplate=(
-                    "sample=%{customdata}<br>" f"{label}=%{{x}}" "<extra></extra>"
+                    f"sample=%{{customdata}}<br>{label}=%{{x}}<extra></extra>"
                 ),
             ),
             row=1,
@@ -208,7 +227,7 @@ def _build_length_distribution_figure(
                 nbinsx=nbins,
                 opacity=0.7,
                 hovertemplate=(
-                    f"state={label}<br>" "length=%{x}<br>" "count=%{y}<extra></extra>"
+                    f"state={label}<br>length=%{{x}}<br>count=%{{y}}<extra></extra>"
                 ),
             ),
             row=2,
@@ -237,23 +256,32 @@ def _build_length_distribution_figure(
 st.set_page_config(page_title="ABI Sauce", layout="wide")
 st.title("ABI Sauce")
 st.caption(
-    "Load a shared batch once, inspect one sample in the Sample Viewer, and make batch-wide changes in the Batch Viewer."
+    "Load a shared batch once, inspect one trace or sequence at a time in the Sequence Viewer, and align or assemble reads on the other pages."
 )
 
 parsed_batch = get_active_parsed_batch(st.session_state)
 if parsed_batch is None:
     st.info(
-        "Use the sidebar to load one or more ABI trace files into the current workspace."
+        "Use + on the left to add ABI trace files (.ab1) and FASTA, GenBank or ApE "
+        "sequences into the current workspace."
     )
     st.subheader("Suggested workflow")
     st.markdown(
         "\n".join(
             [
-                "1. Load ABI trace files from the sidebar.",
-                "2. Open **Sample Viewer** to inspect one selected sample and its chromatogram.",
-                "3. Open **Batch Viewer** to apply batch-wide trim settings and export processed records.",
+                "1. Add ABI trace files with + on the left.",
+                "2. Open **Sequence Viewer** to check and trim one trace at a time.",
+                "3. Open **Alignments** or **Assembly** to line reads up against a reference or each other.",
             ]
         )
+    )
+    st.markdown(
+        "Only have a sequence? FASTA, GenBank and ApE files open in the "
+        "**Sequence Viewer** too, with their features and annotated sequence."
+    )
+    st.caption(
+        "The Sequence Viewer, Alignments and Assembly pages appear at the top "
+        "once files are loaded."
     )
 
     demo_available = can_load_demo_sample()
@@ -275,12 +303,24 @@ prepared_batch = prepare_batch_for_trim_state(
 )
 
 
+# Reads (traces) and plain sequences are summarised separately: trimming, length
+# distributions and ABI QC scores only make sense for reads.
+read_records = {
+    filename: record
+    for filename, record in parsed_batch.parsed_records.items()
+    if not is_sequence_only(record)
+}
+sequence_records = {
+    filename: record
+    for filename, record in parsed_batch.parsed_records.items()
+    if is_sequence_only(record)
+}
+
 uploaded_count = len(parsed_batch.uploads)
-parsed_count = len(parsed_batch.parsed_records)
 failed_count = len(parsed_batch.parse_errors)
-record_rows = _build_record_rows(parsed_batch.parsed_records)
+record_rows = _build_record_rows(read_records)
 length_rows = _build_length_rows(
-    parsed_batch.parsed_records,
+    read_records,
     {
         filename: trim_result.trimmed_length
         for filename, trim_result in prepared_batch.trim_results.items()
@@ -288,12 +328,14 @@ length_rows = _build_length_rows(
 )
 qc_rows_present = any(_metric_values(record_rows, key) for key, _ in _QC_METRICS)
 
-metric_col_1, metric_col_2, metric_col_3 = st.columns(3)
+metric_col_1, metric_col_2, metric_col_3, metric_col_4 = st.columns(4)
 with metric_col_1:
     st.metric("Uploaded files", uploaded_count)
 with metric_col_2:
-    st.metric("Parsed records", parsed_count)
+    st.metric("Reads", len(read_records))
 with metric_col_3:
+    st.metric("Sequences", len(sequence_records))
+with metric_col_4:
     st.metric("Parse failures", failed_count)
 
 if length_rows:
@@ -307,7 +349,7 @@ if length_rows:
         config={"scrollZoom": False, "displayModeBar": False},
     )
 
-if parsed_batch.parsed_records and qc_rows_present:
+if read_records and qc_rows_present:
     st.subheader("ABI QC score distributions")
     st.caption(
         "Each panel uses a top marginal boxplot over a histogram so you can see both spread and shape for the currently loaded samples. Missing ABI QC values are excluded metric-by-metric."
@@ -318,8 +360,8 @@ if parsed_batch.parsed_records and qc_rows_present:
         config={"scrollZoom": False, "displayModeBar": False},
     )
 
-if parsed_batch.parsed_records:
-    st.subheader("Parsed records")
+if read_records:
+    st.subheader("Reads")
     st.dataframe(
         record_rows,
         hide_index=True,
@@ -339,6 +381,32 @@ if parsed_batch.parsed_records:
                 format="%.0f",
             ),
         },
+    )
+
+if sequence_records:
+    st.subheader("Sequences")
+    st.caption(
+        "FASTA, GenBank and ApE files have no trace, so they are not trimmed. "
+        "They open in the Sequence Viewer and are offered as references on the "
+        "Alignments page."
+    )
+    st.dataframe(
+        _build_sequence_rows(sequence_records),
+        hide_index=True,
+        width="stretch",
+        column_config={
+            "filename": st.column_config.TextColumn("File"),
+            "name": st.column_config.TextColumn("Name"),
+            "format": st.column_config.TextColumn("Format"),
+            "length": st.column_config.NumberColumn("Length (bp)", format="%d"),
+            "topology": st.column_config.TextColumn("Topology"),
+            "features": st.column_config.NumberColumn("Features", format="%d"),
+        },
+    )
+    st.page_link(
+        "pages/01_sequence_viewer.py",
+        label="Open in the Sequence Viewer",
+        icon=":material/genetics:",
     )
 
 if parsed_batch.parse_errors:

@@ -175,14 +175,20 @@ def build_chromatogram_column_view(
     *,
     cell_width: float = 1.0,
     samples_per_base: int = 16,
+    raw_view: ChromatogramView | None = None,
 ) -> ChromatogramColumnView:
-    """Project one chromatogram onto a fixed-width base-column grid."""
+    """Project one chromatogram onto a fixed-width base-column grid.
+
+    Pass ``raw_view`` (``build_chromatogram_view(record, trim_result)``) when it is
+    already built, to avoid building it twice.
+    """
     if cell_width <= 0:
         raise ValueError("cell_width must be > 0")
     if samples_per_base < 2:
         raise ValueError("samples_per_base must be >= 2")
 
-    raw_view = build_chromatogram_view(record, trim_result)
+    if raw_view is None:
+        raw_view = build_chromatogram_view(record, trim_result)
     if not raw_view.is_renderable:
         return ChromatogramColumnView(
             is_renderable=False,
@@ -352,6 +358,16 @@ def reverse_complement_chromatogram_view(
 ) -> ChromatogramView:
     """Return a reverse-complemented chromatogram view."""
     return orient_chromatogram_view(view, "reverse_complement")
+
+
+def trace_channel_bases(trace_data: TraceData) -> dict[str, str]:
+    """Return ``{data key: base}`` for the non-empty trace channels, in file order."""
+    channel_order = _normalize_channel_order(trace_data.channel_order)
+    return {
+        data_key: base
+        for data_key, base in zip(_TRACE_CHANNEL_KEYS, channel_order, strict=True)
+        if trace_data.channels.get(data_key)
+    }
 
 
 def _build_channels(trace_data: TraceData) -> tuple[ChromatogramChannel, ...]:

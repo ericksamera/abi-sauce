@@ -6,22 +6,17 @@ from urllib.parse import quote
 import streamlit as st
 
 from abi_sauce.batch_download_ui import render_batch_download_controls
+from abi_sauce.models import is_sequence_only
 from abi_sauce.streamlit_cache import prepare_batch_for_trim_state
 from abi_sauce.viewer_state import get_batch_trim_state
 from abi_sauce.services.batch_export import prepare_batch_download
-from abi_sauce.services.batch_parse import (
-    UploadedFileLike,
-    build_batch_signature,
-    normalize_uploaded_files,
-    parse_uploads,
-)
+from abi_sauce.parsers.sequence_files import SEQUENCE_FILE_SUFFIXES
+from abi_sauce.services.batch_parse import TRACE_FILE_SUFFIXES, UploadedFileLike
+from abi_sauce.upload_notices import queue_upload_notices, show_upload_notices
 from abi_sauce.upload_state import (
+    add_uploaded_files_to_active_batch,
     clear_active_batch,
-    get_active_batch_signature,
     get_active_parsed_batch,
-    get_active_uploads,
-    merge_uploads,
-    set_active_parsed_batch,
 )
 from abi_sauce.viewer_state import clear_viewer_session_state
 from abi_sauce.assembly_state import clear_assembly_session_state
@@ -30,7 +25,6 @@ from abi_sauce.reference_library_state import clear_reference_library_state
 
 _UPLOADER_NONCE_SESSION_KEY = "abi_sauce.uploader_nonce"
 _UPLOADER_KEY_PREFIX = "abi_sauce.active_batch_uploads"
-_SIDEBAR_DOWNLOAD_POPOVER_KEY = "abi_sauce.sidebar.download_popover"
 
 
 st.set_page_config(page_title="ABI Sauce", layout="wide")
@@ -100,32 +94,24 @@ def _restart_session_dialog() -> None:
 
 
 def _activate_uploaded_files(uploaded_files: Sequence[UploadedFileLike]) -> None:
-    uploads = merge_uploads(
-        get_active_uploads(st.session_state),
-        normalize_uploaded_files(uploaded_files),
-    )
-    next_signature = build_batch_signature(uploads)
-    if next_signature == get_active_batch_signature(st.session_state):
-        _bump_uploader_nonce()
-        return
-
-    with st.spinner("Parsing uploaded ABI files..."):
-        set_active_parsed_batch(st.session_state, parse_uploads(uploads))
+    with st.spinner("Reading uploaded files..."):
+        outcome = add_uploaded_files_to_active_batch(st.session_state, uploaded_files)
+    queue_upload_notices(st.session_state, outcome)
     _bump_uploader_nonce()
 
 
 @st.dialog(
-    "Load ABI trace files",
+    "Load trace and sequence files",
     width="small",
     on_dismiss="rerun",
 )
 def _upload_batch_dialog() -> None:
     st.caption(
-        "Load ABI trace files into the shared session batch. New filenames are appended; reloading the same filename replaces that entry."
+        "Load ABI traces (.ab1) and reference sequences (FASTA, GenBank or ApE) into the shared session batch. New filenames are appended; reloading the same filename replaces that entry."
     )
     uploaded_files = st.file_uploader(
-        "Choose one or more ABI trace files",
-        type=["ab1", "abi"],
+        "Choose trace or sequence files",
+        type=[*TRACE_FILE_SUFFIXES, *SEQUENCE_FILE_SUFFIXES],
         accept_multiple_files=True,
         key=_active_uploader_key(),
     )
@@ -154,7 +140,7 @@ def _upload_batch_dialog() -> None:
 
     if load_clicked:
         if not uploaded_files:
-            st.warning("Choose one or more .ab1 files to load.")
+            st.warning("Choose one or more files to load.")
             return
         _activate_uploaded_files(uploaded_files)
         st.rerun()
@@ -197,40 +183,53 @@ def _build_blast_url() -> str | None:
     )
 
 
-def _render_sidebar_download_popover() -> None:
+@st.dialog("Export reads", width="small")
+def _export_dialog() -> None:
     prepared_batch = _prepare_active_batch()
     if prepared_batch is None:
+        st.caption("Nothing to export yet.")
         return
-
-    with st.popover(
-        "Export Sequences",
-        key=_SIDEBAR_DOWNLOAD_POPOVER_KEY,
-        width="stretch",
-        icon=":material/download:",
-    ):
-        render_batch_download_controls(
-            prepared_batch=prepared_batch,
-            key_prefix="abi_sauce.sidebar_download",
-            default_filename_stem="abi-sauce-trim",
-            button_label="Export Sequences",
-            compact=True,
+    sequences = sum(
+        is_sequence_only(record) for record in prepared_batch.parsed_records.values()
+    )
+    if sequences:
+        st.caption(
+            f"The trimmed reads. The {sequences:,} loaded "
+            f"sequence{'' if sequences == 1 else 's'} (references, plasmids) "
+            "download from the Sequence Viewer."
         )
+    render_batch_download_controls(
+        prepared_batch=prepared_batch,
+        key_prefix="abi_sauce.sidebar_download",
+        default_filename_stem="abi-sauce-trim",
+        button_label="Export reads",
+        compact=True,
+    )
 
 
 active_parsed_batch = get_active_parsed_batch(st.session_state)
 
+has_loaded_files = active_parsed_batch is not None and bool(
+    active_parsed_batch.parsed_records
+)
 pages = [
     st.Page("pages/00_home.py", title="Home", icon=":material/home:"),
+    # One viewer for traces and plain sequences. Its tab shows once files are
+    # loaded. Until then it stays registered but hidden, so a reload or a saved
+    # link to it opens its own file picker instead of "Page not found".
+    st.Page(
+        "pages/01_sequence_viewer.py",
+        title="Sequence Viewer",
+        icon=":material/genetics:",
+        visibility="visible" if has_loaded_files else "hidden",
+    ),
 ]
 
-if active_parsed_batch is not None and active_parsed_batch.parsed_records:
+# Alignments and Assembly need loaded files, so they are listed only then.
+# With every other page hidden, Streamlit shows no page tabs at all.
+if has_loaded_files:
     pages.extend(
         [
-            st.Page(
-                "pages/01_chromatogram_preview.py",
-                title="Sample Viewer",
-                icon=":material/biotech:",
-            ),
             st.Page(
                 "pages/04_alignments.py",
                 title="Alignments",
@@ -249,55 +248,63 @@ current_page = st.navigation(
     position="top",
 )
 
-st.sidebar.title(":apple: abi-sauce")
-st.sidebar.caption(
-    "Use the shared active batch across Home, Sample Viewer, Alignments, and Assembly."
+st.logo("🍎", size="large")
+
+# The viewers fill the window down to 12 px above its bottom (FILL_GAP in the
+# viewer's JS), so trim Streamlit's padding under the last element (160 px) to
+# match, and the sides and top with it; 8 px on the left puts the rail's icons
+# under the logo. These are Streamlit's own test ids, not a public API: check
+# this still applies after a Streamlit upgrade.
+st.html(
+    "<style>[data-testid='stMainBlockContainer']"
+    "{padding: 68px 24px 12px 8px}</style>"
 )
 
-load_button_label = "Upload Files" if active_parsed_batch is None else "Upload Files"
-with st.sidebar:
-    col_import, col_reset = st.columns([4, 1], border=False)
-
-    with col_import:
-        if st.button(load_button_label, width="stretch"):
-            _upload_batch_dialog()
-
-    with col_reset:
+rail_and_page = st.container(horizontal=True, gap="small")
+with rail_and_page:
+    # The session tools: an icon rail beside every page, with tooltips.
+    with st.container(
+        width=44, gap="xsmall", horizontal_alignment="center", key="session_rail"
+    ):
         if st.button(
             "",
-            type="primary",
+            icon=":material/add:",
+            help="Add files",
+            type="tertiary",
+            key="rail_add_files",
+        ):
+            _upload_batch_dialog()
+        # The reads' export and BLAST, on every page; an assembly's are in the
+        # Assembly page's ⋯ menu.
+        if has_loaded_files:
+            if st.button(
+                "",
+                icon=":material/download:",
+                help="Export reads",
+                type="tertiary",
+                key="rail_export",
+            ):
+                _export_dialog()
+            blast_url = _build_blast_url()
+            if blast_url is not None and len(blast_url) <= 60_000:
+                st.link_button(
+                    "",
+                    blast_url,
+                    icon=":material/travel_explore:",
+                    help="BLAST the trimmed reads",
+                    type="tertiary",
+                )
+        if st.button(
+            "",
+            type="tertiary",
             key="clear_batch",
             icon=":material/delete_sweep:",
-            width="stretch",
+            help="Clear session…",
             disabled=active_parsed_batch is None,
         ):
             _restart_session_dialog()
+    page_area = st.container()
 
-    is_assembly_page = current_page.title == "Assembly"
-    if (
-        active_parsed_batch is not None
-        and active_parsed_batch.parsed_records
-        and not is_assembly_page
-    ):
-        _render_sidebar_download_popover()
-
-        st.divider()
-
-        blast_url = _build_blast_url()
-        if blast_url is None:
-            st.caption(
-                "No trimmed sequences meeting the minimum-length requirement are available for BLAST."
-            )
-        elif len(blast_url) > 60_000:
-            st.caption(
-                "Batch is too large for a reliable BLAST URL; export FASTA and paste/upload it in BLAST instead."
-            )
-        else:
-            st.link_button(
-                "BLAST Trimmed Sequences",
-                blast_url,
-                width="stretch",
-                icon=":material/rocket_launch:",
-            )
-
-current_page.run()
+with page_area:
+    show_upload_notices(st.session_state)
+    current_page.run()

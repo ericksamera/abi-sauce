@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 
-from abi_sauce.models import SequenceOrientation, SequenceRecord
+from abi_sauce.models import SequenceFeature, SequenceOrientation, SequenceRecord
 from abi_sauce.trimming import TrimConfig
 
 _IUPAC_COMPLEMENT_TRANSLATION = str.maketrans(
@@ -90,13 +90,36 @@ def raw_trim_config_from_display(
     )
 
 
+def reverse_complement_feature(
+    feature: SequenceFeature, sequence_length: int
+) -> SequenceFeature:
+    """Return a feature placed on the reverse complement of its sequence.
+
+    Each part is mirrored and the strand flips; a feature with no direction
+    keeps none. The parts stay in biological order.
+    """
+    return replace(
+        feature,
+        strand=-feature.strand,
+        parts=tuple(
+            (sequence_length - end, sequence_length - start)
+            for start, end in feature.parts
+        ),
+    )
+
+
 def materialize_oriented_record(record: SequenceRecord) -> SequenceRecord:
-    """Return a sequence record with orientation applied to sequence/qualities."""
+    """Return a sequence record with orientation applied to its sequence,
+    qualities and features."""
     if record.orientation == "forward":
         return record
 
+    length = len(record.sequence)
     return replace(
         record,
         sequence=orient_sequence(record.sequence, record.orientation),
         qualities=orient_qualities(record.qualities, record.orientation),
+        features=tuple(
+            reverse_complement_feature(feature, length) for feature in record.features
+        ),
     )

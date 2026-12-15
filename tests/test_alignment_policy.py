@@ -50,3 +50,37 @@ def test_alignment_overlap_metrics_reports_overlap_and_identity() -> None:
 
     assert overlap_length == 6
     assert percent_identity == (5 / 6) * 100.0
+
+
+def test_select_best_oriented_alignment_keeps_forward_on_equal_scores() -> None:
+    aligner = build_semiglobal_aligner()
+    # ACGT is its own reverse complement, so both strands score identically.
+    result = select_best_oriented_alignment(
+        target_sequence="TTACGTTT",
+        display_query_sequence="ACGT",
+        display_query_qualities=None,
+        aligner=aligner,
+    )
+
+    assert result is not None
+    assert result.strand == "forward"
+
+
+def test_select_best_oriented_alignment_returns_first_optimal_alignment() -> None:
+    aligner = build_semiglobal_aligner()
+    target_sequence = "GGGAAAACCCTTTTGGGAAAACCC"
+    query_sequence = "GGGTTTTCCCTTTT"
+
+    result = select_best_oriented_alignment(
+        target_sequence=target_sequence,
+        display_query_sequence=query_sequence,
+        display_query_qualities=[30] * len(query_sequence),
+        aligner=aligner,
+        allowed_strands=("reverse_complement", "forward"),
+    )
+
+    assert result is not None
+    expected = aligner.align(target_sequence, result.sequence)[0]
+    assert result.score == aligner.score(target_sequence, result.sequence)
+    assert result.score == float(expected.score)
+    assert str(result.alignment) == str(expected)

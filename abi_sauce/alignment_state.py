@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Final, Literal, TypeAlias
 from uuid import uuid4
@@ -10,7 +10,9 @@ from abi_sauce.assembly_types import AssemblyConfig
 from abi_sauce.reference_alignment_types import StrandPolicy
 from abi_sauce.services.batch_parse import BatchSignature
 
-AlignmentEngineKind = Literal["pairwise", "reference_single", "reference_multi"]
+# "msa": three reads or more with no reference, aligned with each other
+# (abi_sauce.msa).
+AlignmentEngineKind = Literal["pairwise", "msa", "reference_single", "reference_multi"]
 
 SessionStateReader: TypeAlias = Any
 SessionStateWriter: TypeAlias = Any
@@ -34,6 +36,11 @@ class AlignmentDefinition:
     reference_name: str | None = None
     reference_text: str | None = None
     strand_policy: StrandPolicy = "auto"
+    # A plasmid: reads may run across the reference's origin (abi_sauce.circular).
+    reference_circular: bool = False
+    # Reads that share a sample name are one sample (Alleles by sample, the
+    # Samples tab); False makes each read its own.
+    group_by_name: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,6 +129,8 @@ def create_alignment_definition(
     reference_name: str | None = None,
     reference_text: str | None = None,
     strand_policy: StrandPolicy = "auto",
+    reference_circular: bool = False,
+    group_by_name: bool = True,
 ) -> AlignmentDefinition:
     """Create and persist one new saved alignment definition."""
     current_state = read_alignment_session_state(session_state)
@@ -144,6 +153,9 @@ def create_alignment_definition(
         reference_name=_normalized_optional_text(reference_name),
         reference_text=_normalized_optional_text(reference_text),
         strand_policy=strand_policy,
+        reference_circular=bool(reference_circular)
+        and _normalized_optional_text(reference_text) is not None,
+        group_by_name=bool(group_by_name),
     )
     alignments_by_id = dict(current_state.alignments_by_id)
     alignments_by_id[definition.alignment_id] = definition
@@ -169,8 +181,13 @@ def update_alignment_definition(
     reference_name: str | None = None,
     reference_text: str | None = None,
     strand_policy: StrandPolicy = "auto",
+    reference_circular: bool = False,
+    group_by_name: bool | None = None,
 ) -> AlignmentDefinition:
-    """Update and persist one existing saved alignment definition."""
+    """Update and persist one existing saved alignment definition.
+
+    ``group_by_name`` None keeps the alignment's setting.
+    """
     current_state = read_alignment_session_state(session_state)
     if alignment_id not in current_state.alignments_by_id:
         raise KeyError(alignment_id)
@@ -196,6 +213,13 @@ def update_alignment_definition(
         reference_name=_normalized_optional_text(reference_name),
         reference_text=_normalized_optional_text(reference_text),
         strand_policy=strand_policy,
+        reference_circular=bool(reference_circular)
+        and _normalized_optional_text(reference_text) is not None,
+        group_by_name=(
+            current_state.alignments_by_id[alignment_id].group_by_name
+            if group_by_name is None
+            else group_by_name
+        ),
     )
 
     alignments_by_id = dict(current_state.alignments_by_id)
@@ -209,6 +233,31 @@ def update_alignment_definition(
         ),
     )
     return updated_definition
+
+
+def set_alignment_grouping(
+    session_state: SessionStateWriter,
+    *,
+    alignment_id: str,
+    group_by_name: bool,
+) -> AlignmentDefinition | None:
+    """Whether reads that share a sample name are one sample, for one alignment."""
+    current_state = read_alignment_session_state(session_state)
+    definition = current_state.alignments_by_id.get(alignment_id)
+    if definition is None:
+        return None
+    updated = replace(definition, group_by_name=bool(group_by_name))
+    alignments_by_id = dict(current_state.alignments_by_id)
+    alignments_by_id[alignment_id] = updated
+    write_alignment_session_state(
+        session_state,
+        AlignmentSessionState(
+            batch_signature=current_state.batch_signature,
+            alignments_by_id=alignments_by_id,
+            selected_alignment_id=current_state.selected_alignment_id,
+        ),
+    )
+    return updated
 
 
 def delete_alignment_definition(
@@ -299,7 +348,7 @@ def _derived_name_from_sources(
         return "Alignment"
 
     stems = [Path(source_filename).stem for source_filename in source_filenames]
-    if engine_kind == "pairwise":
+    if engine_kind in ("pairwise", "msa"):
         if len(stems) == 1:
             return stems[0]
         if len(stems) == 2:
