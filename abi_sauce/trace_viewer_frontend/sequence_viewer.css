@@ -263,6 +263,32 @@
   background: color-mix(in srgb, var(--abi-tv-hit) 50%, transparent);
 }
 
+/* Selected bases: drawn by the viewer (sequence_viewer.js, pointAt), so the
+   browser's own text selection is off in the sequence. */
+.abi-sv-mode-viewer .abi-sv-seq {
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.abi-sv-mode-viewer .abi-sv-body {
+  cursor: text;
+}
+
+.abi-sv-sel {
+  background: color-mix(in srgb, #3b82f6 32%, transparent);
+  pointer-events: none;
+}
+
+.abi-sv-sel-first {
+  border-top-left-radius: 3px;
+  border-bottom-left-radius: 3px;
+}
+
+.abi-sv-sel-last {
+  border-top-right-radius: 3px;
+  border-bottom-right-radius: 3px;
+}
+
 .abi-sv-codon {
   height: 18px;
 }
