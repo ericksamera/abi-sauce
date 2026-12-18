@@ -14,6 +14,9 @@ from Bio.SeqRecord import SeqRecord as BioSeqRecord
 
 from abi_sauce.exceptions import SequenceFileParseError
 from abi_sauce.models import (
+    GenBankDetails,
+    GenBankReference,
+    GenBankValue,
     SequenceFeature,
     SequenceRecord,
     SequenceTopology,
@@ -280,6 +283,102 @@ def _to_sequence_record(
         ),
         topology=_coerce_topology(topology)
         or (locus.topology if locus is not None else None),
+        genbank=(
+            genbank_details(bio_record, len(sequence))
+            if file_format == "genbank"
+            else None
+        ),
+    )
+
+
+# Annotations kept in fields of their own, or written fresh on download.
+_DETAILS_SKIPPED: Final[frozenset[str]] = frozenset(
+    {"topology", "date", "references", "structured_comment"}
+)
+
+
+def _parts(location: Any, length: int) -> tuple[tuple[int, int], ...]:
+    try:
+        return tuple(
+            (max(int(part.start), 0), min(int(part.end), length))
+            for part in location.parts
+            if int(part.end) > int(part.start)
+        )
+    except (AttributeError, TypeError, ValueError):  # unknown positions
+        return ()
+
+
+def _annotation_value(value: object) -> GenBankValue | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (str, int)):
+        return value
+    if isinstance(value, (list, tuple)) and all(isinstance(v, str) for v in value):
+        return tuple(value)
+    return None
+
+
+def _references(bio_record: BioSeqRecord) -> list[Any]:
+    value: Any = bio_record.annotations.get("references")
+    return list(value) if isinstance(value, list) else []
+
+
+def genbank_details(bio_record: BioSeqRecord, length: int) -> GenBankDetails:
+    """The record-level details of a GenBank record (see ``GenBankDetails``)."""
+    annotations = tuple(
+        (key, kept)
+        for key, value in bio_record.annotations.items()
+        if key not in _DETAILS_SKIPPED
+        and (kept := _annotation_value(value)) is not None
+    )
+    references = tuple(
+        GenBankReference(
+            parts=tuple(
+                part
+                for location in (getattr(reference, "location", None) or ())
+                for part in _parts(location, length)
+            ),
+            authors=str(getattr(reference, "authors", "") or ""),
+            consrtm=str(getattr(reference, "consrtm", "") or ""),
+            title=str(getattr(reference, "title", "") or ""),
+            journal=str(getattr(reference, "journal", "") or ""),
+            medline_id=str(getattr(reference, "medline_id", "") or ""),
+            pubmed_id=str(getattr(reference, "pubmed_id", "") or ""),
+            comment=str(getattr(reference, "comment", "") or ""),
+        )
+        for reference in _references(bio_record)
+    )
+    structured: Any = bio_record.annotations.get("structured_comment") or {}
+    structured_comment = (
+        tuple(
+            (str(heading), tuple((str(k), str(v)) for k, v in fields.items()))
+            for heading, fields in structured.items()
+            if isinstance(fields, dict)
+        )
+        if isinstance(structured, dict)
+        else ()
+    )
+    source = next(
+        (feature for feature in bio_record.features if feature.type == "source"),
+        None,
+    )
+    source_qualifiers = None
+    source_parts: tuple[tuple[int, int], ...] = ()
+    if source is not None:
+        source_qualifiers = tuple(
+            (str(key), tuple(str(value) for value in values))
+            for key, values in source.qualifiers.items()
+        )
+        parts = _parts(source.location, length)
+        if parts != ((0, length),):
+            source_parts = parts
+    return GenBankDetails(
+        annotations=annotations,
+        references=references,
+        structured_comment=structured_comment,
+        dbxrefs=tuple(str(xref) for xref in bio_record.dbxrefs),
+        source_qualifiers=source_qualifiers,
+        source_parts=source_parts,
     )
 
 
@@ -427,6 +526,7 @@ def _int_qualifier(
 
 
 __all__ = [
+    "genbank_details",
     "FASTA_SUFFIXES",
     "GENBANK_SUFFIXES",
     "NO_DIRECTION_NOTE",

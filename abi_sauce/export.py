@@ -9,11 +9,11 @@ import zipfile
 
 from Bio import SeqIO
 from Bio.Seq import Seq
-from Bio.SeqFeature import CompoundLocation, SeqFeature, SimpleLocation
+from Bio.SeqFeature import CompoundLocation, Reference, SeqFeature, SimpleLocation
 from Bio.SeqRecord import SeqRecord as BioSeqRecord
 
 from abi_sauce.exceptions import ExportError
-from abi_sauce.models import SequenceFeature, SequenceRecord
+from abi_sauce.models import GenBankDetails, SequenceFeature, SequenceRecord
 from abi_sauce.orientation import materialize_oriented_record
 from abi_sauce.parsers.sequence_files import (
     NO_DIRECTION_NOTE,
@@ -59,28 +59,118 @@ def to_genbank(record: SequenceRecord, *, today: date | None = None) -> str:
     feature keeps its file qualifiers, gets ``/label`` for its name and ApE's
     colour qualifiers for its colour. A feature with no direction is written
     forward with ``/note="no direction"``, which reads back as undirected.
+
+    A record read from a GenBank file gets its record-level details back
+    (``GenBankDetails``): molecule type, division, ACCESSION and VERSION,
+    KEYWORDS, SOURCE, ORGANISM, the REFERENCE blocks, COMMENT, DBLINK and the
+    source feature. The date is the download's, as an editor's save sets it.
     """
     oriented_record = materialize_oriented_record(record)
     header = _header_for_record(oriented_record)
     locus = re.sub(r"[^A-Za-z0-9_.-]", "_", header)[:60] or "sequence"
+    details = record.genbank
+    record_id = record.record_id.strip()
     bio_record = BioSeqRecord(
         Seq(oriented_record.sequence),
-        id=locus,
+        # The file's accession.version, when it had one to keep.
+        id=(
+            record_id
+            if details is not None and record_id and not re.search(r"\s", record_id)
+            else locus
+        ),
         name=locus,
         description=" ".join(oriented_record.description.split()) or header,
     )
     when = today or datetime.now().astimezone().date()
-    bio_record.annotations = {
-        "molecule_type": "DNA",
-        "topology": oriented_record.topology or "linear",
-        "date": when.strftime("%d-%b-%Y").upper(),
-    }
-    bio_record.features = [
-        _bio_feature(feature) for feature in oriented_record.features
-    ]
+    annotations: dict[str, object] = {"molecule_type": "DNA"}
+    if details is not None:
+        annotations.update(
+            (key, list(value) if isinstance(value, tuple) else value)
+            for key, value in details.annotations
+        )
+    annotations["topology"] = oriented_record.topology or "linear"
+    annotations["date"] = when.strftime("%d-%b-%Y").upper()
+    length = len(oriented_record.sequence)
+    flipped = record.orientation != "forward"
+    features = [_bio_feature(feature) for feature in oriented_record.features]
+    if details is not None:
+        _add_genbank_details(
+            bio_record, annotations, features, details, length=length, flipped=flipped
+        )
+    # Biopython's own annotation type is narrower than what its writer reads.
+    bio_record.annotations = annotations  # type: ignore[assignment]
+    bio_record.features = features
     handle = StringIO()
     SeqIO.write(bio_record, handle, "genbank")
     return handle.getvalue()
+
+
+def _shown_parts(
+    parts: tuple[tuple[int, int], ...], *, length: int, flipped: bool
+) -> list[tuple[int, int]]:
+    """Stored ranges as written: clamped, and mirrored on a flipped record."""
+    clamped = [
+        (max(0, start), min(end, length))
+        for start, end in parts
+        if min(end, length) > max(0, start)
+    ]
+    if not flipped:
+        return clamped
+    return [(length - end, length - start) for start, end in reversed(clamped)]
+
+
+def _add_genbank_details(
+    bio_record: BioSeqRecord,
+    annotations: dict[str, object],
+    features: list[SeqFeature],
+    details: GenBankDetails,
+    *,
+    length: int,
+    flipped: bool,
+) -> None:
+    references = []
+    for kept in details.references:
+        reference = Reference()
+        reference.location = [
+            SimpleLocation(start, end)
+            for start, end in _shown_parts(kept.parts, length=length, flipped=flipped)
+        ]
+        reference.authors = kept.authors
+        reference.consrtm = kept.consrtm
+        reference.title = kept.title
+        reference.journal = kept.journal
+        reference.medline_id = kept.medline_id
+        reference.pubmed_id = kept.pubmed_id
+        reference.comment = kept.comment
+        references.append(reference)
+    if references:
+        annotations["references"] = references
+    if details.structured_comment:
+        annotations["structured_comment"] = {
+            heading: dict(fields) for heading, fields in details.structured_comment
+        }
+    bio_record.dbxrefs = list(details.dbxrefs)
+    if details.source_qualifiers is not None:
+        parts = (
+            _shown_parts(details.source_parts, length=length, flipped=flipped)
+            if details.source_parts
+            else [(0, length)]
+        ) or [(0, length)]
+        locations = [SimpleLocation(start, end, strand=1) for start, end in parts]
+        features.insert(
+            0,
+            SeqFeature(
+                (
+                    locations[0]
+                    if len(locations) == 1
+                    else CompoundLocation(locations, "join")
+                ),
+                type="source",
+                qualifiers={
+                    key: list(values) for key, values in details.source_qualifiers
+                },
+            ),
+        )
 
 
 def genbank_file_name(record_name: str) -> str:

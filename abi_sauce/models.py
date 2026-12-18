@@ -104,6 +104,51 @@ class SequenceFeature:
     qualifiers: tuple[tuple[str, str], ...] = ()
 
 
+# A GenBank annotation value as kept here: Biopython's str, int or list of str.
+GenBankValue = str | int | tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class GenBankReference:
+    """One REFERENCE block of a GenBank record.
+
+    ``parts`` are the 0-based half-open ranges after "bases", on the stored
+    (forward) sequence; empty when the block names no bases.
+    """
+
+    parts: tuple[tuple[int, int], ...] = ()
+    authors: str = ""
+    consrtm: str = ""
+    title: str = ""
+    journal: str = ""
+    medline_id: str = ""
+    pubmed_id: str = ""
+    comment: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class GenBankDetails:
+    """What a GenBank file says about the whole record, kept for its download.
+
+    The app shows none of it, but a GenBank download writes it back: the
+    molecule type and division, accessions and version, KEYWORDS, SOURCE and
+    ORGANISM with the taxonomy, the REFERENCE blocks, COMMENT and structured
+    comments, DBLINK, and the ``source`` feature's qualifiers (organism,
+    mol_type, strain, db_xref…), which is not listed among the features.
+    """
+
+    # Biopython's record annotations other than topology, date, references and
+    # the structured comment, in the file's order.
+    annotations: tuple[tuple[str, GenBankValue], ...] = ()
+    references: tuple[GenBankReference, ...] = ()
+    structured_comment: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = ()
+    dbxrefs: tuple[str, ...] = ()
+    # The source feature's qualifiers, and its ranges when it doesn't cover
+    # the whole record; None when the file has no source feature.
+    source_qualifiers: tuple[tuple[str, tuple[str, ...]], ...] | None = None
+    source_parts: tuple[tuple[int, int], ...] = ()
+
+
 @dataclass(slots=True)
 class SequenceRecord:
     """Normalized application-level sequence record."""
@@ -119,6 +164,8 @@ class SequenceRecord:
     annotations: dict[str, Any] = field(default_factory=dict)
     features: tuple[SequenceFeature, ...] = ()
     topology: SequenceTopology | None = None
+    # Record-level GenBank details, for records read from a GenBank file.
+    genbank: GenBankDetails | None = None
 
 
 def is_sequence_only(record: SequenceRecord) -> bool:
