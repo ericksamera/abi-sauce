@@ -227,16 +227,27 @@ def file_read_label(filename: str) -> str:
     return "_".join(tokens) or PurePath(filename).stem
 
 
-def sample_from_filename(filename: str) -> str:
-    """A read's sample from its file name: what comes before the primer.
+@dataclass(frozen=True, slots=True)
+class FileNameParts:
+    """A read's sample and primer, as its file name gives them."""
+
+    sample: str
+    # The primer token (``27-F``, ``T7term``, ``F``), or None when the name
+    # has none.
+    primer: str | None
+
+
+def split_filename(filename: str) -> FileNameParts:
+    """A read's sample and primer from its file name.
 
     The sample is the biological sample; what follows the primer describes
     the read (the DNA prep or PCR additive, the plate well, the run date), so
     ``TBG-MG3_27-F_Zymo_G2_20220712.ab1`` and
-    ``TBG-MG3_1492-R_with-Betaine_A2_20220714.ab1`` are both ``TBG-MG3``.
-    A plate well before the sample is dropped (``A1_EM3_F_20211013_183743.ab1``
-    is ``EM3``). With no primer token, the name without its well and run date
-    is the sample, less a direction joined to it (``EM3-F_A1`` is ``EM3``).
+    ``TBG-MG3_1492-R_with-Betaine_A2_20220714.ab1`` are both ``TBG-MG3``, read
+    with primers ``27-F`` and ``1492-R``. A plate well before the sample is
+    dropped (``A1_EM3_F_20211013_183743.ab1`` is ``EM3``, primer ``F``). With
+    no primer token, the name without its well and run date is the sample,
+    less a direction joined to it (``EM3-F_A1`` is ``EM3``, primer ``F``).
     """
     tokens = _file_tokens(filename)
     first = next(
@@ -246,19 +257,31 @@ def sample_from_filename(filename: str) -> str:
     if first is not None:
         head = _without_well(tokens[:first])
         if head and not all(_WELL.fullmatch(token) for token in head):
-            return "_".join(head)
+            return FileNameParts("_".join(head), tokens[first])
     # No primer token, or only a well before it (EM3-F_A1: the hyphenated
     # "primer" was the name): drop named primers alone.
+    named = [token for token in tokens if _FILE_NAMED_PRIMER.fullmatch(token)]
     rest = [token for token in tokens if not _FILE_NAMED_PRIMER.fullmatch(token)]
-    removed = len(tokens) - len(rest)
     rest = _without_well(rest)
     if not rest:
-        return file_read_label(filename)
-    if not removed:
-        joined = _JOINED_DIRECTION.sub("", rest[-1])
-        if joined:
-            rest[-1] = joined
-    return "_".join(rest)
+        return FileNameParts(file_read_label(filename), named[0] if named else None)
+    if named:
+        return FileNameParts("_".join(rest), named[0])
+    joined = _JOINED_DIRECTION.search(rest[-1])
+    if joined is not None and joined.start() > 0:
+        primer = rest[-1][joined.start() + 1 :]
+        rest[-1] = rest[-1][: joined.start()]
+        return FileNameParts("_".join(rest), primer)
+    return FileNameParts("_".join(rest), None)
+
+
+def sample_from_filename(filename: str) -> str:
+    """A read's sample from its file name: what comes before the primer.
+
+    See ``split_filename``: ``TBG-MG3_27-F_Zymo_G2_20220712.ab1`` is
+    ``TBG-MG3``, and ``EM3-F_A1`` is ``EM3``.
+    """
+    return split_filename(filename).sample
 
 
 def guess_samples_from_files(filenames: Sequence[str]) -> dict[str, str]:
@@ -402,6 +425,7 @@ def plan_assemblies(
 __all__ = [
     "OVERLAP_WORDS",
     "AssemblyPlan",
+    "FileNameParts",
     "LeftOutRead",
     "PlannedAssembly",
     "anchor_read",
@@ -414,4 +438,5 @@ __all__ = [
     "primer_stem",
     "reads_apart",
     "sample_from_filename",
+    "split_filename",
 ]

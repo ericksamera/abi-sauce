@@ -44,7 +44,8 @@ from abi_sauce.chromatogram import (
     build_chromatogram_column_view,
     build_chromatogram_view,
 )
-from abi_sauce.models import SequenceRecord, encode_int_sequence
+from abi_sauce.home_samples import SampleRow, build_sample_rows
+from abi_sauce.models import SequenceRecord, encode_int_sequence, is_sequence_only
 from abi_sauce.msa import aligner_label, find_mafft
 from abi_sauce.reference_alignment import normalize_reference
 from abi_sauce.services.alignment_compute import (
@@ -128,6 +129,7 @@ _CHROMATOGRAM_VIEWS_CACHE_VERSION = 1
 _TRACE_VIEWER_PAYLOAD_CACHE_VERSION = 2
 _SECONDARY_PEAKS_CACHE_VERSION = 1
 _READ_QC_CACHE_VERSION = 1
+_SAMPLE_ROWS_CACHE_VERSION = 1
 _ASSEMBLY_TRACE_ROW_SOURCE_CACHE_VERSION = 1
 _ASSEMBLY_TRACE_VIEW_CACHE_VERSION = 2
 
@@ -595,6 +597,36 @@ def read_qc_by_record(prepared_batch: PreparedBatch) -> dict[str, ReadQc]:
     """Return the cached QC summary of every read in a prepared batch."""
     return _read_qc_by_record_cached(
         cache_version=_READ_QC_CACHE_VERSION,
+        prepared_batch_key=build_prepared_batch_cache_key(prepared_batch),
+        _prepared_batch=prepared_batch,
+    )
+
+
+@st.cache_resource(show_spinner=False, max_entries=8)
+def _sample_rows_cached(
+    *,
+    cache_version: int,
+    prepared_batch_key: PreparedBatchCacheKey,
+    _prepared_batch: PreparedBatch,
+) -> tuple[SampleRow, ...]:
+    reads = [
+        name
+        for name, record in _prepared_batch.parsed_records.items()
+        if not is_sequence_only(record)
+    ]
+    return build_sample_rows(
+        reads,
+        qc_by_read=read_qc_by_record(_prepared_batch),
+        kept={
+            name: _prepared_batch.trim_results[name].record.sequence for name in reads
+        },
+    )
+
+
+def sample_rows_for_batch(prepared_batch: PreparedBatch) -> tuple[SampleRow, ...]:
+    """Return the Home page's sample rows for a prepared batch (cached)."""
+    return _sample_rows_cached(
+        cache_version=_SAMPLE_ROWS_CACHE_VERSION,
         prepared_batch_key=build_prepared_batch_cache_key(prepared_batch),
         _prepared_batch=prepared_batch,
     )

@@ -78,7 +78,14 @@ def queue_upload_notices(session_state: Any, outcome: UploadOutcome) -> None:
             if is_sequence_only(record)
         }
     )
-    notices = build_upload_notices(outcome, sequence_record_names=sequence_record_names)
+    queue_notices(
+        session_state,
+        build_upload_notices(outcome, sequence_record_names=sequence_record_names),
+    )
+
+
+def queue_notices(session_state: Any, notices: list[tuple[str, str]]) -> None:
+    """Queue ``(kind, message)`` notices ("error", "info" or "success")."""
     if notices:
         session_state[_UPLOAD_NOTICES_SESSION_KEY] = [
             *session_state.get(_UPLOAD_NOTICES_SESSION_KEY, []),
@@ -94,8 +101,15 @@ def show_upload_notices(session_state: Any) -> None:
     for kind, message in notices:
         if kind == "error":
             st.toast(message, icon=":material/error:", duration="long")
+        elif kind == "info":
+            st.toast(message, icon=":material/info:", duration="long")
         else:
             st.toast(message, icon=":material/check_circle:")
 
 
-__all__ = ["build_upload_notices", "queue_upload_notices", "show_upload_notices"]
+__all__ = [
+    "build_upload_notices",
+    "queue_notices",
+    "queue_upload_notices",
+    "show_upload_notices",
+]

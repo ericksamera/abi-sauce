@@ -1,13 +1,37 @@
+import re
+from collections.abc import Sequence
+
+import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 from plotly.subplots import make_subplots
 
+from abi_sauce.assembly_planning import split_filename
 from abi_sauce.demo_batch import can_load_demo_sample, load_demo_sample
+from abi_sauce.file_drop import UPLOADER_SUFFIXES, add_dropped_files
+from abi_sauce.home_samples import (
+    FILTER_LABELS,
+    STATUS_LABELS,
+    NextStep,
+    SampleRow,
+    SampleStatus,
+    StatusFilter,
+    filter_rows,
+    mark_samples,
+    next_step,
+    read_status_marks,
+    sample_statuses,
+    status_counts,
+)
 from abi_sauce.models import SequenceRecord, is_sequence_only
+from abi_sauce.paste_sequence import file_stem, genbank_file, read_pasted
 from abi_sauce.sequence_viewer import SOURCE_FORMAT_LABELS
-from abi_sauce.streamlit_cache import prepare_batch_for_trim_state
+from abi_sauce.streamlit_cache import (
+    prepare_batch_for_trim_state,
+    sample_rows_for_batch,
+)
 from abi_sauce.upload_state import get_active_parsed_batch
-from abi_sauce.viewer_state import get_batch_trim_state
+from abi_sauce.viewer_state import get_batch_trim_state, set_selected_record_name
 
 _QC_METRICS: tuple[tuple[str, str], ...] = (
     ("trace_score", "Trace score"),
@@ -253,58 +277,476 @@ def _build_length_distribution_figure(
     return figure
 
 
-st.set_page_config(page_title="ABI Sauce", layout="wide")
-st.title("ABI Sauce")
-st.caption(
-    "Load a shared batch once, inspect one trace or sequence at a time in the Sequence Viewer, and align or assemble reads on the other pages."
+# --- Samples -----------------------------------------------------------------
+
+# The chosen filter, kept apart from its widget so it survives a visit to
+# another page (Streamlit drops a widget's state when its page isn't shown).
+_FILTER_STORE_KEY = "abi_sauce.home.status_filter"
+# Bumped to rebuild the filter widget from the stored filter.
+_FILTER_NONCE_KEY = "abi_sauce.home.status_filter_nonce"
+# Bumped to clear the table's selection when marked rows leave the view.
+_TABLE_NONCE_KEY = "abi_sauce.home.samples_table_nonce"
+
+_STATUS_COLORS: dict[str, str] = {
+    STATUS_LABELS["to_check"]: "color: #d97706; font-weight: 600",
+    STATUS_LABELS["ok"]: "color: #16a34a",
+    STATUS_LABELS["excluded"]: "color: #9ca3af",
+}
+_MARK_BUTTONS: tuple[tuple[SampleStatus, str, str], ...] = (
+    ("to_check", "To check", ":material/flag:"),
+    ("ok", "OK", ":material/check:"),
+    ("excluded", "Exclude", ":material/block:"),
 )
+_MARKDOWN_SPECIAL = re.compile(r"([\\`*_{}\[\]<>#|~$:])")
+
+
+def _md(text: str) -> str:
+    """``text`` with Markdown's special characters escaped (sample names)."""
+    return _MARKDOWN_SPECIAL.sub(r"\\\1", text)
+
+
+def _plural(count: int, noun: str) -> str:
+    return f"{count} {noun}{'' if count == 1 else 's'}"
+
+
+def _session_summary(
+    *, read_count: int, sample_count: int, sequence_count: int, failed_count: int
+) -> str:
+    parts = []
+    if read_count:
+        parts.append(
+            f"{_plural(read_count, 'read')} in {_plural(sample_count, 'sample')}"
+        )
+    if sequence_count:
+        parts.append(_plural(sequence_count, "sequence"))
+    if failed_count:
+        parts.append(f"{_plural(failed_count, 'file')} didn't load")
+    return " · ".join(parts)
+
+
+def _current_filter() -> StatusFilter:
+    value = st.session_state.get(_FILTER_STORE_KEY)
+    return value if value in FILTER_LABELS else "all"
+
+
+def _keep_filter(widget_key: str) -> None:
+    value = st.session_state.get(widget_key)
+    if value is None:
+        # Clicking the chosen filter again unselects it: show it chosen again.
+        st.session_state[_FILTER_NONCE_KEY] = (
+            int(st.session_state.get(_FILTER_NONCE_KEY, 0)) + 1
+        )
+    else:
+        st.session_state[_FILTER_STORE_KEY] = value
+
+
+def _mark(samples: tuple[str, ...], status: SampleStatus) -> None:
+    mark_samples(st.session_state, samples, status)
+    if _current_filter() not in ("all", status):
+        # The marked rows leave this view: a kept selection would point at
+        # the rows that move up into their places.
+        st.session_state[_TABLE_NONCE_KEY] = (
+            int(st.session_state.get(_TABLE_NONCE_KEY, 0)) + 1
+        )
+
+
+def _open_read(filename: str) -> None:
+    set_selected_record_name(st.session_state, filename)
+    st.switch_page("pages/01_sequence_viewer.py")
+
+
+def _render_next(step: NextStep) -> None:
+    with st.container(
+        border=True,
+        horizontal=True,
+        vertical_alignment="center",
+        gap="small",
+        key="home_next",
+    ):
+        st.markdown(f"**Next** · {_md(step.text)}", width="stretch")
+        if step.action == "open_read" and step.read is not None:
+            if st.button(
+                _md(step.button_label),
+                type="primary",
+                icon=":material/genetics:",
+                key="home_next_open",
+                help="Open its read in the Sequence Viewer.",
+            ):
+                _open_read(step.read)
+            if step.sample is not None:
+                for status, label, icon in _MARK_BUTTONS[1:]:
+                    st.button(
+                        label,
+                        icon=icon,
+                        key=f"home_next_{status}",
+                        on_click=_mark,
+                        args=((step.sample,), status),
+                        help=f"Mark {_md(step.sample)} {STATUS_LABELS[status]}.",
+                    )
+        elif step.action == "assembly":
+            if st.button(step.button_label, type="primary", key="home_next_go"):
+                st.switch_page("pages/03_assembly.py")
+        elif step.action == "alignments":
+            if st.button(step.button_label, type="primary", key="home_next_go"):
+                st.switch_page("pages/04_alignments.py")
+
+
+def _names_caption(rows: Sequence[SampleRow]) -> str:
+    example = next(
+        (
+            (read, row)
+            for row in rows
+            for read in row.reads
+            if split_filename(read.filename).primer is not None
+        ),
+        None,
+    )
+    if example is None:
+        return (
+            "Samples come from the file names. No primer label was found in "
+            "them, so each name is a sample of its own."
+        )
+    read, row = example
+    return (
+        "Samples come from the file names: what comes before the primer. "
+        f"`{read.filename}` is sample **{_md(row.sample)}**, read "
+        f"**{_md(split_filename(read.filename).primer or read.label)}**."
+    )
+
+
+def _samples_frame(
+    rows: Sequence[SampleRow], statuses: dict[str, SampleStatus]
+) -> pd.DataFrame:
+    return pd.DataFrame(
+        {
+            "sample": [row.sample for row in rows],
+            "status": [STATUS_LABELS[statuses[row.sample]] for row in rows],
+            "reads": [[read.summary for read in row.reads] for row in rows],
+            "kept": [[read.kept_length for read in row.reads] for row in rows],
+            "result": [row.result for row in rows],
+        }
+    )
+
+
+def _render_mark_buttons(
+    samples: tuple[str, ...], statuses: dict[str, SampleStatus]
+) -> None:
+    current = {statuses[sample] for sample in samples}
+    st.markdown("Mark as", width="content")
+    for status, label, icon in _MARK_BUTTONS:
+        st.button(
+            label,
+            icon=icon,
+            key=f"home_mark_{status}",
+            on_click=_mark,
+            args=(samples, status),
+            disabled=current == {status},
+        )
+
+
+def _render_selection(
+    picked: Sequence[SampleRow], statuses: dict[str, SampleStatus]
+) -> None:
+    if not picked:
+        st.caption(
+            "Select samples in the table to mark them, or one sample to open "
+            "its reads in the Sequence Viewer."
+        )
+        return
+    samples = tuple(row.sample for row in picked)
+    with st.container(border=True, key="home_selection"):
+        if len(picked) == 1:
+            row = picked[0]
+            st.markdown(
+                f"**{_md(row.sample)}** · {STATUS_LABELS[statuses[row.sample]]} · "
+                f"{_md(row.result)}"
+            )
+        else:
+            st.markdown(f"**{_plural(len(picked), 'sample')} selected**")
+        with st.container(horizontal=True, vertical_alignment="center", gap="small"):
+            if len(picked) == 1:
+                for read in picked[0].reads:
+                    if st.button(
+                        f"Open {_md(read.label)}",
+                        icon=":material/genetics:",
+                        key=f"home_open_{read.filename}",
+                        help=f"Open {_md(read.filename)} in the Sequence Viewer.",
+                    ):
+                        _open_read(read.filename)
+                st.space("small")
+            _render_mark_buttons(samples, statuses)
+
+
+def _render_samples(
+    rows: Sequence[SampleRow], statuses: dict[str, SampleStatus]
+) -> None:
+    st.subheader("Samples")
+    counts = status_counts(statuses)
+    # The counts are in the labels, and the browser clears a segmented
+    # control's choice when its labels change: so the key changes with them,
+    # and each new widget starts from the stored filter.
+    nonce = int(st.session_state.get(_FILTER_NONCE_KEY, 0))
+    widget_key = "home_status_filter_{}_{}".format(
+        nonce, "_".join(str(counts[value]) for value in FILTER_LABELS)
+    )
+    st.segmented_control(
+        "Show",
+        options=list(FILTER_LABELS),
+        format_func=lambda value: f"{FILTER_LABELS[value]} {counts[value]}",
+        default=_current_filter(),
+        key=widget_key,
+        on_change=_keep_filter,
+        args=(widget_key,),
+        label_visibility="collapsed",
+    )
+    status_filter = _current_filter()
+    st.caption(_names_caption(rows))
+
+    shown = filter_rows(rows, statuses, status_filter)
+    if not shown:
+        st.info(f"No sample is marked {FILTER_LABELS[status_filter]}.")
+        return
+    longest = max((read.kept_length for row in rows for read in row.reads), default=0)
+    frame = _samples_frame(shown, statuses)
+    nonce = int(st.session_state.get(_TABLE_NONCE_KEY, 0))
+    event = st.dataframe(
+        frame.style.map(lambda value: _STATUS_COLORS.get(value, ""), subset=["status"]),
+        key=f"home_samples_{status_filter}_{nonce}",
+        on_select="rerun",
+        selection_mode="multi-row",
+        hide_index=True,
+        width="stretch",
+        height="auto" if len(shown) <= 10 else 15 * 35 + 38,
+        column_config={
+            "sample": st.column_config.TextColumn("Sample", pinned=True),
+            "status": st.column_config.TextColumn("Status"),
+            "reads": st.column_config.ListColumn(
+                "Reads",
+                help="Each read: its primer, bases kept after trimming, mean "
+                "quality of those bases, and its flags.",
+                width="large",
+            ),
+            "kept": st.column_config.BarChartColumn(
+                "Kept",
+                help="Bases kept of each read, against the longest read here.",
+                y_min=0,
+                y_max=max(longest, 1),
+                color="#5b8def",
+                width="small",
+            ),
+            "result": st.column_config.TextColumn("Result", width="large"),
+        },
+    )
+    picked = [
+        shown[index] for index in event["selection"]["rows"] if index < len(shown)
+    ]
+    _render_selection(picked, statuses)
+
+
+# --- Splash (before any files) -------------------------------------------------
+
+# Bumped after a drop, so the drop zones come back empty.
+_DROP_NONCE_KEY = "abi_sauce.home.drop_nonce"
+_PASTE_NAME_KEY = "home_paste_name"
+_PASTE_TEXT_KEY = "home_paste_text"
+_PASTE_SHAPE_KEY = "home_paste_shape"
+# The two naming styles the lab uses: sample_primer_…, and well_sample_date.
+_NAME_EXAMPLES: tuple[str, ...] = (
+    "TBG-MG3_27-F_Zymo_G2_20220712.ab1",
+    "A2_KK7_20211013_154803.ab1",
+)
+_TASKS: tuple[tuple[str, str, str], ...] = (
+    (
+        ":material/genetics:",
+        "Look at a trace",
+        "Needs one .ab1 file. The Sequence Viewer draws the trace, trims the "
+        "weak ends and flags mixed peaks.",
+    ),
+    (
+        ":material/account_tree:",
+        "Check reads against a reference",
+        "Needs reads and a reference: a FASTA, GenBank or ApE file, or pasted. "
+        "Alignments places each read and lists the differences to confirm.",
+    ),
+    (
+        ":material/merge_type:",
+        "Assemble each sample",
+        "Needs two or more reads per sample, named sample_primer. Assembly "
+        "joins each sample's reads into one consensus.",
+    ),
+    (
+        ":material/edit_note:",
+        "Annotate a sequence",
+        "Needs a FASTA, GenBank or ApE file. The Sequence Viewer adds and edits "
+        "features, and exports GenBank.",
+    ),
+)
+
+
+def _drop_nonce() -> int:
+    return int(st.session_state.get(_DROP_NONCE_KEY, 0))
+
+
+def _clear_paste() -> None:
+    for key in (_PASTE_NAME_KEY, _PASTE_TEXT_KEY, _PASTE_SHAPE_KEY):
+        st.session_state.pop(key, None)
+
+
+@st.dialog("Paste a sequence", width="medium")
+def _paste_dialog() -> None:
+    name = st.text_input(
+        "Name",
+        key=_PASTE_NAME_KEY,
+        placeholder="From the FASTA header, if it has one",
+    )
+    text = st.text_area(
+        "Sequence, plain or FASTA",
+        key=_PASTE_TEXT_KEY,
+        height=200,
+        placeholder=">pET-GFP\nATGAGCAAAGGAGAAGAACTTTTCACTGGAGTTGTCCCAATTCTTG…",
+    )
+    shape = st.segmented_control(
+        "Shape",
+        options=["linear", "circular"],
+        format_func=str.capitalize,
+        default="linear",
+        key=_PASTE_SHAPE_KEY,
+    )
+    pasted = read_pasted(text)
+    problem = pasted.problem
+    rules = "Spaces, numbers and line breaks are taken out, and U is read as T."
+    if problem is not None:
+        st.error(problem)
+    elif pasted.sequence:
+        st.caption(f"{len(pasted.sequence):,} bp. {rules}")
+    else:
+        st.caption(rules)
+    with st.container(horizontal=True, horizontal_alignment="right", gap="small"):
+        if st.button("Cancel", key="home_paste_cancel"):
+            _clear_paste()
+            st.rerun()
+        if st.button(
+            "Add to session",
+            type="primary",
+            key="home_paste_add",
+            disabled=not pasted.sequence or problem is not None,
+        ):
+            batch = get_active_parsed_batch(st.session_state)
+            taken = () if batch is None else [u.filename for u in batch.uploads]
+            stem = file_stem(name or pasted.header_name or "", taken=taken)
+            add_dropped_files(
+                st.session_state,
+                [genbank_file(stem, pasted.sequence, circular=shape == "circular")],
+            )
+            _clear_paste()
+            st.rerun()
+
+
+def _name_example(filename: str) -> str:
+    parts = split_filename(filename)
+    primer = (
+        f"primer **{_md(parts.primer)}**" if parts.primer is not None else "no primer"
+    )
+    return f"`{filename}` → sample **{_md(parts.sample)}** · {primer}"
+
+
+def _render_splash() -> None:
+    st.title("ABI Sauce")
+    st.markdown("**Sanger reads, from trace to answer**")
+    st.caption(
+        "Look at traces and trim them, check reads against a reference, "
+        "assemble each sample's reads, and annotate sequences for GenBank."
+    )
+
+    nonce = _drop_nonce()
+    with st.container(border=True, key="home_drop"):
+        files_column, folder_column = st.columns([3, 2], gap="medium")
+        with files_column:
+            files = st.file_uploader(
+                "Drop files or a .zip",
+                type=list(UPLOADER_SUFFIXES),
+                accept_multiple_files=True,
+                key=f"home_drop_files_{nonce}",
+            )
+        with folder_column:
+            # No type filter: what the folder holds besides traces and
+            # sequences is skipped here and listed, not hidden by the picker.
+            folder = st.file_uploader(
+                "Or choose a folder",
+                accept_multiple_files="directory",
+                key=f"home_drop_folder_{nonce}",
+            )
+        st.caption(
+            "Traces (.ab1) and sequences (FASTA, GenBank, ApE) are kept. Anything "
+            "else in a folder or .zip, such as .seq, .txt or PDF files, is "
+            "skipped and listed."
+        )
+        if st.button(
+            "Paste a sequence…",
+            icon=":material/content_paste:",
+            key="home_paste_open",
+        ):
+            _paste_dialog()
+
+    dropped = [*(files or []), *(folder or [])]
+    if dropped:
+        with st.spinner("Reading the files…"):
+            add_dropped_files(st.session_state, dropped)
+        st.session_state[_DROP_NONCE_KEY] = nonce + 1
+        st.rerun()
+
+    st.caption(
+        "Reloading the page clears the session. Once files are in, + on the "
+        "left adds more, and the Sequence Viewer, Alignments and Assembly "
+        "appear at the top."
+    )
+
+    demo_column, names_column = st.columns(2)
+    with demo_column, st.container(border=True, height="stretch"):
+        st.markdown("**Try the demo**")
+        st.caption("One ABI trace, to try the Sequence Viewer.")
+        demo_available = can_load_demo_sample()
+        if st.button(
+            "Open the demo trace",
+            disabled=not demo_available,
+            key="home_demo",
+        ):
+            load_demo_sample(st.session_state)
+            st.rerun()
+        if not demo_available:
+            st.caption(
+                "Demo sample unavailable: tests/fixtures/example.ab1 was not found."
+            )
+    with names_column, st.container(border=True, height="stretch"):
+        st.markdown("**File names become samples**")
+        st.markdown("  \n".join(_name_example(filename) for filename in _NAME_EXAMPLES))
+        st.caption(
+            "What comes before the primer is the sample, so a sample's reads are "
+            "grouped on Home and assembled together. Run dates, a plate well and "
+            "anything after the primer are left out."
+        )
+
+    for column, (icon, title, text) in zip(st.columns(4), _TASKS):
+        with column, st.container(border=True, height="stretch"):
+            st.markdown(f"{icon} **{title}**")
+            st.caption(text)
+
+
+st.set_page_config(page_title="ABI Sauce", layout="wide")
 
 parsed_batch = get_active_parsed_batch(st.session_state)
 if parsed_batch is None:
-    st.info(
-        "Use + on the left to add ABI trace files (.ab1) and FASTA, GenBank or ApE "
-        "sequences into the current workspace."
-    )
-    st.subheader("Suggested workflow")
-    st.markdown(
-        "\n".join(
-            [
-                "1. Add ABI trace files with + on the left.",
-                "2. Open **Sequence Viewer** to check and trim one trace at a time.",
-                "3. Open **Alignments** or **Assembly** to line reads up against a reference or each other.",
-            ]
-        )
-    )
-    st.markdown(
-        "Only have a sequence? FASTA, GenBank and ApE files open in the "
-        "**Sequence Viewer** too, with their features and annotated sequence."
-    )
-    st.caption(
-        "The Sequence Viewer, Alignments and Assembly pages appear at the top "
-        "once files are loaded."
-    )
-
-    demo_available = can_load_demo_sample()
-
-    if st.button(
-        "Load demo sample",
-        disabled=not demo_available,
-    ):
-        load_demo_sample(st.session_state)
-        st.rerun()
-
-    if not demo_available:
-        st.caption("Demo sample unavailable: tests/fixtures/example.ab1 was not found.")
+    _render_splash()
     st.stop()
+
 
 prepared_batch = prepare_batch_for_trim_state(
     parsed_batch,
     get_batch_trim_state(st.session_state),
 )
 
-
-# Reads (traces) and plain sequences are summarised separately: trimming, length
-# distributions and ABI QC scores only make sense for reads.
+# Reads (traces) and plain sequences are summarised separately: samples,
+# trimming, length distributions and ABI QC scores only make sense for reads.
 read_records = {
     filename: record
     for filename, record in parsed_batch.parsed_records.items()
@@ -315,73 +757,25 @@ sequence_records = {
     for filename, record in parsed_batch.parsed_records.items()
     if is_sequence_only(record)
 }
+sample_rows = sample_rows_for_batch(prepared_batch) if read_records else ()
+statuses = sample_statuses(sample_rows, read_status_marks(st.session_state))
 
-uploaded_count = len(parsed_batch.uploads)
-failed_count = len(parsed_batch.parse_errors)
-record_rows = _build_record_rows(read_records)
-length_rows = _build_length_rows(
-    read_records,
-    {
-        filename: trim_result.trimmed_length
-        for filename, trim_result in prepared_batch.trim_results.items()
-    },
+st.subheader("This session")
+summary = _session_summary(
+    read_count=len(read_records),
+    sample_count=len(sample_rows),
+    sequence_count=len(sequence_records),
+    failed_count=len(parsed_batch.parse_errors),
 )
-qc_rows_present = any(_metric_values(record_rows, key) for key, _ in _QC_METRICS)
+if summary:
+    st.caption(summary)
 
-metric_col_1, metric_col_2, metric_col_3, metric_col_4 = st.columns(4)
-with metric_col_1:
-    st.metric("Uploaded files", uploaded_count)
-with metric_col_2:
-    st.metric("Reads", len(read_records))
-with metric_col_3:
-    st.metric("Sequences", len(sequence_records))
-with metric_col_4:
-    st.metric("Parse failures", failed_count)
+step = next_step(sample_rows, statuses)
+if step is not None:
+    _render_next(step)
 
-if length_rows:
-    st.subheader("Sequence length distribution")
-    st.caption(
-        "Original and trimmed lengths are overlaid so you can compare how the current batch trim settings shift the length distribution across all loaded samples."
-    )
-    st.plotly_chart(
-        _build_length_distribution_figure(length_rows),
-        width="stretch",
-        config={"scrollZoom": False, "displayModeBar": False},
-    )
-
-if read_records and qc_rows_present:
-    st.subheader("ABI QC score distributions")
-    st.caption(
-        "Each panel uses a top marginal boxplot over a histogram so you can see both spread and shape for the currently loaded samples. Missing ABI QC values are excluded metric-by-metric."
-    )
-    st.plotly_chart(
-        _build_qc_distribution_figure(record_rows),
-        width="stretch",
-        config={"scrollZoom": False, "displayModeBar": False},
-    )
-
-if read_records:
-    st.subheader("Reads")
-    st.dataframe(
-        record_rows,
-        hide_index=True,
-        width="stretch",
-        column_config={
-            "orientation": st.column_config.TextColumn("Orientation"),
-            "trace_score": st.column_config.NumberColumn(
-                "Trace score",
-                format="%.0f",
-            ),
-            "pup_score": st.column_config.NumberColumn(
-                "PUP score",
-                format="%.0f",
-            ),
-            "crl_score": st.column_config.NumberColumn(
-                "CRL",
-                format="%.0f",
-            ),
-        },
-    )
+if sample_rows:
+    _render_samples(sample_rows, statuses)
 
 if sequence_records:
     st.subheader("Sequences")
@@ -408,6 +802,62 @@ if sequence_records:
         label="Open in the Sequence Viewer",
         icon=":material/genetics:",
     )
+
+if read_records:
+    record_rows = _build_record_rows(read_records)
+    length_rows = _build_length_rows(
+        read_records,
+        {
+            filename: trim_result.trimmed_length
+            for filename, trim_result in prepared_batch.trim_results.items()
+        },
+    )
+    qc_rows_present = any(_metric_values(record_rows, key) for key, _ in _QC_METRICS)
+    with st.expander("Lengths, ABI QC scores and every read"):
+        st.markdown("**Sequence length distribution**")
+        st.caption(
+            "Original and trimmed lengths are overlaid so you can compare how "
+            "the current trim settings shift the length distribution across "
+            "all loaded reads."
+        )
+        st.plotly_chart(
+            _build_length_distribution_figure(length_rows),
+            width="stretch",
+            config={"scrollZoom": False, "displayModeBar": False},
+        )
+        if qc_rows_present:
+            st.markdown("**ABI QC score distributions**")
+            st.caption(
+                "Each panel uses a top marginal boxplot over a histogram so you "
+                "can see both spread and shape. Missing ABI QC values are "
+                "excluded metric-by-metric."
+            )
+            st.plotly_chart(
+                _build_qc_distribution_figure(record_rows),
+                width="stretch",
+                config={"scrollZoom": False, "displayModeBar": False},
+            )
+        st.markdown("**Reads**")
+        st.dataframe(
+            record_rows,
+            hide_index=True,
+            width="stretch",
+            column_config={
+                "orientation": st.column_config.TextColumn("Orientation"),
+                "trace_score": st.column_config.NumberColumn(
+                    "Trace score",
+                    format="%.0f",
+                ),
+                "pup_score": st.column_config.NumberColumn(
+                    "PUP score",
+                    format="%.0f",
+                ),
+                "crl_score": st.column_config.NumberColumn(
+                    "CRL",
+                    format="%.0f",
+                ),
+            },
+        )
 
 if parsed_batch.parse_errors:
     with st.expander("Files that failed to parse"):

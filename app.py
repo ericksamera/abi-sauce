@@ -10,11 +10,10 @@ from abi_sauce.models import is_sequence_only
 from abi_sauce.streamlit_cache import prepare_batch_for_trim_state
 from abi_sauce.viewer_state import get_batch_trim_state
 from abi_sauce.services.batch_export import prepare_batch_download
-from abi_sauce.parsers.sequence_files import SEQUENCE_FILE_SUFFIXES
-from abi_sauce.services.batch_parse import TRACE_FILE_SUFFIXES, UploadedFileLike
-from abi_sauce.upload_notices import queue_upload_notices, show_upload_notices
+from abi_sauce.file_drop import UPLOADER_SUFFIXES, add_dropped_files
+from abi_sauce.services.batch_parse import UploadedFileLike
+from abi_sauce.upload_notices import show_upload_notices
 from abi_sauce.upload_state import (
-    add_uploaded_files_to_active_batch,
     clear_active_batch,
     get_active_parsed_batch,
 )
@@ -22,6 +21,7 @@ from abi_sauce.viewer_state import clear_viewer_session_state
 from abi_sauce.assembly_state import clear_assembly_session_state
 from abi_sauce.alignment_state import clear_alignment_session_state
 from abi_sauce.reference_library_state import clear_reference_library_state
+from abi_sauce.home_samples import clear_status_marks
 
 _UPLOADER_NONCE_SESSION_KEY = "abi_sauce.uploader_nonce"
 _UPLOADER_KEY_PREFIX = "abi_sauce.active_batch_uploads"
@@ -57,6 +57,7 @@ def _clear_active_batch_and_uploader() -> None:
     clear_assembly_session_state(st.session_state)
     clear_alignment_session_state(st.session_state)
     clear_reference_library_state(st.session_state)
+    clear_status_marks(st.session_state)
     _bump_uploader_nonce()
 
 
@@ -95,8 +96,8 @@ def _restart_session_dialog() -> None:
 
 def _activate_uploaded_files(uploaded_files: Sequence[UploadedFileLike]) -> None:
     with st.spinner("Reading uploaded files..."):
-        outcome = add_uploaded_files_to_active_batch(st.session_state, uploaded_files)
-    queue_upload_notices(st.session_state, outcome)
+        # Opens folders and .zip files, and queues the notices.
+        add_dropped_files(st.session_state, uploaded_files)
     _bump_uploader_nonce()
 
 
@@ -107,14 +108,24 @@ def _activate_uploaded_files(uploaded_files: Sequence[UploadedFileLike]) -> None
 )
 def _upload_batch_dialog() -> None:
     st.caption(
-        "Load ABI traces (.ab1) and reference sequences (FASTA, GenBank or ApE) into the shared session batch. New filenames are appended; reloading the same filename replaces that entry."
+        "Load ABI traces (.ab1) and reference sequences (FASTA, GenBank or ApE), "
+        "a folder of them or a .zip. Anything else in a folder or .zip is "
+        "skipped and listed. New filenames are appended; reloading the same "
+        "filename replaces that entry."
     )
-    uploaded_files = st.file_uploader(
-        "Choose trace or sequence files",
-        type=[*TRACE_FILE_SUFFIXES, *SEQUENCE_FILE_SUFFIXES],
+    picked_files = st.file_uploader(
+        "Choose trace or sequence files, or a .zip",
+        type=list(UPLOADER_SUFFIXES),
         accept_multiple_files=True,
         key=_active_uploader_key(),
     )
+    # No type filter: the rest of the folder is skipped and listed on loading.
+    picked_folder = st.file_uploader(
+        "Or choose a folder",
+        accept_multiple_files="directory",
+        key=f"{_active_uploader_key()}_folder",
+    )
+    uploaded_files = [*(picked_files or []), *(picked_folder or [])]
     # if uploaded_files:
     #     st.write(
     #         {

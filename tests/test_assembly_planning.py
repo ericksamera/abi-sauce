@@ -10,6 +10,8 @@ from abi_sauce.assembly_planning import (
     guess_samples_from_files,
     plan_assemblies,
     primer_stem,
+    sample_from_filename,
+    split_filename,
 )
 
 _RNG = random.Random(11)
@@ -217,3 +219,23 @@ def test_coi_barcoding_primers_are_primer_labels() -> None:
         "S3_mlCOIintF_A1.ab1": "S3",
         "S3_jgHCO2198_A2.ab1": "S3",
     }
+
+
+def test_a_file_name_gives_the_sample_and_the_primer() -> None:
+    cases = {
+        "TBG-MG3_27-F_Zymo_G2_20220712.ab1": ("TBG-MG3", "27-F"),
+        "TBG-MG3_1492-R_with-Betaine_A2_20220714.ab1": ("TBG-MG3", "1492-R"),
+        "A1_EM3_F_20211013_183743.ab1": ("EM3", "F"),
+        "GFP-01_T7term_B3.ab1": ("GFP-01", "T7term"),
+        "HyB-48-A-SK_LCO1490.ab1": ("HyB-48-A-SK", "LCO1490"),
+        # A direction joined to the name, with no primer token of its own.
+        "EM3-F_A1.ab1": ("EM3", "F"),
+        "EM3 rev.ab1": ("EM3", "rev"),
+        # No primer at all: the name is the sample.
+        "EM3.ab1": ("EM3", None),
+        "x_y_z.ab1": ("x_y_z", None),
+    }
+    for filename, (sample, primer) in cases.items():
+        parts = split_filename(filename)
+        assert (parts.sample, parts.primer) == (sample, primer), filename
+        assert sample_from_filename(filename) == sample, filename
