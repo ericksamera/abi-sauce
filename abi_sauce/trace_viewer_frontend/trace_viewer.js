@@ -126,6 +126,19 @@ const COMPLEMENT = {
 };
 
 const clamp = (value, lo, hi) => Math.max(lo, Math.min(hi, value));
+const reverseComplement = (text) =>
+  [...text]
+    .reverse()
+    .map((letter) => COMPLEMENT[letter] || "N")
+    .join("");
+// While selecting in the sequence text, its pane scrolls once the pointer is
+// this close (px) to its top or bottom edge, or past it: no closer than the
+// pane's padding, so selecting on its first or last line doesn't scroll it.
+const AUTOSCROLL_EDGE = 5;
+// A Mac's Control-click is a right-click.
+const IS_MAC = /Mac|iPhone|iPad/.test(
+  navigator.platform || navigator.userAgent || "",
+);
 
 const prefs = loadPrefs();
 const viewByRead = new Map();
@@ -423,7 +436,10 @@ const SHORTCUTS = [
   ["Drag the corner", "Stretch the trace taller or wider"],
   ["Drag a dashed line", "Move a trim edge"],
   ["Right-click a base", "Trim or copy from that base"],
-  ["Click, Shift-click", "Select bases (also by selecting the text)"],
+  ["Right-click the selection", "Copy it or keep only those bases"],
+  ["Click, Shift-click", "Select bases, in the trace or the text"],
+  ["Drag in the text", "Select bases"],
+  ["Shift + right-click", "The browser's own menu"],
   ["← →, with Shift", "Move or extend the selection"],
   ["Ctrl/Cmd + C", "Copy the selected bases"],
   ["F, Shift + F", "Next or previous flagged base"],
@@ -528,6 +544,9 @@ class Viewer {
     this.rail = $(".abi-tv-rail");
     this.menu = $(".abi-tv-menu");
     this.seqEl = $(".abi-tv-seq");
+    this.seqPanel = $('.abi-tv-panel[data-panel="sequence"]');
+    this.textDrag = null;
+    this.textScrollFrame = 0;
     this.flagsEl = $(".abi-tv-flags");
     this.nextFlagBtn = $(".abi-tv-next-flag");
     this.selEl = $(".abi-tv-sel");
@@ -1680,6 +1699,69 @@ class Viewer {
     this.requestDraw();
   }
 
+  // The base nearest a point in the sequence text: the line under (or
+  // nearest) the pointer, then the base under (or nearest) it on that line.
+  // The gaps between groups of ten, the line numbers and the space between
+  // lines count too, so a press or a right-click there still finds a base.
+  columnAtPoint(clientX, clientY) {
+    const lines = this.seqEl.children;
+    if (!this.read || !lines.length) return -1;
+    let line = lines[lines.length - 1];
+    for (const candidate of lines)
+      if (clientY < candidate.getBoundingClientRect().bottom) {
+        line = candidate;
+        break;
+      }
+    const spans = line.querySelectorAll("span[data-col]");
+    if (!spans.length) return -1;
+    let box = spans[0].getBoundingClientRect();
+    for (let k = 0; k < spans.length; k += 1) {
+      const next =
+        k + 1 < spans.length ? spans[k + 1].getBoundingClientRect() : null;
+      // Halfway across any gap to the next base.
+      if (!next || clientX < (box.right + next.left) / 2)
+        return Number(spans[k].dataset.col);
+      box = next;
+    }
+    return Number(spans[spans.length - 1].dataset.col);
+  }
+
+  // The drag's moving end, from the pointer, counted as inside the text's
+  // pane (which scrolls on, see textAutoScroll).
+  textDragTo() {
+    const drag = this.textDrag;
+    if (!drag) return;
+    const box = this.seqPanel.getBoundingClientRect();
+    const y = clamp(drag.y, box.top + 1, box.bottom - 1);
+    const col = this.columnAtPoint(drag.x, y);
+    if (col < 0) return;
+    this.selectColumns(drag.anchor, col, false);
+    this.ensureVisible(col, col);
+  }
+
+  textAutoScroll() {
+    if (this.textScrollFrame) return;
+    const step = () => {
+      this.textScrollFrame = 0;
+      const drag = this.textDrag;
+      if (!drag) return;
+      const pane = this.seqPanel;
+      const box = pane.getBoundingClientRect();
+      let dy = 0;
+      if (drag.y < box.top + AUTOSCROLL_EDGE)
+        dy = -Math.min(30, 1 + (box.top + AUTOSCROLL_EDGE - drag.y) / 4);
+      else if (drag.y > box.bottom - AUTOSCROLL_EDGE)
+        dy = Math.min(30, 1 + (drag.y - box.bottom + AUTOSCROLL_EDGE) / 4);
+      if (!dy) return;
+      const before = pane.scrollTop;
+      pane.scrollTop = before + dy;
+      if (pane.scrollTop === before) return;
+      this.textDragTo();
+      this.textScrollFrame = requestAnimationFrame(step);
+    };
+    this.textScrollFrame = requestAnimationFrame(step);
+  }
+
   onCopy(event) {
     if (
       !this.read ||
@@ -1987,10 +2069,18 @@ class Viewer {
 
   // ---- base menu ------------------------------------------------------------
 
-  openMenu(col, clientX, clientY) {
+  // The menu for a base (col), or for the selected bases when col is inside
+  // them or onSelection (a right-click beside the text's bases). hint adds a
+  // last line about Shift + right-click.
+  openMenu(col, clientX, clientY, { onSelection = false, hint = false } = {}) {
     const read = this.read;
     if (!read || col < 0 || col >= read.n) return;
     this.hideTip();
+    const sel = this.sel && this.sel[1] > this.sel[0] ? this.sel : null;
+    if (sel && (onSelection || (col >= sel[0] && col <= sel[1]))) {
+      this.openSelectionMenu(clientX, clientY, hint);
+      return;
+    }
     const index = read.baseIndex[col];
     const keep = this.keep;
     const inQualityWindow =
@@ -2005,24 +2095,8 @@ class Viewer {
     header.textContent = this.describeColumn(col);
     items.push(header);
 
-    const add = (label, note, action, disabled = false) => {
-      const item = document.createElement("button");
-      item.type = "button";
-      item.className = "abi-tv-menu-item";
-      item.setAttribute("role", "menuitem");
-      item.disabled = disabled;
-      const name = document.createElement("span");
-      name.textContent = label;
-      const detail = document.createElement("span");
-      detail.className = "abi-tv-menu-note";
-      detail.textContent = note;
-      item.append(name, detail);
-      item.addEventListener("click", () => {
-        this.closeMenu();
-        action();
-      });
-      items.push(item);
-    };
+    const add = (label, note, action, disabled = false) =>
+      items.push(this.menuItem(label, note, action, disabled));
     const divider = () => {
       const rule = document.createElement("div");
       rule.className = "abi-tv-menu-rule";
@@ -2049,17 +2123,6 @@ class Viewer {
     const inKept = index >= keep.start && index < keep.end;
     const lastCol = inKept ? keepCols.right - 1 : read.n - 1;
     const firstCol = inKept ? keepCols.left : 0;
-    if (
-      this.sel &&
-      this.sel[1] > this.sel[0] &&
-      col >= this.sel[0] &&
-      col <= this.sel[1]
-    ) {
-      const [a, b] = this.sel;
-      add("Copy selection", `${b - a + 1} bp`, () =>
-        this.copyWithFeedback(read.bases.slice(a, b + 1), null),
-      );
-    }
     add(
       inKept ? "Copy from here to the end" : "Copy from here to the read end",
       `${index + 1}–${read.baseIndex[lastCol] + 1} · ${lastCol - col + 1} bp`,
@@ -2072,7 +2135,92 @@ class Viewer {
       `${read.baseIndex[firstCol] + 1}–${index + 1} · ${col - firstCol + 1} bp`,
       () => this.copyWithFeedback(read.bases.slice(firstCol, col + 1), null),
     );
+    if (this.sel) {
+      // Outside the selected bases: grow them to this one.
+      const [a, b] = this.sel;
+      const from = Math.min(a, col);
+      const to = Math.max(b, col);
+      divider();
+      add(
+        "Extend the selection to here",
+        `${read.baseIndex[from] + 1}–${read.baseIndex[to] + 1} · ${to - from + 1} bp`,
+        () => this.selectColumns(col < a ? b : a, col),
+      );
+    }
+    this.showMenu(items, clientX, clientY, col, hint);
+  }
 
+  // The selected bases' menu: copy them, or keep only them.
+  openSelectionMenu(clientX, clientY, hint) {
+    const read = this.read;
+    const [a, b] = this.sel;
+    const first = read.baseIndex[a];
+    const last = read.baseIndex[b];
+    const items = [];
+    const header = document.createElement("div");
+    header.className = "abi-tv-menu-head";
+    header.textContent = `Bases ${first + 1}–${last + 1} · ${b - a + 1} bp selected`;
+    items.push(header);
+    const add = (label, note, action, disabled = false) =>
+      items.push(this.menuItem(label, note, action, disabled));
+    const bases = read.bases.slice(a, b + 1);
+    add("Copy selection", `${b - a + 1} bp`, () =>
+      this.copyWithFeedback(bases, null),
+    );
+    add("Copy reverse complement", "5′→3′ on the other strand", () =>
+      this.copyWithFeedback(reverseComplement(bases), null),
+    );
+    const rule = document.createElement("div");
+    rule.className = "abi-tv-menu-rule";
+    items.push(rule);
+    // Fixed trims apply inside the quality-trim window, so the kept bases
+    // are the selection's part inside it.
+    const start = Math.max(first, read.trim.quality_start);
+    const end = Math.min(last + 1, read.trim.quality_end);
+    const clipped = start !== first || end !== last + 1;
+    const same = start === this.keep.start && end === this.keep.end;
+    add(
+      "Keep only these bases",
+      start >= end
+        ? read.trim.quality_trimmed
+          ? "removed by quality trimming"
+          : "outside the read"
+        : same
+          ? "already kept"
+          : `keeps ${start + 1}–${end}${clipped ? " (inside the quality-trim window)" : ""}`,
+      () => this.requestKeep(start, end),
+      start >= end || same,
+    );
+    add("Clear selection", "Esc", () => this.clearSelection());
+    this.showMenu(items, clientX, clientY, a, hint);
+  }
+
+  menuItem(label, note, action, disabled = false) {
+    const item = document.createElement("button");
+    item.type = "button";
+    item.className = "abi-tv-menu-item";
+    item.setAttribute("role", "menuitem");
+    item.disabled = disabled;
+    const name = document.createElement("span");
+    name.textContent = label;
+    const detail = document.createElement("span");
+    detail.className = "abi-tv-menu-note";
+    detail.textContent = note;
+    item.append(name, detail);
+    item.addEventListener("click", () => {
+      this.closeMenu();
+      action();
+    });
+    return item;
+  }
+
+  showMenu(items, clientX, clientY, col, hint) {
+    if (hint) {
+      const line = document.createElement("div");
+      line.className = "abi-tv-menu-hint";
+      line.textContent = "Shift + right-click: the browser's menu";
+      items.push(line);
+    }
     this.menu.replaceChildren(...items);
     this.menu.hidden = false;
     const rootBox = this.root.getBoundingClientRect();
@@ -2082,7 +2230,11 @@ class Viewer {
       4,
       Math.max(4, rootBox.width - menuBox.width - 4),
     );
-    const top = Math.max(4, clientY - rootBox.top + 6);
+    let top = clientY - rootBox.top + 6;
+    // Near the bottom (the sequence text), open upwards.
+    if (top + menuBox.height > rootBox.height - 4)
+      top = clientY - rootBox.top - menuBox.height - 6;
+    top = Math.max(4, top);
     this.menu.style.left = `${left}px`;
     this.menu.style.top = `${top}px`;
     this.menuCol = col;
@@ -2167,17 +2319,80 @@ class Viewer {
       this.hideTip();
       this.requestDraw();
     });
+    // Right-click: the base's menu, or the selection's. Shift + right-click
+    // gives the browser's own.
     this.listen(canvas, "contextmenu", (event) => {
-      if (!this.read) return;
+      if (!this.read || event.shiftKey) return;
       event.preventDefault();
-      this.openMenu(this.columnAt(event.offsetX), event.clientX, event.clientY);
+      this.openMenu(
+        this.columnAt(event.offsetX),
+        event.clientX,
+        event.clientY,
+        {
+          hint: true,
+        },
+      );
     });
-    this.listen(this.seqEl, "contextmenu", (event) => {
+    // In the text: anywhere in its pane but the legend, so the gaps between
+    // groups, the line numbers and the space between lines get the viewer's
+    // menu too. Beside the bases, a selection keeps its menu.
+    this.listen(this.seqPanel, "contextmenu", (event) => {
+      if (!this.read || event.shiftKey) return;
+      if (event.target.closest?.(".abi-tv-legend")) return;
       const span = event.target.closest?.("span[data-col]");
-      if (!this.read || !span) return;
+      const col = span
+        ? Number(span.dataset.col)
+        : this.columnAtPoint(event.clientX, event.clientY);
+      if (col < 0) return;
       event.preventDefault();
-      this.openMenu(Number(span.dataset.col), event.clientX, event.clientY);
+      this.openMenu(col, event.clientX, event.clientY, {
+        onSelection: !span,
+        hint: true,
+      });
     });
+    // Selecting in the text: a press picks the base under (or nearest) the
+    // pointer, a drag extends to wherever the pointer is, Shift extends the
+    // selection. The browser's own text selection is not used: it lost the
+    // selection when a drag ended between lines or past the text.
+    this.listen(this.seqEl, "mousedown", (event) => {
+      if (this.read && event.button !== 1) event.preventDefault();
+    });
+    this.listen(this.seqEl, "pointerdown", (event) => {
+      if (!this.read || event.button !== 0) return;
+      if (event.pointerType === "touch" || (IS_MAC && event.ctrlKey)) return;
+      const col = this.columnAtPoint(event.clientX, event.clientY);
+      if (col < 0) return;
+      this.closeMenu();
+      const anchor =
+        event.shiftKey && this.sel ? (this.selAnchor ?? this.sel[0]) : col;
+      this.textDrag = {
+        pointerId: event.pointerId,
+        anchor,
+        x: event.clientX,
+        y: event.clientY,
+      };
+      this.seqEl.setPointerCapture(event.pointerId);
+      this.selectColumns(anchor, col, false);
+      this.ensureVisible(col, col);
+      // The arrow keys then move or extend it, as in the trace.
+      canvas.focus({ preventScroll: true });
+    });
+    this.listen(this.seqEl, "pointermove", (event) => {
+      const drag = this.textDrag;
+      if (!drag || event.pointerId !== drag.pointerId) return;
+      drag.x = event.clientX;
+      drag.y = event.clientY;
+      this.textDragTo();
+      this.textAutoScroll();
+    });
+    const endTextDrag = (event) => {
+      if (!this.textDrag || event.pointerId !== this.textDrag.pointerId) return;
+      this.textDrag = null;
+      cancelAnimationFrame(this.textScrollFrame);
+      this.textScrollFrame = 0;
+    };
+    this.listen(this.seqEl, "pointerup", endTextDrag);
+    this.listen(this.seqEl, "pointercancel", endTextDrag);
     this.listen(
       canvas,
       "wheel",
@@ -2204,6 +2419,24 @@ class Viewer {
     );
     this.listen(canvas, "keydown", (event) => {
       if (!this.read) return;
+      if (
+        event.key === "ContextMenu" ||
+        (event.shiftKey && event.key === "F10")
+      ) {
+        // The menu for the selection, or the base in the middle of the view.
+        event.preventDefault();
+        const box = canvas.getBoundingClientRect();
+        const col = this.sel
+          ? this.sel[0]
+          : clamp(this.columnAt(canvas.clientWidth / 2), 0, this.read.n - 1);
+        const x = clamp(
+          col * prefs.cellWidth - this.scrollX,
+          8,
+          canvas.clientWidth - 8,
+        );
+        this.openMenu(col, box.left + x, box.top + 24);
+        return;
+      }
       if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
       event.preventDefault();
       event.stopPropagation();
