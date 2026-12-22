@@ -330,6 +330,10 @@ function columnAfterSample(read, sample) {
   return lo;
 }
 
+function traceLengthOf(read) {
+  return Math.min(...read.channels.map((channel) => channel.signal.length));
+}
+
 // The four channels at one trace sample, tallest first.
 function channelsAt(read, position) {
   return read.channels
@@ -548,9 +552,13 @@ const SHORTCUTS = [
   ["Right-click a base", "Trim or copy from that base"],
   ["Right-click the selection", "Copy it or keep only those bases"],
   [`${EDIT_KEY} + click a base`, "Change or remove its call"],
-  [`${EDIT_KEY} + click a peak with no call`, "Add a call there"],
+  [
+    `${EDIT_KEY} + click beside a call`,
+    "Add a call there, at the peak if there is one",
+  ],
   ["Enter, with one base selected", "Change or remove its call"],
   ["A letter in the call editor", "Set the call; Delete removes it"],
+  ["Add a call before or after, in the call editor", "Put a call between two"],
   ["E, Shift + E", "Next or previous edited call"],
   ["Click, Shift-click", "Select bases, in the trace or the text"],
   ["Drag in the text", "Select bases"],
@@ -2512,7 +2520,13 @@ class Viewer {
   // The menu for a base (col), or for the selected bases when col is inside
   // them or onSelection (a right-click beside the text's bases). hint adds a
   // last line about Shift + right-click.
-  openMenu(col, clientX, clientY, { onSelection = false, hint = false } = {}) {
+  // x: where in the trace the menu was asked for (canvas pixels), if there.
+  openMenu(
+    col,
+    clientX,
+    clientY,
+    { onSelection = false, hint = false, x = null } = {},
+  ) {
     const read = this.read;
     if (!read || col < 0 || col >= read.n) return;
     this.hideTip();
@@ -2547,6 +2561,17 @@ class Viewer {
       add("Edit this call…", `${EDIT_KEY}+click`, () =>
         this.openCallEditor(col, clientX, clientY),
       );
+      // Off the call's own peak in the trace: a call can go there.
+      const target = x == null ? null : this.editTargetAt(x);
+      if (target?.kind === "add")
+        add(
+          target.peak ? "Add a call at this peak…" : "Add a call here…",
+          `${EDIT_KEY}+click`,
+          () =>
+            this.openAddEditor(target.col, target.position, clientX, clientY, {
+              peak: target.peak,
+            }),
+        );
       divider();
     }
 
@@ -2756,8 +2781,36 @@ class Viewer {
         : localPeak(read, peak + gap, b);
     const reference = read.localScale?.[col] || read.signalScale;
     if (found && found.height >= reference * 0.12)
-      return { kind: "add", col, position: found.position };
-    return { kind: "call", col };
+      return { kind: "add", col, position: found.position, peak: true };
+    // No clear peak there (a shoulder, or peaks run together): a call can
+    // still go where the click was.
+    return {
+      kind: "add",
+      col,
+      position: clamp(Math.round(sample), 0, traceLengthOf(read) - 1),
+      peak: false,
+    };
+  }
+
+  // Where a call between col and its neighbour on side (-1 before, 1 after)
+  // would go: the tallest peak in the gap, else the gap's middle. Null if
+  // there is no room.
+  gapPosition(col, side) {
+    const read = this.read;
+    const here = read.peak[col];
+    const next = col + side;
+    const width = Math.max(4, read.right[col] - read.left[col]);
+    const there =
+      next >= 0 && next < read.n ? read.peak[next] : here + side * width;
+    const lo = Math.max(0, Math.min(here, there));
+    const hi = Math.min(traceLengthOf(read) - 1, Math.max(here, there));
+    if (hi - lo < 2) return null;
+    const margin = Math.max(1, (hi - lo) * 0.15);
+    const found = localPeak(read, lo + margin, hi - margin);
+    const position = found ? found.position : Math.round((lo + hi) / 2);
+    return position > lo && position < hi
+      ? { position, peak: Boolean(found) }
+      : null;
   }
 
   // The tooltip while the edit key is held: what a click would do.
@@ -2767,7 +2820,7 @@ class Viewer {
     if (target.kind === "removed")
       return `Removed ${target.mark.base} · click to put it back`;
     if (target.kind === "add")
-      return `A peak with no call (${this.betweenText(target.col, target.position)}) · click to add one`;
+      return `${target.peak ? "A peak with no call" : "No call here"} (${this.betweenText(target.col, target.position)}) · click to add one`;
     return `${this.describeColumn(target.col)} · click to change or remove it`;
   }
 
@@ -2778,7 +2831,9 @@ class Viewer {
     if (target.kind === "removed")
       this.openRemovedEditor(target.mark, clientX, clientY);
     else if (target.kind === "add")
-      this.openAddEditor(target.col, target.position, clientX, clientY);
+      this.openAddEditor(target.col, target.position, clientX, clientY, {
+        peak: target.peak,
+      });
     else this.openCallEditor(target.col, clientX, clientY);
   }
 
@@ -2851,11 +2906,14 @@ class Viewer {
   // What the trace supports at sample position, other than skip: the
   // tallest peak, and with a second peak at 20% or more, the IUPAC code for
   // both and the second peak alone.
-  suggestedCalls(position, skip) {
+  suggestedCalls(position, skip, peak = true) {
     const [first, second] = channelsAt(this.read, position);
     const out = [];
     if (!first || first.height <= 0) return out;
-    out.push([first.base, "the tallest peak"]);
+    out.push([
+      first.base,
+      peak ? "the tallest peak" : "the tallest channel here",
+    ]);
     const ratio = Math.round((second.height / first.height) * 100);
     if (ratio >= 20) {
       const code = iupacFor(first.base, second.base);
@@ -2906,6 +2964,23 @@ class Viewer {
         () => this.removeCall(col),
       ),
     );
+    for (const [side, words] of [
+      [-1, "before"],
+      [1, "after"],
+    ]) {
+      const gap = this.gapPosition(col, side);
+      items.push(
+        this.menuItem(
+          `Add a call ${words} this one…`,
+          gap ? this.betweenText(col, gap.position) : "no room",
+          () =>
+            this.openAddEditor(col, gap.position, clientX, clientY, {
+              peak: gap.peak,
+            }),
+          !gap,
+        ),
+      );
+    }
     if (edit?.kind === "changed") {
       const was = edit.was;
       items.push(
@@ -2955,7 +3030,8 @@ class Viewer {
   }
 
   // Add a call at a peak that has none.
-  openAddEditor(col, position, clientX, clientY) {
+  // peak: whether a peak is there (else the call goes where you clicked).
+  openAddEditor(col, position, clientX, clientY, { peak = true } = {}) {
     const read = this.read;
     if (!this.canEditCalls()) return;
     this.hideTip();
@@ -2966,12 +3042,24 @@ class Viewer {
         { position, base: letter },
         { label: `Added ${letter} ${where}`, sample: position, select: true },
       );
-    const items = [this.menuHead(`A peak with no call · ${where}`)];
-    for (const [letter, note] of this.suggestedCalls(position, null))
+    const items = [
+      this.menuHead(
+        `${peak ? "A peak with no call" : "No clear peak here"} · ${where}`,
+      ),
+    ];
+    for (const [letter, note] of this.suggestedCalls(position, null, peak))
       items.push(
         this.suggestItem(`Add ${letter} here`, note, () => add(letter)),
       );
     items.push(this.menuLabel("Or add"), this.letterRow(null, add));
+    items.push(this.menuRule());
+    items.push(
+      this.menuItem(
+        `Edit base ${read.baseIndex[col] + 1}'s call instead`,
+        read.bases[col],
+        () => this.openCallEditor(col, clientX, clientY),
+      ),
+    );
     items.push(
       this.menuHint(
         "Type a letter to add that call. " +
@@ -3177,6 +3265,7 @@ class Viewer {
         event.clientY,
         {
           hint: true,
+          x: event.offsetX,
         },
       );
     });
