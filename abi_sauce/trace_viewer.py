@@ -11,12 +11,15 @@ ingredients once instead of a pre-drawn figure:
 * per-base PHRED qualities;
 * the trim, as half-open display base-index windows: the bases kept, and the
   Mott quality window that the fixed trims are applied inside;
-* per-base secondary-peak measurements and the read's flags (see ``read_qc``).
+* per-base secondary-peak measurements and the read's flags (see ``read_qc``);
+* the read's call edits, if any: which calls you changed or added, what each
+  was, and the calls you removed (see ``call_editing``).
 
 The browser stretches the trace to the current zoom, so changing height, width,
 gain or scroll position never reruns the script. Only a finished trim drag comes
 back, as a display window that ``trim_config_for_display_window`` turns into a
-stored (raw-orientation) ``TrimConfig``.
+stored (raw-orientation) ``TrimConfig``, and a call edit, as a
+``CallEditRequest`` in display orientation.
 """
 
 from __future__ import annotations
@@ -27,8 +30,18 @@ from typing import Any, Final
 
 import numpy as np
 
+from abi_sauce.call_editing import (
+    CALL_LETTERS,
+    CHECKED_QUALITY,
+    apply_call_edits,
+    base_calls_of,
+    call_origins,
+    can_edit_calls,
+    edits_describe,
+    removed_calls,
+)
 from abi_sauce.chromatogram import ChromatogramView
-from abi_sauce.models import SequenceOrientation
+from abi_sauce.models import CallEdits, SequenceOrientation, SequenceRecord
 from abi_sauce.orientation import complement_sequence
 from abi_sauce.read_qc import (
     MIXED_FLAG_MIN_COUNT,
@@ -36,11 +49,12 @@ from abi_sauce.read_qc import (
     MIXED_PEAK_RATIO,
     ReadFlag,
     SecondaryPeaks,
+    measure_secondary_peaks,
 )
 from abi_sauce.trace_coordinates import display_trim_start
 from abi_sauce.trimming import TrimConfig, TrimResult
 
-TRACE_VIEWER_PAYLOAD_VERSION: Final[int] = 2
+TRACE_VIEWER_PAYLOAD_VERSION: Final[int] = 3
 MISSING_QUALITY: Final[int] = 255
 
 
@@ -127,6 +141,154 @@ def parse_orientation_request(value: object) -> OrientationRequest | None:
     )
 
 
+CALL_EDIT_ACTIONS: Final[frozenset[str]] = frozenset(
+    {"set", "remove", "add", "restore", "restore_removed", "restore_all"}
+)
+
+
+@dataclass(frozen=True, slots=True)
+class CallEditRequest:
+    """A call edit from the viewer, in the orientation it was shown in.
+
+    ``set``, ``remove`` and ``restore`` name a call by its display ``index``;
+    ``add`` places a call at the display trace sample ``position``;
+    ``restore_removed`` names a removed call by its raw ``source`` index;
+    ``restore_all`` puts back all of the base caller's calls. ``base`` is the
+    letter as shown, for ``set`` and ``add``.
+    """
+
+    record: str
+    orientation: SequenceOrientation
+    action: str
+    index: int | None = None
+    position: int | None = None
+    base: str | None = None
+    source: int | None = None
+
+
+def _whole(value: object) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
+
+
+def parse_call_request(value: object) -> CallEditRequest | None:
+    """Validate the component's ``call`` trigger; return None if malformed."""
+    if not isinstance(value, dict):
+        return None
+    record = value.get("record")
+    orientation = value.get("orientation")
+    action = value.get("action")
+    if (
+        not isinstance(record, str)
+        or not record
+        or orientation not in ("forward", "reverse_complement")
+        or action not in CALL_EDIT_ACTIONS
+    ):
+        return None
+    index = _whole(value.get("index"))
+    position = _whole(value.get("position"))
+    source = _whole(value.get("source"))
+    base = value.get("base")
+    if isinstance(base, str):
+        base = base.upper()
+    if action in ("set", "add") and (
+        not isinstance(base, str) or base not in CALL_LETTERS
+    ):
+        return None
+    if action in ("set", "remove", "restore") and index is None:
+        return None
+    if action == "add" and position is None:
+        return None
+    if action == "restore_removed" and source is None:
+        return None
+    return CallEditRequest(
+        record=record,
+        orientation=orientation,
+        action=action,
+        index=index,
+        position=position,
+        base=base if isinstance(base, str) else None,
+        source=source,
+    )
+
+
+def build_call_edit_marks(
+    record: SequenceRecord,
+    *,
+    trace_length: int,
+) -> dict[str, Any]:
+    """The read's call edits for the viewer, in display orientation.
+
+    ``calls`` holds ``[display index, kind, was base, was quality, was second
+    peak %, was second base]`` for each call you changed (kind ``changed``)
+    or added (``added``, with no ``was``); ``removed`` holds ``[display
+    sample, base, quality, raw source, second peak %, second base]`` for each
+    call you removed, in display order. The second peaks are measured on the
+    base caller's calls, to say why a call was worth editing.
+    """
+    editable = can_edit_calls(record) and edits_describe(record)
+    marks: dict[str, Any] = {
+        "editable": editable,
+        "count": 0 if record.call_edits is None else record.call_edits.count,
+        "checked_quality": CHECKED_QUALITY,
+        "calls": [],
+        "removed": [],
+    }
+    if record.call_edits is None or not editable:
+        return marks
+    forward = record.orientation == "forward"
+    base = base_calls_of(record)
+    origins = call_origins(record)
+    length = len(origins)
+
+    def shown(letter: str) -> str:
+        return letter if forward else complement_sequence(letter)
+
+    original = measure_secondary_peaks(apply_call_edits(record, CallEdits()))
+
+    def second_peak(source: int) -> list[Any]:
+        ratio = int(original.ratio_percent[source])
+        letter = original.second_base[source]
+        return [ratio, shown(letter) if ratio and letter != " " else None]
+
+    calls: list[list[Any]] = []
+    for index, origin in enumerate(origins):
+        if origin.kind == "kept":
+            continue
+        display_index = index if forward else length - 1 - index
+        if origin.kind == "changed":
+            was_quality = (
+                None if base.qualities is None else base.qualities[origin.source]
+            )
+            calls.append(
+                [
+                    display_index,
+                    "changed",
+                    shown(base.sequence[origin.source]),
+                    was_quality,
+                    *second_peak(origin.source),
+                ]
+            )
+        else:
+            calls.append([display_index, "added", None, None, 0, None])
+    removed: list[list[Any]] = [
+        [
+            call.position if forward else trace_length - 1 - call.position,
+            shown(call.base),
+            call.quality,
+            call.source,
+            *second_peak(call.source),
+        ]
+        for call in removed_calls(record)
+    ]
+    calls.sort(key=lambda mark: int(mark[0]))
+    removed.sort(key=lambda mark: int(mark[0]))
+    marks["calls"] = calls
+    marks["removed"] = removed
+    return marks
+
+
 @dataclass(frozen=True, slots=True)
 class DisplayTrimWindows:
     """Trim windows in display base-index space (half-open ``[start, end)``)."""
@@ -207,13 +369,15 @@ def build_trace_viewer_payload(
     display_name: str | None = None,
     secondary_peaks: SecondaryPeaks | None = None,
     flags: tuple[ReadFlag, ...] = (),
+    call_marks: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Return the JSON-ready component payload for one renderable chromatogram.
 
     ``view`` is the display-oriented raw view (``build_chromatogram_view``);
     ``qualities`` and ``secondary_peaks`` are in raw orientation. ``flags`` are
     the read's flags other than mixed peaks, which the browser recounts as the
-    trim lines move.
+    trim lines move. ``call_marks`` are the read's call edits
+    (``build_call_edit_marks``); without them the calls can't be edited.
     """
     if not view.is_renderable:
         raise ValueError("Chromatogram view is not renderable")
@@ -311,6 +475,17 @@ def build_trace_viewer_payload(
             "min_length": min_length,
             "passed_min_length": trim_result.passed_min_length,
         },
+        "edits": (
+            call_marks
+            if call_marks is not None
+            else {
+                "editable": False,
+                "count": 0,
+                "checked_quality": CHECKED_QUALITY,
+                "calls": [],
+                "removed": [],
+            }
+        ),
     }
 
 
@@ -355,13 +530,17 @@ def _encode_array(array: np.ndarray) -> dict[str, str]:
 
 
 __all__ = [
+    "CALL_EDIT_ACTIONS",
+    "CallEditRequest",
     "DisplayTrimWindows",
     "MISSING_QUALITY",
     "OrientationRequest",
     "TRACE_VIEWER_PAYLOAD_VERSION",
     "TrimWindowRequest",
+    "build_call_edit_marks",
     "build_trace_viewer_payload",
     "display_trim_windows",
+    "parse_call_request",
     "parse_history_request",
     "parse_navigation_request",
     "parse_orientation_request",

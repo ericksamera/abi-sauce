@@ -31,7 +31,7 @@ const MIN_FILL_HEIGHT = 520;
 const MIN_TRACE_HEIGHT = 200;
 const MIN_BOTTOM_HEIGHT = 96;
 const DEFAULT_BOTTOM_SHARE = 0.32;
-const BOTTOM_TABS = ["sequence", "details", "flags"];
+const BOTTOM_TABS = ["sequence", "details", "flags", "edits"];
 const MAX_FLAG_ROWS = 500;
 // Auto-scale: the 85th-percentile called peak within LOCAL_WINDOW bases on
 // each side fills AUTO_SCALE_FILL of the trace area. Quiet stretches are never
@@ -86,6 +86,11 @@ const DARK_TRACE = {
   N: "#f472b6",
 };
 const FLAG_COLOUR = "#f59e0b";
+// A call you removed: a red line where it was.
+const REMOVED_COLOUR = "#ef4444";
+// The letters a call can be: the four bases, the IUPAC codes, and N.
+const CALL_LETTERS = "ACGTRYKMSWBDHVN";
+const IUPAC_PAIRS = { AG: "R", CT: "Y", GT: "K", AC: "M", CG: "S", AT: "W" };
 
 // IUPAC codes a search may use, as the set of bases each one stands for.
 const IUPAC = {
@@ -139,6 +144,15 @@ const AUTOSCROLL_EDGE = 5;
 const IS_MAC = /Mac|iPhone|iPad/.test(
   navigator.platform || navigator.userAgent || "",
 );
+// So the call editor's click is Command-click on a Mac, Ctrl-click elsewhere.
+const EDIT_KEY = IS_MAC ? "⌘" : "Ctrl";
+function isEditClick(event) {
+  return IS_MAC ? event.metaKey : event.ctrlKey;
+}
+
+function iupacFor(a, b) {
+  return IUPAC_PAIRS[[a, b].sort().join("")] || null;
+}
 
 const prefs = loadPrefs();
 const viewByRead = new Map();
@@ -244,7 +258,103 @@ function buildRead(data) {
   read.localScale = localSignalScale(heights, read.signalScale);
   read.columnMax = columnMaxima(read);
   read.hasQuality = !read.qc.flags.some((flag) => flag.kind === "no_quality");
+  read.edits = buildEdits(data.edits, read);
   return read;
+}
+
+// The read's call edits, by column: which calls you changed or added (and
+// what each was), and where the calls you removed were.
+function buildEdits(edits, read) {
+  const byCol = new Map();
+  for (const [
+    index,
+    kind,
+    was,
+    wasQuality,
+    wasRatio,
+    wasSecond,
+  ] of edits?.calls || []) {
+    const col = columnForIndex(read, index);
+    if (col < read.n && read.baseIndex[col] === index)
+      byCol.set(col, { kind, was, wasQuality, wasRatio, wasSecond });
+  }
+  const removed = (edits?.removed || []).map(
+    ([position, base, quality, source, ratio, second]) => ({
+      position,
+      base,
+      quality,
+      source,
+      ratio,
+      second,
+      col: columnForSample(read, position),
+      // The call it sat before, in the text (read.n: after the last call).
+      before: columnAfterSample(read, position),
+    }),
+  );
+  const stops = new Set(byCol.keys());
+  for (const mark of removed) stops.add(Math.min(mark.col, read.n - 1));
+  return {
+    editable: Boolean(edits?.editable),
+    count: Number(edits?.count) || 0,
+    checkedQuality: edits?.checked_quality ?? 40,
+    byCol,
+    removed,
+    cols: [...stops].sort((a, b) => a - b),
+  };
+}
+
+// The column whose span holds trace sample s (columns are in trace order).
+function columnForSample(read, sample) {
+  let lo = 0;
+  let hi = read.n - 1;
+  let found = 0;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (read.left[mid] <= sample) {
+      found = mid;
+      lo = mid + 1;
+    } else hi = mid - 1;
+  }
+  return found;
+}
+
+// The first column whose peak comes after trace sample s.
+function columnAfterSample(read, sample) {
+  let lo = 0;
+  let hi = read.n;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (read.peak[mid] <= sample) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+// The four channels at one trace sample, tallest first.
+function channelsAt(read, position) {
+  return read.channels
+    .map((channel) => ({
+      base: channel.base,
+      height: channel.signal[position] || 0,
+    }))
+    .sort((a, b) => b.height - a.height);
+}
+
+// The tallest local maximum of any channel in samples [from, to], or null.
+function localPeak(read, from, to) {
+  let best = null;
+  for (const channel of read.channels) {
+    const signal = channel.signal;
+    const lo = Math.max(1, Math.ceil(from));
+    const hi = Math.min(signal.length - 2, Math.floor(to));
+    for (let s = lo; s <= hi; s += 1) {
+      const value = signal[s];
+      if (value >= signal[s - 1] && value > signal[s + 1])
+        if (!best || value > best.height)
+          best = { position: s, base: channel.base, height: value };
+    }
+  }
+  return best;
 }
 
 // Height of each column's called peak (tallest channel for N and other codes).
@@ -437,6 +547,11 @@ const SHORTCUTS = [
   ["Drag a dashed line", "Move a trim edge"],
   ["Right-click a base", "Trim or copy from that base"],
   ["Right-click the selection", "Copy it or keep only those bases"],
+  [`${EDIT_KEY} + click a base`, "Change or remove its call"],
+  [`${EDIT_KEY} + click a peak with no call`, "Add a call there"],
+  ["Enter, with one base selected", "Change or remove its call"],
+  ["A letter in the call editor", "Set the call; Delete removes it"],
+  ["E, Shift + E", "Next or previous edited call"],
   ["Click, Shift-click", "Select bases, in the trace or the text"],
   ["Drag in the text", "Select bases"],
   ["Shift + right-click", "The browser's own menu"],
@@ -447,7 +562,7 @@ const SHORTCUTS = [
   ["Enter, Shift + Enter", "Next or previous match (in Find)"],
   ["[ and ]", "Previous or next sample"],
   ["Home, End", "Jump to the start or end of the kept region"],
-  ["Ctrl/Cmd + Z", "Undo the last trim change (Shift to redo)"],
+  ["Ctrl/Cmd + Z", "Undo the last trim change or call edit (Shift to redo)"],
   ["Esc", "Clear the selection or close a menu"],
 ];
 
@@ -496,6 +611,7 @@ const TEMPLATE = `
       <button type="button" role="tab" class="abi-tv-tab" data-tab="sequence">Sequence</button>
       <button type="button" role="tab" class="abi-tv-tab" data-tab="details">Read details</button>
       <button type="button" role="tab" class="abi-tv-tab" data-tab="flags">Flagged bases</button>
+      <button type="button" role="tab" class="abi-tv-tab" data-tab="edits" hidden>Edits</button>
       <span class="abi-tv-spacer"></span>
       <span class="abi-tv-seqtools">
         <span class="abi-tv-seg" role="group" aria-label="Sequence text colouring">
@@ -515,13 +631,15 @@ const TEMPLATE = `
         <span class="abi-tv-legend-quality"><span class="abi-tv-sample abi-tv-q-lo">ACG</span>Q under ${Q_LOW}</span>
         <span class="abi-tv-legend-quality"><span class="abi-tv-sample abi-tv-q-mid">ACG</span>Q ${Q_LOW}–${Q_MID - 1}</span>
         <span><span class="abi-tv-sample abi-tv-cut">ACGT</span>trimmed</span>
+        <span class="abi-tv-legend-edits" hidden><span class="abi-tv-sample abi-tv-edited">A</span>a call you changed or added, <span class="abi-tv-sample abi-tv-removed-before">C</span>where you removed one</span>
         <span><span class="abi-tv-sw abi-tv-sw-hatch"></span>removed by quality trimming (fixed trims apply inside it)</span>
       </div>
     </div>
     <div class="abi-tv-panel" data-panel="details" role="tabpanel" hidden><dl class="abi-tv-details"></dl></div>
     <div class="abi-tv-panel" data-panel="flags" role="tabpanel" hidden><div class="abi-tv-flaglist"></div></div>
+    <div class="abi-tv-panel" data-panel="edits" role="tabpanel" hidden><div class="abi-tv-editlist"></div></div>
   </div>
-  <div class="abi-tv-menu" role="menu" hidden></div>
+  <div class="abi-tv-menu" role="menu" tabindex="-1" hidden></div>
   <span class="abi-tv-probe"></span>
 `;
 
@@ -572,10 +690,12 @@ class Viewer {
     this.collapseBtn = $(".abi-tv-collapse");
     this.tabButtons = [...this.root.querySelectorAll(".abi-tv-tab")];
     this.flagsTab = $('.abi-tv-tab[data-tab="flags"]');
+    this.editsTab = $('.abi-tv-tab[data-tab="edits"]');
     this.panels = [...this.root.querySelectorAll(".abi-tv-panel")];
     this.seqToolsEl = $(".abi-tv-seqtools");
     this.detailsEl = $(".abi-tv-details");
     this.flagListEl = $(".abi-tv-flaglist");
+    this.editListEl = $(".abi-tv-editlist");
 
     this.read = null;
     this.setTrigger = null;
@@ -593,6 +713,11 @@ class Viewer {
     this.pending = false;
     this.pendingTimer = 0;
     this.pendingLabel = null;
+    // The call editor while it is open, and the call edit awaiting a rerun.
+    this.editor = null;
+    this.editFocus = null;
+    this.callPending = false;
+    this.textEdit = null;
     this.toastTimer = 0;
     this.spans = [];
     this.perLine = 0;
@@ -658,14 +783,20 @@ class Viewer {
     const signature = [
       data.record,
       data.orientation,
-      data.bases.length,
+      data.bases,
       JSON.stringify(data.trim),
+      JSON.stringify(data.edits || null),
       ...data.channels.map((channel) => channel.b64.length),
     ].join("\u0000");
     if (signature === this.signature) {
       // Same read and trim (for example a rerun caused by another widget, or a
       // trim request that Python left unchanged): just drop any pending change.
       if (this.pending) this.resetKeep();
+      if (this.callPending) {
+        this.callPending = false;
+        this.pendingLabel = null;
+        this.editFocus = null;
+      }
       this.updateStatus();
       this.fitToWindow();
       this.requestDraw();
@@ -676,6 +807,9 @@ class Viewer {
 
     const previousKey = this.read?.key;
     const announce = this.pendingLabel;
+    const editFocus = this.editFocus;
+    this.callPending = false;
+    this.editFocus = null;
     this.saveView();
     this.read = buildRead(data);
     this.keep = {
@@ -700,6 +834,7 @@ class Viewer {
     );
     this.computeFlags();
     this.runFind(false);
+    if (sameRead) this.keepEditInPlace(editFocus);
     this.renderSequence(true);
     this.updateStatus();
     this.fitToWindow();
@@ -787,6 +922,7 @@ class Viewer {
         mixed >= read.qc.mixed_min_fraction * kept);
     this.renderDetails();
     this.renderFlagList();
+    this.renderEditList();
   }
 
   // ---- panes ----------------------------------------------------------------
@@ -850,8 +986,14 @@ class Viewer {
     this.bottomEl.style.height = `${height}px`;
   }
 
-  applyTab() {
+  // The tab shown: the Edits tab only for a read whose calls can be edited.
+  currentTab() {
     const tab = prefs.bottomTab;
+    return tab === "edits" && this.editsTab.hidden ? "sequence" : tab;
+  }
+
+  applyTab() {
+    const tab = this.currentTab();
     for (const button of this.tabButtons) {
       button.setAttribute("aria-selected", String(button.dataset.tab === tab));
     }
@@ -866,6 +1008,226 @@ class Viewer {
     this.applyTab();
     this.layoutBottom();
     if (tab === "sequence") this.renderSequence(true);
+  }
+
+  // Why the base caller's call was flagged, or "not flagged": its letter,
+  // its second peak (measured on the base caller's calls) and its quality.
+  originalReason(was, quality, ratio, second) {
+    const read = this.read;
+    const reasons = [];
+    if (was === "N") reasons.push("N: no base called");
+    else if (!"ACGT".includes(was)) reasons.push(`mixed call (${was})`);
+    if (second && ratio >= (read.qc.mixed_ratio_percent ?? 35))
+      reasons.push(`second peak ${second} at ${ratio}%`);
+    if (
+      read.hasQuality &&
+      quality != null &&
+      quality !== MISSING_QUALITY &&
+      quality < Q_LOW
+    )
+      reasons.push(`low quality, Q${quality}`);
+    return reasons.length ? reasons.join("; ") : "not flagged";
+  }
+
+  // Every edit, in trace order: what the base caller called, what the call
+  // is now, and how to undo it on its own.
+  editRows() {
+    const read = this.read;
+    const edits = read.edits;
+    const checked = `Q${edits.checkedQuality}`;
+    const rows = [];
+    for (const [col, edit] of edits.byCol) {
+      const number = read.baseIndex[col] + 1;
+      const now = read.bases[col];
+      if (edit.kind === "added") {
+        rows.push({
+          col,
+          order: read.peak[col],
+          base: String(number),
+          was: "—",
+          now,
+          quality: read.hasQuality ? `new, ${checked}` : "new",
+          why: "a peak with no call",
+          undo: "Remove it",
+          action: () => this.removeCall(col),
+        });
+      } else {
+        const wasQuality =
+          read.hasQuality && edit.wasQuality != null
+            ? `Q${edit.wasQuality} → ${checked}`
+            : "—";
+        rows.push({
+          col,
+          order: read.peak[col],
+          base: String(number),
+          was: edit.was,
+          now,
+          quality: wasQuality,
+          why: this.originalReason(
+            edit.was,
+            edit.wasQuality,
+            edit.wasRatio,
+            edit.wasSecond,
+          ),
+          undo: `Restore ${edit.was}`,
+          action: () =>
+            this.requestCall(
+              "restore",
+              { index: read.baseIndex[col] },
+              {
+                label: `Base ${number} back to ${edit.was}`,
+                sample: read.peak[col],
+                select: true,
+              },
+            ),
+        });
+      }
+    }
+    for (const mark of edits.removed) {
+      const where = this.betweenText(mark.col, mark.position);
+      rows.push({
+        col: Math.min(mark.col, read.n - 1),
+        order: mark.position,
+        base: where.replace(/^(between |before |after )bases? /, "$1"),
+        was: mark.base,
+        now: "—",
+        quality:
+          read.hasQuality && mark.quality != null ? `Q${mark.quality}` : "—",
+        why: this.originalReason(
+          mark.base,
+          mark.quality,
+          mark.ratio,
+          mark.second,
+        ),
+        undo: "Put it back",
+        action: () =>
+          this.requestCall(
+            "restore_removed",
+            { source: mark.source },
+            {
+              label: `Put back ${mark.base} ${where}`,
+              sample: mark.position,
+              select: true,
+            },
+          ),
+      });
+    }
+    return rows.sort((a, b) => a.order - b.order);
+  }
+
+  renderEditList() {
+    const read = this.read;
+    if (!read) return;
+    const editable = this.canEditCalls();
+    const wasHidden = this.editsTab.hidden;
+    this.editsTab.hidden = !editable;
+    const count = read.edits.count;
+    this.editsTab.textContent = count ? `Edits · ${count}` : "Edits";
+    this.root.querySelector(".abi-tv-legend-edits").hidden = !count;
+    if (wasHidden !== this.editsTab.hidden) this.applyTab();
+    if (!editable) {
+      this.editListEl.replaceChildren();
+      return;
+    }
+    if (!count) {
+      const empty = document.createElement("p");
+      empty.className = "abi-tv-empty";
+      empty.textContent =
+        `No calls edited. ${EDIT_KEY}+click a base to change or remove its call, ` +
+        "or a peak with no call to add one. The trace itself never changes.";
+      this.editListEl.replaceChildren(empty);
+      return;
+    }
+    const table = document.createElement("table");
+    table.className = "abi-tv-flagtable abi-tv-edittable";
+    const head = table.createTHead().insertRow();
+    for (const [label, kind] of [
+      ["Base", "num"],
+      ["Was", "call"],
+      ["Now", "call"],
+      ["Quality", "num"],
+      ["Why it was flagged", ""],
+      ["", ""],
+    ]) {
+      const th = document.createElement("th");
+      th.textContent = label;
+      if (kind === "num") th.className = "abi-tv-num";
+      else if (kind === "call") th.className = "abi-tv-call";
+      head.appendChild(th);
+    }
+    const body = table.createTBody();
+    for (const edit of this.editRows()) {
+      const row = body.insertRow();
+      row.dataset.col = String(edit.col);
+      for (const [text, kind] of [
+        [edit.base, "num"],
+        [edit.was, "call"],
+        [edit.now, "call"],
+        [edit.quality, "num"],
+        [edit.why, ""],
+      ]) {
+        const cell = row.insertCell();
+        cell.textContent = text;
+        if (kind === "num") cell.className = "abi-tv-num";
+        else if (kind === "call") cell.className = "abi-tv-call";
+      }
+      const cell = row.insertCell();
+      cell.className = "abi-tv-num";
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "abi-tv-btn abi-tv-btn-small";
+      button.textContent = edit.undo;
+      button.addEventListener("click", (event) => {
+        event.stopPropagation();
+        edit.action();
+      });
+      cell.appendChild(button);
+    }
+    const foot = document.createElement("div");
+    foot.className = "abi-tv-editfoot";
+    const all = document.createElement("button");
+    all.type = "button";
+    all.className = "abi-tv-btn abi-tv-btn-small";
+    all.textContent =
+      count === 1 ? "Restore the base caller's call" : `Restore all ${count}`;
+    all.addEventListener("click", () =>
+      this.requestCall(
+        "restore_all",
+        {},
+        {
+          label: `Restored the base caller's calls (${count} edit${count === 1 ? "" : "s"})`,
+          sample: null,
+          select: false,
+        },
+      ),
+    );
+    const note = document.createElement("span");
+    note.className = "abi-tv-editnote";
+    note.textContent =
+      "Each edit can be undone on its own, in any order, and Ctrl+Z undoes " +
+      "the last one. The base caller's calls are never thrown away. Exports, " +
+      "BLAST, alignments and assemblies use the calls as they are now.";
+    foot.append(all, note);
+    this.editListEl.replaceChildren(table, foot);
+  }
+
+  editSummary() {
+    const edits = this.read.edits;
+    if (!edits.count) return `None · ${EDIT_KEY}+click a base to edit its call`;
+    let changed = 0;
+    let added = 0;
+    for (const edit of edits.byCol.values())
+      if (edit.kind === "added") added += 1;
+      else changed += 1;
+    const parts = [];
+    if (changed) parts.push(`${changed} changed`);
+    if (added) parts.push(`${added} added`);
+    if (edits.removed.length) parts.push(`${edits.removed.length} removed`);
+    const checked =
+      changed || added
+        ? ` · Q${edits.checkedQuality} for each call you set`
+        : "";
+    return `${parts.join(", ")}${checked}`;
   }
 
   renderDetails() {
@@ -923,6 +1285,7 @@ class Viewer {
         withQuality ? `${good} of ${counted}` : "—",
       ],
       ["Mixed peaks, kept", String(this.mixedKept)],
+      ...(read.edits.editable ? [["Calls edited", this.editSummary()]] : []),
       [
         "Minimum length",
         `${trim.min_length} bp${trim.passed_min_length === false ? " · not met" : ""}`,
@@ -1335,6 +1698,45 @@ class Viewer {
       );
     }
 
+    // Calls you changed or added: a line under the letter (and a dot under
+    // that for a call you added). Calls you removed: a red line where each
+    // was, faint down through the trace.
+    const edits = read.edits;
+    if (edits.byCol.size) {
+      ctx.fillStyle = p.text;
+      const inset = cw > 6 ? 1.5 : 0;
+      for (const [col, edit] of edits.byCol) {
+        if (col < first || col > last) continue;
+        ctx.fillRect(
+          X(col) + inset,
+          LAYOUT.flagTop,
+          Math.max(1, cw - inset * 2),
+          2.5,
+        );
+        if (edit.kind === "added" && cw >= 4) {
+          ctx.beginPath();
+          ctx.arc(X(col) + cw / 2, LAYOUT.flagTop + 6.5, 2, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+    }
+    if (edits.removed.length) {
+      ctx.fillStyle = REMOVED_COLOUR;
+      for (const mark of edits.removed) {
+        if (mark.col < first - 1 || mark.col > last + 1) continue;
+        const x = this.sampleX(mark.col, mark.position);
+        ctx.fillRect(
+          x - 1,
+          LAYOUT.letterCenter - 8,
+          2,
+          LAYOUT.flagTop + 3 - (LAYOUT.letterCenter - 8),
+        );
+        ctx.globalAlpha = 0.4;
+        ctx.fillRect(x - 0.5, traceTop, 1, bottom - traceTop);
+        ctx.globalAlpha = 1;
+      }
+    }
+
     // Ruler (1-based base numbers in display orientation).
     const step = cw >= LETTER_MIN_CELL ? 10 : cw >= 3 ? 50 : 100;
     ctx.font = `11px ${p.font}`;
@@ -1605,6 +2007,12 @@ class Viewer {
     if (!read) return;
     const inHit = new Uint8Array(read.n);
     for (const [a, b] of this.hits) inHit.fill(1, a, b + 1);
+    const removedBefore = new Set();
+    let removedAfterLast = false;
+    for (const mark of read.edits.removed) {
+      if (mark.before < read.n) removedBefore.add(mark.before);
+      else removedAfterLast = true;
+    }
     for (let col = 0; col < read.n; col += 1) {
       const span = this.spans[col];
       if (!span) continue;
@@ -1618,6 +2026,10 @@ class Viewer {
       if (!kept) classes.push("abi-tv-cut");
       else if (read.mixed[col] === 1) classes.push("abi-tv-mixed");
       if (inHit[col]) classes.push("abi-tv-hit");
+      if (read.edits.byCol.has(col)) classes.push("abi-tv-edited");
+      if (removedBefore.has(col)) classes.push("abi-tv-removed-before");
+      if (removedAfterLast && col === read.n - 1)
+        classes.push("abi-tv-removed-after");
       span.className = classes.join(" ");
     }
   }
@@ -1814,7 +2226,10 @@ class Viewer {
   }
 
   stepFlag(direction) {
-    const columns = this.flagCols;
+    this.stepColumns(this.flagCols, direction);
+  }
+
+  stepColumns(columns, direction) {
     if (!columns.length) return;
     const from = this.sel
       ? direction > 0
@@ -1857,6 +2272,21 @@ class Viewer {
       );
     }
     if (!badges.length) badges.push(this.badge("No flags", "ok"));
+    if (read.edits.count) {
+      const count = read.edits.count;
+      const edited = this.badge(
+        `${count} call${count === 1 ? "" : "s"} edited`,
+        "edit",
+      );
+      // It opens the Edits tab.
+      const open = document.createElement("button");
+      open.type = "button";
+      open.className = "abi-tv-badge-btn";
+      open.title = "Show the edits (E and Shift + E step through them)";
+      open.addEventListener("click", () => this.showTab("edits"));
+      open.appendChild(edited);
+      badges.push(open);
+    }
     this.flagsEl.replaceChildren(...badges);
     this.nextFlagBtn.hidden = this.flagCols.length === 0;
     this.nextFlagBtn.textContent = `Next flag · ${this.flagCols.length}`;
@@ -1903,6 +2333,16 @@ class Viewer {
       parts.push(`second peak ${second} at ${read.secondRatio[col]}%`);
     } else if (read.mixed[col] === 1) {
       parts.push("mixed call");
+    }
+    const edit = read.edits?.byCol.get(col);
+    if (edit?.kind === "changed") {
+      const wasQuality =
+        edit.wasQuality != null && read.hasQuality
+          ? ` Q${edit.wasQuality}`
+          : "";
+      parts.push(`you changed it, was ${edit.was}${wasQuality}`);
+    } else if (edit?.kind === "added") {
+      parts.push("you added it");
     }
     return parts.join(" · ");
   }
@@ -2103,6 +2543,13 @@ class Viewer {
       items.push(rule);
     };
 
+    if (this.canEditCalls()) {
+      add("Edit this call…", `${EDIT_KEY}+click`, () =>
+        this.openCallEditor(col, clientX, clientY),
+      );
+      divider();
+    }
+
     const canTrimBefore = inQualityWindow && index < keep.end;
     add(
       "Trim before this base",
@@ -2214,7 +2661,11 @@ class Viewer {
     return item;
   }
 
-  showMenu(items, clientX, clientY, col, hint) {
+  // editor: the call editor's state, when this menu is the call editor
+  // (typing a letter then applies it).
+  showMenu(items, clientX, clientY, col, hint, editor = null) {
+    this.editor = editor;
+    this.menu.classList.toggle("abi-tv-editor", Boolean(editor));
     if (hint) {
       const line = document.createElement("div");
       line.className = "abi-tv-menu-hint";
@@ -2238,15 +2689,392 @@ class Viewer {
     this.menu.style.left = `${left}px`;
     this.menu.style.top = `${top}px`;
     this.menuCol = col;
-    this.menu.querySelector("button:not(:disabled)")?.focus({
-      preventScroll: true,
-    });
+    // The call editor focuses what the trace suggests, if anything, so Enter
+    // takes it; else itself, so no letter looks chosen. Letters are typed.
+    const focus = editor
+      ? this.menu.querySelector(".abi-tv-suggest") || this.menu
+      : this.menu.querySelector("button:not(:disabled)");
+    focus?.focus({ preventScroll: true });
   }
 
   closeMenu() {
+    this.editor = null;
     if (this.menu.hidden) return;
     this.menu.hidden = true;
     this.menu.replaceChildren();
+  }
+
+  // ---- call editing ---------------------------------------------------------
+
+  canEditCalls() {
+    return Boolean(
+      this.setTrigger && this.ui.can_edit_calls && this.read?.edits.editable,
+    );
+  }
+
+  // Screen x of trace sample s, drawn in column col.
+  sampleX(col, sample) {
+    const read = this.read;
+    const cw = prefs.cellWidth;
+    const width = read.right[col] - read.left[col];
+    const u = width > 0 ? (sample - read.left[col]) / width : 0.5;
+    return (col + u) * cw - this.scrollX;
+  }
+
+  // A removed call's mark within a few pixels of x, or null.
+  removedNear(x) {
+    const read = this.read;
+    const reach = Math.max(4, prefs.cellWidth * 0.3);
+    let best = null;
+    for (const mark of read.edits.removed) {
+      const distance = Math.abs(this.sampleX(mark.col, mark.position) - x);
+      if (distance <= reach && (!best || distance < best.distance))
+        best = { mark, distance };
+    }
+    return best?.mark || null;
+  }
+
+  // What an edit click at x would edit: a removed call's mark, the call of
+  // the column, or a peak in it that has no call of its own.
+  editTargetAt(x) {
+    const read = this.read;
+    const col = this.columnAt(x);
+    if (!read || col < 0 || col >= read.n) return null;
+    const removed = this.removedNear(x);
+    if (removed) return { kind: "removed", col, mark: removed };
+    const a = read.left[col];
+    const b = read.right[col];
+    const peak = read.peak[col];
+    if (!(b > a)) return { kind: "call", col };
+    const width = b - a;
+    const sample = a + ((x + this.scrollX) / prefs.cellWidth - col) * width;
+    if (Math.abs(sample - peak) <= width * 0.3) return { kind: "call", col };
+    const gap = Math.max(2, width * 0.2);
+    const found =
+      sample < peak
+        ? localPeak(read, a, peak - gap)
+        : localPeak(read, peak + gap, b);
+    const reference = read.localScale?.[col] || read.signalScale;
+    if (found && found.height >= reference * 0.12)
+      return { kind: "add", col, position: found.position };
+    return { kind: "call", col };
+  }
+
+  // The tooltip while the edit key is held: what a click would do.
+  editTipAt(x) {
+    const target = this.editTargetAt(x);
+    if (!target) return "";
+    if (target.kind === "removed")
+      return `Removed ${target.mark.base} · click to put it back`;
+    if (target.kind === "add")
+      return `A peak with no call (${this.betweenText(target.col, target.position)}) · click to add one`;
+    return `${this.describeColumn(target.col)} · click to change or remove it`;
+  }
+
+  openEditorAt(x, clientX, clientY) {
+    if (!this.canEditCalls()) return;
+    const target = this.editTargetAt(x);
+    if (!target) return;
+    if (target.kind === "removed")
+      this.openRemovedEditor(target.mark, clientX, clientY);
+    else if (target.kind === "add")
+      this.openAddEditor(target.col, target.position, clientX, clientY);
+    else this.openCallEditor(target.col, clientX, clientY);
+  }
+
+  // Where a sample sits among the calls, in words.
+  betweenText(col, position) {
+    const read = this.read;
+    const left = position < read.peak[col] ? col - 1 : col;
+    if (left < 0) return `before base ${read.baseIndex[0] + 1}`;
+    if (left >= read.n - 1)
+      return `after base ${read.baseIndex[read.n - 1] + 1}`;
+    return `between bases ${read.baseIndex[left] + 1} and ${read.baseIndex[left + 1] + 1}`;
+  }
+
+  suggestItem(label, note, action) {
+    const item = this.menuItem(label, note, action);
+    item.classList.add("abi-tv-suggest");
+    return item;
+  }
+
+  menuHead(text) {
+    const header = document.createElement("div");
+    header.className = "abi-tv-menu-head";
+    header.textContent = text;
+    return header;
+  }
+
+  menuLabel(text) {
+    const label = document.createElement("div");
+    label.className = "abi-tv-menu-label";
+    label.textContent = text;
+    return label;
+  }
+
+  menuRule() {
+    const rule = document.createElement("div");
+    rule.className = "abi-tv-menu-rule";
+    return rule;
+  }
+
+  menuHint(text) {
+    const line = document.createElement("div");
+    line.className = "abi-tv-menu-hint";
+    line.textContent = text;
+    return line;
+  }
+
+  // One button per base; current (if any) is the call as it stands.
+  letterRow(current, apply) {
+    const row = document.createElement("div");
+    row.className = "abi-tv-letters";
+    row.setAttribute("role", "group");
+    for (const letter of "ACGTN") {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = `abi-tv-letter abi-tv-letter-${letter}`;
+      button.textContent = letter;
+      const isCurrent = letter === current;
+      button.disabled = isCurrent;
+      button.setAttribute("aria-pressed", String(isCurrent));
+      button.title = isCurrent ? "The call now" : `Call it ${letter}`;
+      button.addEventListener("click", () => {
+        this.closeMenu();
+        apply(letter);
+      });
+      row.appendChild(button);
+    }
+    return row;
+  }
+
+  // What the trace supports at sample position, other than skip: the
+  // tallest peak, and with a second peak at 20% or more, the IUPAC code for
+  // both and the second peak alone.
+  suggestedCalls(position, skip) {
+    const [first, second] = channelsAt(this.read, position);
+    const out = [];
+    if (!first || first.height <= 0) return out;
+    out.push([first.base, "the tallest peak"]);
+    const ratio = Math.round((second.height / first.height) * 100);
+    if (ratio >= 20) {
+      const code = iupacFor(first.base, second.base);
+      if (code)
+        out.push([code, `both peaks, ${first.base} and ${second.base}`]);
+      out.push([second.base, `the second peak, at ${ratio}%`]);
+    }
+    return out.filter(([letter]) => letter !== skip);
+  }
+
+  // Change, remove or restore one call.
+  openCallEditor(col, clientX, clientY) {
+    const read = this.read;
+    if (!this.canEditCalls() || col < 0 || col >= read.n) return;
+    this.hideTip();
+    this.selectColumns(col, col, false);
+    const base = read.bases[col];
+    const index = read.baseIndex[col];
+    const number = index + 1;
+    const edit = read.edits.byCol.get(col);
+    const sample = read.peak[col];
+    const set = (letter) =>
+      this.requestCall(
+        "set",
+        { index, base: letter },
+        {
+          label: `Base ${number}: ${base} → ${letter}`,
+          sample,
+          select: true,
+        },
+      );
+    const items = [
+      this.menuHead(this.describeColumn(col)),
+      this.menuLabel("Change the call to"),
+      this.letterRow(base, set),
+    ];
+    for (const [letter, note] of this.suggestedCalls(sample, base))
+      items.push(
+        this.suggestItem(`Call it ${letter}`, note, () => set(letter)),
+      );
+    items.push(this.menuRule());
+    items.push(
+      this.menuItem(
+        edit?.kind === "added"
+          ? "Remove the call you added"
+          : "Remove this call",
+        "Delete",
+        () => this.removeCall(col),
+      ),
+    );
+    if (edit?.kind === "changed") {
+      const was = edit.was;
+      items.push(
+        this.menuItem(
+          `Back to ${was}`,
+          edit.wasQuality != null && read.hasQuality
+            ? `the base caller's call, Q${edit.wasQuality}`
+            : "the base caller's call",
+          () =>
+            this.requestCall(
+              "restore",
+              { index },
+              { label: `Base ${number} back to ${was}`, sample, select: true },
+            ),
+        ),
+      );
+    }
+    items.push(
+      this.menuHint(
+        "Type a letter to change the call: A, C, G, T, N or an IUPAC code. " +
+          `A call you change gets Q${read.edits.checkedQuality}. Esc closes.`,
+      ),
+    );
+    this.showMenu(items, clientX, clientY, col, false, {
+      kind: "call",
+      col,
+      apply: set,
+    });
+  }
+
+  removeCall(col) {
+    const read = this.read;
+    const index = read.baseIndex[col];
+    const edit = read.edits.byCol.get(col);
+    this.requestCall(
+      "remove",
+      { index },
+      {
+        label:
+          edit?.kind === "added"
+            ? `Removed the ${read.bases[col]} you added`
+            : `Removed ${read.bases[col]} at base ${index + 1}`,
+        sample: read.peak[col],
+        select: false,
+      },
+    );
+  }
+
+  // Add a call at a peak that has none.
+  openAddEditor(col, position, clientX, clientY) {
+    const read = this.read;
+    if (!this.canEditCalls()) return;
+    this.hideTip();
+    const where = this.betweenText(col, position);
+    const add = (letter) =>
+      this.requestCall(
+        "add",
+        { position, base: letter },
+        { label: `Added ${letter} ${where}`, sample: position, select: true },
+      );
+    const items = [this.menuHead(`A peak with no call · ${where}`)];
+    for (const [letter, note] of this.suggestedCalls(position, null))
+      items.push(
+        this.suggestItem(`Add ${letter} here`, note, () => add(letter)),
+      );
+    items.push(this.menuLabel("Or add"), this.letterRow(null, add));
+    items.push(
+      this.menuHint(
+        "Type a letter to add that call. " +
+          `A call you add gets Q${read.edits.checkedQuality}. Esc closes.`,
+      ),
+    );
+    this.showMenu(items, clientX, clientY, col, false, {
+      kind: "add",
+      col,
+      apply: add,
+    });
+  }
+
+  // Put back a call you removed, or add another there.
+  openRemovedEditor(mark, clientX, clientY) {
+    const read = this.read;
+    if (!this.canEditCalls()) return;
+    this.hideTip();
+    const where = this.betweenText(mark.col, mark.position);
+    const add = (letter) =>
+      this.requestCall(
+        "add",
+        { position: mark.position, base: letter },
+        {
+          label: `Added ${letter} ${where}`,
+          sample: mark.position,
+          select: true,
+        },
+      );
+    const quality =
+      mark.quality != null && read.hasQuality ? ` · Q${mark.quality}` : "";
+    const items = [
+      this.menuHead(`Removed ${mark.base}${quality} · ${where}`),
+      this.suggestItem(`Put back ${mark.base}`, "the base caller's call", () =>
+        this.requestCall(
+          "restore_removed",
+          { source: mark.source },
+          {
+            label: `Put back ${mark.base} ${where}`,
+            sample: mark.position,
+            select: true,
+          },
+        ),
+      ),
+      this.menuLabel("Or add another base here"),
+      this.letterRow(null, add),
+      this.menuHint("Type a letter to add that call instead. Esc closes."),
+    ];
+    this.showMenu(items, clientX, clientY, mark.col, false, {
+      kind: "removed",
+      col: mark.col,
+      apply: add,
+    });
+  }
+
+  // Ask Python to make one call edit; the read comes back in the next
+  // payload. focus.sample is the trace sample to keep in place on screen.
+  requestCall(action, fields, { label, sample, select }) {
+    const read = this.read;
+    if (!this.canEditCalls()) return;
+    this.closeMenu();
+    this.callPending = true;
+    this.pendingLabel = label;
+    this.editFocus =
+      sample == null
+        ? null
+        : {
+            sample,
+            screenX: this.sampleX(columnForSample(read, sample), sample),
+            select,
+          };
+    this.setTrigger("call", {
+      record: read.record,
+      orientation: read.orientation,
+      action,
+      ...fields,
+      at: Date.now(),
+    });
+  }
+
+  // After a call edit: the edited call stays where it was on screen and is
+  // selected (after a removal, nothing is).
+  keepEditInPlace(focus) {
+    const read = this.read;
+    if (!focus || !read.n) return;
+    const col = columnForSample(read, focus.sample);
+    if (Number.isFinite(focus.screenX)) {
+      const cw = prefs.cellWidth;
+      const width = read.right[col] - read.left[col];
+      const u =
+        width > 0 ? clamp((focus.sample - read.left[col]) / width, 0, 1) : 0.5;
+      this.scrollX = Math.max(0, (col + u) * cw - focus.screenX);
+    }
+    if (focus.select) {
+      this.sel = [col, col];
+      this.selAnchor = col;
+    } else {
+      this.sel = null;
+    }
+  }
+
+  stepEdit(direction) {
+    this.stepColumns(this.read.edits.cols, direction);
   }
 
   // ---- events -------------------------------------------------------------
@@ -2266,6 +3094,7 @@ class Viewer {
         startScroll: this.scrollX,
         moved: false,
         shift: event.shiftKey,
+        edit: !handle && isEditClick(event) && this.canEditCalls(),
       };
       canvas.setPointerCapture(event.pointerId);
       this.hideTip();
@@ -2285,11 +3114,27 @@ class Viewer {
         this.requestDraw();
         return;
       }
-      canvas.style.cursor = this.handleAt(x) ? "ew-resize" : "grab";
+      const editing = isEditClick(event) && this.canEditCalls();
+      canvas.style.cursor = this.handleAt(x)
+        ? "ew-resize"
+        : editing
+          ? "cell"
+          : "grab";
       const col = this.columnAt(x);
       this.hover = col >= 0 && col < this.read.n ? col : -1;
+      const removed =
+        this.hover >= 0 && !editing && this.read.edits.removed.length
+          ? this.removedNear(x)
+          : null;
       if (this.hover >= 0 && this.menu.hidden)
-        this.showTip(x, this.hoverText(this.hover));
+        this.showTip(
+          x,
+          editing
+            ? this.editTipAt(x)
+            : removed
+              ? `Removed ${removed.base} · ${EDIT_KEY}+click to put it back`
+              : this.hoverText(this.hover),
+        );
       else this.hideTip();
       this.requestDraw();
     });
@@ -2300,7 +3145,9 @@ class Viewer {
       if (!drag || !this.read) return;
       if (drag.mode === "pan" && !drag.moved && event.type === "pointerup") {
         const col = this.columnAt(event.offsetX);
-        if (col >= 0 && col < this.read.n) {
+        if (drag.edit) {
+          this.openEditorAt(event.offsetX, event.clientX, event.clientY);
+        } else if (col >= 0 && col < this.read.n) {
           if (drag.shift && this.sel)
             this.selectColumns(this.selAnchor ?? this.sel[0], col, false);
           else this.selectColumns(col, col, false);
@@ -2363,6 +3210,17 @@ class Viewer {
       const col = this.columnAtPoint(event.clientX, event.clientY);
       if (col < 0) return;
       this.closeMenu();
+      if (isEditClick(event) && this.canEditCalls()) {
+        // The editor opens on release: this press would close it.
+        const span = event.target.closest?.("span[data-col]");
+        if (span) {
+          this.textEdit = {
+            pointerId: event.pointerId,
+            col: Number(span.dataset.col),
+          };
+          return;
+        }
+      }
       const anchor =
         event.shiftKey && this.sel ? (this.selAnchor ?? this.sel[0]) : col;
       this.textDrag = {
@@ -2386,6 +3244,13 @@ class Viewer {
       this.textAutoScroll();
     });
     const endTextDrag = (event) => {
+      const edit = this.textEdit;
+      if (edit && event.pointerId === edit.pointerId) {
+        this.textEdit = null;
+        if (event.type === "pointerup")
+          this.openCallEditor(edit.col, event.clientX, event.clientY);
+        return;
+      }
       if (!this.textDrag || event.pointerId !== this.textDrag.pointerId) return;
       this.textDrag = null;
       cancelAnimationFrame(this.textScrollFrame);
@@ -2435,6 +3300,23 @@ class Viewer {
           canvas.clientWidth - 8,
         );
         this.openMenu(col, box.left + x, box.top + 24);
+        return;
+      }
+      if (
+        event.key === "Enter" &&
+        this.sel &&
+        this.sel[0] === this.sel[1] &&
+        this.canEditCalls()
+      ) {
+        // The call editor for the selected base.
+        event.preventDefault();
+        const box = canvas.getBoundingClientRect();
+        const x = clamp(
+          (this.sel[0] + 0.5) * prefs.cellWidth - this.scrollX,
+          8,
+          canvas.clientWidth - 8,
+        );
+        this.openCallEditor(this.sel[0], box.left + x, box.top + 24);
         return;
       }
       if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
@@ -2487,6 +3369,25 @@ class Viewer {
         return;
       const modifier = event.ctrlKey || event.metaKey;
       const key = event.key.toLowerCase();
+      // The call editor: a letter sets the call (or adds it), Delete removes it.
+      if (this.editor && !this.menu.hidden && !modifier && !event.altKey) {
+        const letter = event.key.length === 1 ? event.key.toUpperCase() : "";
+        if (letter && CALL_LETTERS.includes(letter)) {
+          event.preventDefault();
+          const { kind, col, apply } = this.editor;
+          if (kind !== "call" || this.read.bases[col] !== letter) apply(letter);
+          else this.closeMenu();
+          return;
+        }
+        if (
+          (event.key === "Delete" || event.key === "Backspace") &&
+          this.editor.kind === "call"
+        ) {
+          event.preventDefault();
+          this.removeCall(this.editor.col);
+          return;
+        }
+      }
       if (modifier && !event.altKey && (key === "z" || key === "y")) {
         event.preventDefault();
         this.history(key === "y" || event.shiftKey ? "redo" : "undo");
@@ -2500,6 +3401,9 @@ class Viewer {
       } else if (key === "f") {
         event.preventDefault();
         this.stepFlag(event.shiftKey ? -1 : 1);
+      } else if (key === "e" && this.read.edits.cols.length) {
+        event.preventDefault();
+        this.stepEdit(event.shiftKey ? -1 : 1);
       } else if (event.key === "/") {
         event.preventDefault();
         this.findInput.focus();
@@ -2575,8 +3479,15 @@ class Viewer {
       prefs.bottomOpen = !prefs.bottomOpen;
       savePrefs();
       this.layoutBottom();
-      if (prefs.bottomOpen && prefs.bottomTab === "sequence")
+      if (prefs.bottomOpen && this.currentTab() === "sequence")
         this.renderSequence(true);
+    });
+    this.listen(this.editListEl, "click", (event) => {
+      const row = event.target.closest("tr[data-col]");
+      if (!row) return;
+      const col = Number(row.dataset.col);
+      this.selectColumns(col, col);
+      this.canvas.focus({ preventScroll: true });
     });
     this.listen(this.flagListEl, "click", (event) => {
       const row = event.target.closest("tr[data-col]");
@@ -2605,7 +3516,7 @@ class Viewer {
       if (!this.dividerDrag) return;
       this.dividerDrag = null;
       savePrefs();
-      if (prefs.bottomTab === "sequence") this.renderSequence(false);
+      if (this.currentTab() === "sequence") this.renderSequence(false);
     };
     this.listen(this.dividerEl, "pointerup", endDivider);
     this.listen(this.dividerEl, "pointercancel", endDivider);

@@ -4,6 +4,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from typing import Any, Final, TypeAlias
 
+from abi_sauce.call_editing import apply_call_edits, base_calls_of, can_edit_calls
 from abi_sauce.models import SequenceRecord, SequenceUpload
 from abi_sauce.services.batch_parse import (
     BatchSignature,
@@ -148,6 +149,33 @@ class UploadOutcome:
     errors_by_filename: tuple[tuple[str, str], ...] = ()
 
 
+def _carry_over(
+    record: SequenceRecord,
+    previous: SequenceRecord | None,
+) -> SequenceRecord:
+    """Freshly parsed ``record`` with what was chosen for it before, if it is
+    the same read: its orientation, its edited features and its edited calls."""
+    if previous is None:
+        return record
+    if previous.call_edits is not None:
+        base = previous.base_caller
+        if base is None or not can_edit_calls(record) or base_calls_of(record) != base:
+            return record
+        record = apply_call_edits(record, previous.call_edits)
+    elif previous.sequence != record.sequence:
+        return record
+    if (
+        previous.orientation == record.orientation
+        and previous.features == record.features
+    ):
+        return record
+    return replace(
+        record,
+        orientation=previous.orientation,
+        features=previous.features,
+    )
+
+
 def add_uploaded_files_to_active_batch(
     session_state: SessionStateWriter,
     uploaded_files: Iterable[UploadedFileLike],
@@ -172,26 +200,16 @@ def add_uploaded_files_to_active_batch(
         )
 
     parsed_batch = parse_uploads(uploads)
-    # The whole batch is parsed again, so carry over the orientation chosen
-    # and the features edited for the records that were not part of this
-    # upload.
+    # The whole batch is parsed again, so carry over the orientation chosen,
+    # the features edited and the calls edited for the records that were not
+    # part of this upload.
     parsed_batch = replace(
         parsed_batch,
         parsed_records={
             record_name: (
-                replace(
-                    record,
-                    orientation=previous.orientation,
-                    features=previous.features,
-                )
-                if not is_incoming(record_name)
-                and (previous := previous_records.get(record_name)) is not None
-                and previous.sequence == record.sequence
-                and (
-                    previous.orientation != record.orientation
-                    or previous.features != record.features
-                )
-                else record
+                record
+                if is_incoming(record_name)
+                else _carry_over(record, previous_records.get(record_name))
             )
             for record_name, record in parsed_batch.parsed_records.items()
         },

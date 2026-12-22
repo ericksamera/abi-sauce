@@ -17,6 +17,8 @@ from streamlit.delta_generator import DeltaGenerator
 
 from abi_sauce.alignment_state import set_selected_alignment_id
 from abi_sauce.assembly_state import set_selected_assembly_id
+from abi_sauce.call_edit_actions import apply_call_request, restore_call_edits
+from abi_sauce.call_editing import CallEditError
 from abi_sauce.feature_editor import (
     features_changed_here,
     handle_edit_trigger,
@@ -60,6 +62,7 @@ from abi_sauce.sequence_viewer_component import (
 )
 from abi_sauce.trace_viewer import trim_config_for_display_window
 from abi_sauce.trace_viewer_component import (
+    read_call_request,
     read_history_request,
     read_navigation_request,
     read_orientation_request,
@@ -67,15 +70,18 @@ from abi_sauce.trace_viewer_component import (
     render_trace_viewer,
 )
 from abi_sauce.trim_history import (
+    CallChange,
     can_redo,
     can_undo,
+    record_call_change,
     record_trim_change,
-    redo_trim_change,
-    undo_trim_change,
+    redo_change,
+    undo_change,
 )
 from abi_sauce.trimming import TrimConfig, trim_sequence_record
 from abi_sauce.upload_state import (
     get_active_parsed_batch,
+    update_active_parsed_record,
 )
 from abi_sauce.viewer_state import (
     get_batch_trim_state,
@@ -243,17 +249,71 @@ def _apply_trace_viewer_trim() -> None:
 
 
 def _apply_trace_viewer_history() -> None:
-    """Undo or redo the last trim change made on this page."""
+    """Undo or redo the last trim change or call edit made on this page."""
     action = read_history_request(_SAMPLE_TRACE_VIEWER_KEY)
-    current_trim_state = get_batch_trim_state(st.session_state)
-    if action == "undo":
-        restored_trim_state = undo_trim_change(st.session_state, current_trim_state)
-    elif action == "redo":
-        restored_trim_state = redo_trim_change(st.session_state, current_trim_state)
-    else:
+    if action not in ("undo", "redo"):
         return
-    if restored_trim_state is not None:
-        set_batch_trim_state(st.session_state, restored_trim_state)
+    current_trim_state = get_batch_trim_state(st.session_state)
+    parsed_batch = get_active_parsed_batch(st.session_state)
+    records = None if parsed_batch is None else parsed_batch.parsed_records
+    step = undo_change if action == "undo" else redo_change
+    change = step(st.session_state, current_trim_state, records)
+    if change is None:
+        return
+    if isinstance(change, CallChange):
+        record = None if records is None else records.get(change.record)
+        if record is None:
+            return
+        update_active_parsed_record(
+            st.session_state,
+            source_filename=change.record,
+            record=restore_call_edits(
+                record, change.before if action == "undo" else change.after
+            ),
+        )
+        return
+    set_batch_trim_state(
+        st.session_state, change.before if action == "undo" else change.after
+    )
+
+
+def _apply_trace_viewer_call() -> None:
+    """A call edit in the trace viewer: change, add, remove or restore a call.
+
+    The edited calls are kept with the record, so trimming, exports, BLAST,
+    alignments and assemblies use them; Ctrl+Z undoes them like a trim.
+    """
+    request = read_call_request(_SAMPLE_TRACE_VIEWER_KEY)
+    parsed_batch = get_active_parsed_batch(st.session_state)
+    selected_record_name = get_selected_record_name(st.session_state)
+    if request is None or parsed_batch is None or selected_record_name is None:
+        return
+    if request.record != selected_record_name:
+        return
+    record = parsed_batch.parsed_records.get(selected_record_name)
+    if record is None:
+        return
+    if _shown_orientation(selected_record_name, record) != request.orientation:
+        return
+    try:
+        outcome = apply_call_request(record, request)
+    except CallEditError as error:
+        st.toast(str(error), icon=":material/error:")
+        return
+    if outcome.record.call_edits == record.call_edits:
+        return
+    update_active_parsed_record(
+        st.session_state,
+        source_filename=selected_record_name,
+        record=outcome.record,
+    )
+    record_call_change(
+        st.session_state,
+        record=selected_record_name,
+        before=record.call_edits,
+        after=outcome.record.call_edits,
+        label=outcome.label,
+    )
 
 
 def _step_selected_sample(delta: int) -> None:
@@ -607,8 +667,9 @@ else:
         on_history=_apply_trace_viewer_history,
         on_navigate=_apply_trace_viewer_navigation,
         on_orientation=_apply_trace_viewer_orientation,
-        can_undo=can_undo(st.session_state, trim_state),
-        can_redo=can_redo(st.session_state, trim_state),
+        on_call=_apply_trace_viewer_call,
+        can_undo=can_undo(st.session_state, trim_state, parsed_records),
+        can_redo=can_redo(st.session_state, trim_state, parsed_records),
         focus=trace_focus,
     )
 

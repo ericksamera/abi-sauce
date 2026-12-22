@@ -71,7 +71,7 @@ from abi_sauce.read_qc import (
     measure_secondary_peaks,
     summarize_read_qc,
 )
-from abi_sauce.trace_viewer import build_trace_viewer_payload
+from abi_sauce.trace_viewer import build_call_edit_marks, build_trace_viewer_payload
 from abi_sauce.trim_state import (
     BatchTrimState,
     ResolvedBatchTrimInputs,
@@ -126,10 +126,10 @@ _COMPUTED_ASSEMBLIES_CACHE_VERSION = 2
 _COMPUTED_ALIGNMENT_CACHE_VERSION = 1
 _FIGURE_CACHE_VERSION = 1
 _CHROMATOGRAM_VIEWS_CACHE_VERSION = 1
-_TRACE_VIEWER_PAYLOAD_CACHE_VERSION = 2
-_SECONDARY_PEAKS_CACHE_VERSION = 1
+_TRACE_VIEWER_PAYLOAD_CACHE_VERSION = 3
+_SECONDARY_PEAKS_CACHE_VERSION = 2
 _READ_QC_CACHE_VERSION = 1
-_SAMPLE_ROWS_CACHE_VERSION = 1
+_SAMPLE_ROWS_CACHE_VERSION = 2
 _ASSEMBLY_TRACE_ROW_SOURCE_CACHE_VERSION = 1
 _ASSEMBLY_TRACE_VIEW_CACHE_VERSION = 2
 
@@ -552,6 +552,9 @@ def _build_trace_viewer_payload_cached(
                 _trim_result,
                 secondary_peaks=secondary_peaks,
             ).flags,
+            call_marks=build_call_edit_marks(
+                _record, trace_length=raw_view.trace_length
+            ),
         ),
         None,
     )
@@ -619,6 +622,11 @@ def _sample_rows_cached(
         qc_by_read=read_qc_by_record(_prepared_batch),
         kept={
             name: _prepared_batch.trim_results[name].record.sequence for name in reads
+        },
+        edits={
+            name: edits.count
+            for name in reads
+            if (edits := _prepared_batch.parsed_records[name].call_edits) is not None
         },
     )
 
@@ -904,6 +912,7 @@ def _sequence_record_cache_digest(record: SequenceRecord) -> str:
                 record.orientation,
                 record.topology,
                 record.features,
+                record.call_edits,
             )
         ).encode("utf-8")
     )

@@ -16,8 +16,10 @@ from typing import Any, Final
 import streamlit as st
 
 from abi_sauce.trace_viewer import (
+    CallEditRequest,
     OrientationRequest,
     TrimWindowRequest,
+    parse_call_request,
     parse_history_request,
     parse_navigation_request,
     parse_orientation_request,
@@ -43,6 +45,7 @@ def render_trace_viewer(
     on_history: Callable[[], None],
     on_navigate: Callable[[], None],
     on_orientation: Callable[[], None] | None = None,
+    on_call: Callable[[], None] | None = None,
     can_undo: bool = False,
     can_redo: bool = False,
     focus: Mapping[str, Any] | None = None,
@@ -51,9 +54,12 @@ def render_trace_viewer(
 
     ``on_trim`` runs when a trim drag or trim menu action ends, ``on_history``
     on undo/redo, ``on_navigate`` on previous/next sample and ``on_orientation``
-    on the Reverse-complement switch (shown only when it is given). Inside them,
-    read the request with ``read_trim_request``, ``read_history_request``,
-    ``read_navigation_request`` or ``read_orientation_request``. ``focus`` (``{"record", "base", "nonce"}``)
+    on the Reverse-complement switch (shown only when it is given) and
+    ``on_call`` on a call edit (calls can be edited only when it is given and
+    the payload says the read's calls are editable). Inside them, read the
+    request with ``read_trim_request``, ``read_history_request``,
+    ``read_navigation_request``, ``read_orientation_request`` or
+    ``read_call_request``. ``focus`` (``{"record", "base", "nonce"}``)
     selects and centres one base of that record, once per nonce; ``base`` is a
     display base index.
     """
@@ -63,6 +69,7 @@ def render_trace_viewer(
             "can_undo": can_undo,
             "can_redo": can_redo,
             "can_orient": on_orientation is not None,
+            "can_edit_calls": on_call is not None,
         },
     }
     if focus is not None:
@@ -74,6 +81,8 @@ def render_trace_viewer(
     }
     if on_orientation is not None:
         callbacks["on_orientation_change"] = on_orientation
+    if on_call is not None:
+        callbacks["on_call_change"] = on_call
     _trace_viewer(
         key=key,
         data=data,
@@ -107,12 +116,18 @@ def read_orientation_request(key: str) -> OrientationRequest | None:
     return parse_orientation_request(_read_trigger(key, "orientation"))
 
 
+def read_call_request(key: str) -> CallEditRequest | None:
+    """Return the call edit that triggered the current rerun, if any."""
+    return parse_call_request(_read_trigger(key, "call"))
+
+
 def read_trim_request(key: str) -> TrimWindowRequest | None:
     """Return the trim change that triggered the current rerun, if any."""
     return parse_trim_window_request(_read_trigger(key, "trim"))
 
 
 __all__ = [
+    "read_call_request",
     "read_history_request",
     "read_navigation_request",
     "read_orientation_request",

@@ -18,6 +18,7 @@ from typing import Final, Literal
 
 import numpy as np
 
+from abi_sauce.call_editing import checked_indexes
 from abi_sauce.chromatogram import trace_channel_bases
 from abi_sauce.models import SequenceRecord
 from abi_sauce.trimming import TrimResult
@@ -72,7 +73,22 @@ class ReadQc:
 
 
 def measure_secondary_peaks(record: SequenceRecord) -> SecondaryPeaks:
-    """Measure the second-tallest channel at every base call of ``record``."""
+    """Measure the second-tallest channel at every base call of ``record``.
+
+    A call you changed or added was checked by eye, so it is never counted as
+    a mixed peak, even when it is an IUPAC code; its second peak is still
+    measured.
+    """
+    peaks = _measure_secondary_peaks(record)
+    checked = checked_indexes(record)
+    if checked:
+        is_mixed = peaks.is_mixed.copy()
+        is_mixed[[i for i in checked if i < len(is_mixed)]] = False
+        return SecondaryPeaks(peaks.ratio_percent, peaks.second_base, is_mixed)
+    return peaks
+
+
+def _measure_secondary_peaks(record: SequenceRecord) -> SecondaryPeaks:
     length = len(record.sequence)
     ratio_percent = np.zeros(length, dtype=np.uint8)
     second_base = [_NO_SECOND_BASE] * length

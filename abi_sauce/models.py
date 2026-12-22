@@ -149,6 +149,41 @@ class GenBankDetails:
     source_parts: tuple[tuple[int, int], ...] = ()
 
 
+@dataclass(frozen=True, slots=True)
+class BaseCalls:
+    """An ABI read's calls as its base caller made them (PBAS2, PCON2, PLOC2).
+
+    Kept on a read once its calls are edited, so that every edit can be shown
+    against the call it replaced and undone.
+    """
+
+    sequence: str
+    qualities: tuple[int, ...] | None
+    positions: tuple[int, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class CallEdits:
+    """How a read's calls differ from its base caller's (``BaseCalls``).
+
+    ``changed`` and ``removed`` name the base caller's calls by index;
+    ``added`` calls are placed by their trace position (sample), between the
+    calls either side. All three are sorted, so equal edits compare equal.
+    """
+
+    changed: tuple[tuple[int, str], ...] = ()
+    removed: tuple[int, ...] = ()
+    added: tuple[tuple[int, str], ...] = ()
+
+    @property
+    def is_empty(self) -> bool:
+        return not (self.changed or self.removed or self.added)
+
+    @property
+    def count(self) -> int:
+        return len(self.changed) + len(self.removed) + len(self.added)
+
+
 @dataclass(slots=True)
 class SequenceRecord:
     """Normalized application-level sequence record."""
@@ -166,6 +201,10 @@ class SequenceRecord:
     topology: SequenceTopology | None = None
     # Record-level GenBank details, for records read from a GenBank file.
     genbank: GenBankDetails | None = None
+    # An ABI read whose calls were edited here: the edits, and the base
+    # caller's calls they were made against (``abi_sauce.call_editing``).
+    call_edits: CallEdits | None = None
+    base_caller: BaseCalls | None = None
 
 
 def is_sequence_only(record: SequenceRecord) -> bool:

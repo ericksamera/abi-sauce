@@ -211,6 +211,23 @@ def test_a_read_summary_gives_primer_kept_quality_and_flags() -> None:
     assert rows[1].read_to_open == "S2_27-F.ab1"
 
 
+def test_a_read_summary_counts_its_edited_calls() -> None:
+    reads = {
+        "S1_27-F.ab1": (_qc(812, quality=37.6), _FORWARD[:812]),
+        "S1_1492-R.ab1": (_qc(640, quality=31.2), _REVERSE[:640]),
+    }
+    rows = build_sample_rows(
+        list(reads),
+        qc_by_read={name: qc for name, (qc, _) in reads.items()},
+        kept={name: sequence for name, (_, sequence) in reads.items()},
+        edits={"S1_27-F.ab1": 3, "S1_1492-R.ab1": 1},
+    )
+    assert [read.summary for read in rows[0].reads] == [
+        "27-F · 812 bp · Q38 · 3 edits",
+        "1492-R · 640 bp · Q31 · 1 edit",
+    ]
+
+
 def test_marks_win_over_the_starting_status() -> None:
     rows = _rows(
         {

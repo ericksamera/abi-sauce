@@ -77,10 +77,12 @@ class SampleRead:
     kept_length: int
     mean_quality: float | None
     qc: ReadQc
+    # How many of the read's calls were edited in the Sequence Viewer.
+    edits: int = 0
 
     @property
     def summary(self) -> str:
-        """``27-F · 812 bp · Q38``, with the read's flags after it."""
+        """``27-F · 812 bp · Q38``, with the read's flags and edits after it."""
         if self.kept_length <= 0:
             parts = [self.label, "nothing kept"]
         else:
@@ -94,6 +96,8 @@ class SampleRead:
         )
         if any(flag.kind == "short" for flag in self.qc.flags):
             parts.append("short")
+        if self.edits:
+            parts.append(f"{self.edits} edit{'s' if self.edits != 1 else ''}")
         return " · ".join(parts)
 
 
@@ -228,6 +232,7 @@ def build_sample_rows(
     *,
     qc_by_read: Mapping[str, ReadQc],
     kept: Mapping[str, str],
+    edits: Mapping[str, int] | None = None,
 ) -> tuple[SampleRow, ...]:
     """One row per sample, samples and their reads in natural order.
 
@@ -236,6 +241,7 @@ def build_sample_rows(
 
     ``read_names`` are the reads' file names; ``kept`` is each read's kept
     (trimmed) sequence, and ``qc_by_read`` its QC under the current trim.
+    ``edits`` counts each read's edited calls (none if left out).
     """
     by_sample: dict[str, list[str]] = {}
     for name in read_names:
@@ -254,6 +260,7 @@ def build_sample_rows(
                 kept_length=qc_by_read[name].kept_length,
                 mean_quality=qc_by_read[name].mean_quality,
                 qc=qc_by_read[name],
+                edits=(edits or {}).get(name, 0),
             )
             for name in ordered
         )
