@@ -343,7 +343,7 @@ def test_the_sequence_viewer_opens_the_read_at_the_base_with_a_way_back() -> Non
         ),
         record_orientation="forward",
         alignment_id="aln",
-        alignment_name="hisG_reads",
+        alignment_name="lacY_reads",
     )
     state["abi_sauce.viewer.selected_record_name"] = "b.ab1"
     app = AppTest.from_file(_SEQUENCE_VIEWER_PAGE, default_timeout=30)
@@ -358,7 +358,7 @@ def test_the_sequence_viewer_opens_the_read_at_the_base_with_a_way_back() -> Non
     assert payload["focus"] == {"record": "b.ab1", "base": 20, "nonce": arrival.nonce}
     assert app.button(key="sample_viewer.arrival_back").label == "Back to alignment"
     bar = " ".join(markdown.value for markdown in app.markdown)
-    assert r"From **hisG\_reads**, reference 852" in bar
+    assert r"From **lacY\_reads**, reference 852" in bar
     assert "shown reverse-complemented, as in the alignment" in bar
     # The record itself keeps its own orientation.
     assert app.session_state["abi_sauce.viewer.selected_record_name"] == "b.ab1"
@@ -432,7 +432,7 @@ def test_an_arrival_remembers_the_page_it_came_from() -> None:
         request,
         record_orientation="forward",
         alignment_id="assembly-1",
-        alignment_name="EM3",
+        alignment_name="CL3",
         page="assembly",
     )
     arrival = read_read_arrival(state)

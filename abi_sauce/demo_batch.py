@@ -11,12 +11,9 @@ from abi_sauce.alignment_state import clear_alignment_session_state
 from abi_sauce.reference_library_state import clear_reference_library_state
 
 
-def _repo_root() -> Path:
-    return Path(__file__).resolve().parent.parent
-
-
 def demo_sample_path() -> Path:
-    return _repo_root() / "tests" / "fixtures" / "example.ab1"
+    """The demo trace, shipped with the app (the tests use it too)."""
+    return Path(__file__).resolve().parent / "data" / "example.ab1"
 
 
 def can_load_demo_sample() -> bool:

@@ -87,9 +87,26 @@ def fitting(
     ]
 
 
+def close_fits(
+    percents: Mapping[str, float], *, threshold: float = FIT_PERCENT
+) -> list[str]:
+    """The references a read fits about as well as its best: at least half as well.
+
+    These are the ones worth placing it on. A read that shares all its words
+    with one reference and 40% with another (a plasmid holding part of the
+    gene) is only half on the second, and the alignment won't place it there.
+    """
+    fits = fitting(percents, threshold=threshold)
+    if not fits:
+        return []
+    best = percents[fits[0]]
+    return [key for key in fits if percents[key] >= best / 2]
+
+
 __all__ = [
     "FIT_PERCENT",
     "SCREEN_WORD",
+    "close_fits",
     "fitting",
     "reference_words",
     "screen_reads",

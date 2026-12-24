@@ -497,7 +497,7 @@ def test_one_read_with_a_frameshift_gets_a_read_frame_lane() -> None:
         reference=GENE,
         reference_start=1,
         consensus=read,
-        rows=(_row("TA1538", read),),
+        rows=(_row("PA1538", read),),
     )
     payload = build_alignment_viewer_payload(
         grid, alignment_id="g", title="gene", reference_record=_gene_record()
@@ -533,11 +533,11 @@ def test_one_read_with_a_frameshift_gets_a_read_frame_lane() -> None:
 
 
 def test_reads_making_different_proteins_get_a_frame_each() -> None:
-    ta1538, revertant, true_revertant = _with({28}), _with({13, 14, 28}), GENE
+    pa1538, revertant, true_revertant = _with({28}), _with({13, 14, 28}), GENE
     consensus = _with({28})  # the −C wins 2 to 1; the −CG loses 1 to 2
     payload = _gene_payload(
         consensus,
-        _row("TA1538", ta1538),
+        _row("PA1538", pa1538),
         _row("Revertant 1", revertant),
         _row("Revertant 2", true_revertant),
     )
@@ -622,7 +622,7 @@ def test_hisd3052_and_a_revertant_through_the_aligner() -> None:
         return _read(name, sequence)
 
     records = {
-        "ta1538.ab1": read("TA1538", {28}),
+        "pa1538.ab1": read("PA1538", {28}),
         "rev1.ab1": read("Rev1", {13, 14, 28}),
         "rev2.ab1": read("Rev2", set()),
         "gene.gb": SequenceRecord(
@@ -652,7 +652,7 @@ def test_hisd3052_and_a_revertant_through_the_aligner() -> None:
     )
     computed = compute_reference_multi_alignment(
         prepared,
-        source_filenames=("ta1538.ab1", "rev1.ab1", "rev2.ab1"),
+        source_filenames=("pa1538.ab1", "rev1.ab1", "rev2.ab1"),
         reference_text=f">gene\n{reference}",
         reference_name="gene",
     )

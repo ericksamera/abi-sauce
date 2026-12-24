@@ -88,7 +88,24 @@
 }
 
 .abi-av-detail {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  min-width: 0;
   opacity: 0.85;
+}
+
+/* The column (with where it is, just before), the picked read's call, and
+   the reads: the last two set apart by a rule. */
+.abi-av-part-picked,
+.abi-av-part-reads {
+  padding-left: 12px;
+  border-left: 1px solid var(--st-border-color);
+}
+
+.abi-av-part-picked {
+  font-weight: 600;
 }
 
 .abi-av-tablewrap {

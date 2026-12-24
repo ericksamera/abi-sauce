@@ -22,6 +22,9 @@ _ALIGNMENT_BATCH_SIGNATURE_SESSION_KEY: Final[str] = (
 )
 _ALIGNMENTS_BY_ID_SESSION_KEY: Final[str] = "abi_sauce.alignments.alignments_by_id"
 _SELECTED_ALIGNMENT_ID_SESSION_KEY: Final[str] = "abi_sauce.alignments.selected_id"
+_AUTO_PROMPTED_SIGNATURE_SESSION_KEY: Final[str] = (
+    "abi_sauce.alignments.auto_prompted_signature"
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -297,6 +300,7 @@ def clear_alignment_session_state(session_state: SessionStateWriter) -> None:
     session_state.pop(_ALIGNMENT_BATCH_SIGNATURE_SESSION_KEY, None)
     session_state.pop(_ALIGNMENTS_BY_ID_SESSION_KEY, None)
     session_state.pop(_SELECTED_ALIGNMENT_ID_SESSION_KEY, None)
+    session_state.pop(_AUTO_PROMPTED_SIGNATURE_SESSION_KEY, None)
 
 
 def suggest_alignment_name(

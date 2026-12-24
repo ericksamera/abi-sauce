@@ -70,6 +70,7 @@ from abi_sauce.consensus_calling import DEFAULT_MIN_CONSENSUS_QUALITY, MIXED_COD
 from abi_sauce.exceptions import ExportError
 from abi_sauce.export import to_fasta, to_fastq
 from abi_sauce.models import SequenceRecord, is_sequence_only
+from abi_sauce.number_text import percent_text
 from abi_sauce.read_navigation import clear_alignment_focus, read_alignment_focus
 from abi_sauce.services.assembly_compute import ComputedAssembly
 from abi_sauce.services.assembly_export import prepare_assembly_download
@@ -84,6 +85,7 @@ from abi_sauce.streamlit_cache import (
     compute_saved_assemblies_for_definitions,
     prepare_batch_for_trim_state,
 )
+from abi_sauce.tab_titles import set_tab_title
 from abi_sauce.trim_choice_ui import (
     apply_trim_choice,
     current_trim_choice,
@@ -431,7 +433,7 @@ def _assembly_summary(computed_assembly: ComputedAssembly) -> str:
     elif computed_assembly.status == "ok" and isinstance(result, AssemblyResult):
         parts.append(
             f"2 reads joined, overlapping {result.overlap_length:,} bp at "
-            f"{result.percent_identity:.1f}% identity"
+            f"{percent_text(result.percent_identity)} identity"
         )
     elif computed_assembly.status == "rejected":
         parts.append("not joined")
@@ -1074,7 +1076,7 @@ def _read_labels(
     """Each read's short name, or its file name when two reads share one.
 
     From file names: the name without its run date, time and well
-    (TBG-MG3_27-F_Zymo); otherwise the ABI sample name.
+    (Sample-12_27-F_KitA); otherwise the ABI sample name.
     """
     names = {
         name: (
@@ -1350,8 +1352,8 @@ def _create_assembly_dialog(
             key=f"{_NEW_PREFIX}samples_from",
             help=(
                 "File names: the sample is what comes before the primer, so "
-                "TBG-MG3_27-F_Zymo_G2_20220712.ab1 and "
-                "TBG-MG3_1492-R_with-Betaine_A2_20220714.ab1 are both TBG-MG3; "
+                "Sample-12_27-F_KitA_G2_20240312.ab1 and "
+                "Sample-12_1492-R_with-DMSO_A2_20240314.ab1 are both Sample-12; "
                 "the DNA prep, well and run date after the primer only "
                 "describe the read. Renaming files is often easier than "
                 "editing the sample name stored in each ABI file."
@@ -1402,7 +1404,7 @@ def _create_assembly_dialog(
                     "joined together. From file names: what comes before the "
                     "primer (27-F, 1100-R, F, M13F…), without a plate well. "
                     "From ABI sample names: the name without its primer when "
-                    "that pairs reads (TBG-56_1100-R is TBG-56). Edit it to "
+                    "that pairs reads (Sample-56_1100-R is Sample-56). Edit it to "
                     "regroup."
                 ),
             ),
@@ -1952,6 +1954,7 @@ with assembly_header:
 set_selected_assembly_id(st.session_state, selected_assembly_id)
 
 selected_definition = assembly_definitions_by_id[selected_assembly_id]
+set_tab_title("Assembly", selected_definition.name)
 
 with assembly_header:
     new_clicked = st.button("New", icon=":material/add:")
@@ -2103,7 +2106,7 @@ if debug:
     with metric_col_3:
         st.metric("Overlap length", selected_result.overlap_length)
     with metric_col_4:
-        st.metric("Identity", f"{selected_result.percent_identity:.1f}%")
+        st.metric("Identity", percent_text(selected_result.percent_identity))
     with metric_col_5:
         st.metric("Conflict columns", selected_result.conflict_count)
 

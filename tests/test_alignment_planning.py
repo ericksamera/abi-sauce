@@ -12,6 +12,7 @@ from abi_sauce.alignment_planning import (
     suggest_base_name,
 )
 from abi_sauce.reference_screen import (
+    close_fits,
     fitting,
     reference_words,
     screen_reads,
@@ -75,6 +76,17 @@ def test_reads_share_most_words_with_their_own_reference_only() -> None:
     }
 
 
+def test_a_reference_is_ticked_only_where_a_read_fits_about_as_well_as_its_best() -> (
+    None
+):
+    # All of the read's words in its gene, 44% in a plasmid with part of it.
+    assert fitting({"gene": 100.0, "plasmid": 44.0}) == ["gene", "plasmid"]
+    assert close_fits({"gene": 100.0, "plasmid": 44.0}) == ["gene"]
+    # A noisy read shares fewer words with both: still half as well.
+    assert close_fits({"gene": 40.0, "copy": 25.0, "other": 4.0}) == ["gene", "copy"]
+    assert close_fits({"gene": 5.0}) == []
+
+
 def test_errors_lower_the_share_but_n_and_short_reads_are_safe() -> None:
     noisy = list(_A[100:500])
     for index in range(0, len(noisy), 20):  # 5% errors
@@ -115,10 +127,10 @@ def test_each_read_goes_on_every_picked_reference_it_fits() -> None:
 
 def test_one_reference_and_one_read_and_the_problems() -> None:
     plan = plan_with_references(
-        reads=["a_only.ab1"], kept=_KEPT, picked=[A], base_name="EM8"
+        reads=["a_only.ab1"], kept=_KEPT, picked=[A], base_name="CL8"
     )
     (planned,) = plan.alignments
-    assert (planned.engine_kind, planned.name) == ("reference_single", "EM8")
+    assert (planned.engine_kind, planned.name) == ("reference_single", "CL8")
 
     assert (
         plan_with_references(
@@ -186,12 +198,12 @@ def test_engines_and_names() -> None:
     assert engine_for(3, with_reference=False) == "msa"
     assert engine_for(1, with_reference=False) is None
     assert (
-        suggest_base_name(["F4_EM8_20211013_192006.ab1", "H4_EM10_20211013_192008.ab1"])
+        suggest_base_name(["F4_CL8_20211013_192006.ab1", "H4_CL10_20211013_192008.ab1"])
         == "Run 2021-10-13"
     )
     assert (
-        suggest_base_name(["F4_EM8_20211013_192006.ab1", "X_20211014_1.ab1"])
-        == "F4_EM8_20211013_192006 + X_20211014_1"
+        suggest_base_name(["F4_CL8_20211013_192006.ab1", "X_20211014_1.ab1"])
+        == "F4_CL8_20211013_192006 + X_20211014_1"
     )
     assert suggest_base_name(["a.ab1", "b.ab1", "c.ab1"]) == "a + 2 more"
     assert suggest_base_name([]) == "Alignment"

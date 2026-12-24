@@ -7,9 +7,8 @@ from abi_sauce.alignment_frames import (
 )
 from abi_sauce.models import SequenceFeature, SequenceRecord
 
-# A short gene built around the hisD3052 site of S. Typhimurium hisD:
-# ATG + hisD 1,085-1,180 + TAA. Position p of hisD is position p - 1,079 here,
-# so the CCC run (hisD 1,107-1,109) is 28-30 and (CG)4 (1,092-1,099) is 13-20.
+# A short made-up gene: ATG + 96 bases + TAA, with a CCC run at 28-30 and
+# (CG)4 at 13-20, where a frameshift allele loses the C at 28.
 _BODY = (
     "GAACTGCCGCGCGCGGACACCGCCCGGCAGGCCCTGAGCGCCAGTCGTCTGATTGTGACCAAAG"
     "ATTTAGCGCAGTGCGTCGCCATCTCTAATCAG"
@@ -90,7 +89,7 @@ def test_hisd3052_reads_out_of_frame_to_a_new_stop() -> None:
 
 def test_a_miscall_away_from_the_indels_is_named_on_its_own() -> None:
     # Glu2Lys (GAA -> AAA) and Ala25Thr (GCG -> ACG) on either side of the
-    # revertant's indels, and Glu2Lys before hisD3052's frameshift.
+    # revertant's indels, and Glu2Lys before the frameshift at 28.
     revertant = _frame(
         _sequence(deleted={13, 14, 28}, substituted={6: "A", 75: "A"})
     ).outcome
@@ -164,7 +163,7 @@ def test_a_reverse_strand_gene_reads_the_complement() -> None:
         strand=-1, sequence=reverse, parts=((length - _CDS[1], length - _CDS[0]),)
     )
     assert item.protein == "MELPRADTARQALSASRLIVTKDLAQCVAISNQ*"
-    # hisD3052's C at 28 is position length - 27 on the reverse sequence.
+    # The frameshift's C at 28 is position length - 27 on the reverse sequence.
     deleted = length - 27
     sequence = "".join(
         "-" if p == deleted else reverse[p - 1] for p in range(1, length + 1)

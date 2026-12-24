@@ -370,6 +370,7 @@ def build_trace_viewer_payload(
     secondary_peaks: SecondaryPeaks | None = None,
     flags: tuple[ReadFlag, ...] = (),
     call_marks: dict[str, Any] | None = None,
+    run: dict[str, str | int] | None = None,
 ) -> dict[str, Any]:
     """Return the JSON-ready component payload for one renderable chromatogram.
 
@@ -378,6 +379,7 @@ def build_trace_viewer_payload(
     the read's flags other than mixed peaks, which the browser recounts as the
     trim lines move. ``call_marks`` are the read's call edits
     (``build_call_edit_marks``); without them the calls can't be edited.
+    ``run`` is what the file says about its run (``read_run_details``).
     """
     if not view.is_renderable:
         raise ValueError("Chromatogram view is not renderable")
@@ -486,7 +488,48 @@ def build_trace_viewer_payload(
                 "removed": [],
             }
         ),
+        "run": dict(run or {}),
     }
+
+
+def _annotation_text(value: object) -> str | None:
+    if isinstance(value, bytes):
+        value = value.decode("utf-8", "replace")
+    if not isinstance(value, str):
+        return None
+    text = " ".join(value.split())
+    return text or None
+
+
+def _annotation_int(value: object) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
+def read_run_details(record: SequenceRecord) -> dict[str, str | int]:
+    """What an ABI file says about its run, for Read details.
+
+    The instrument, plate well and run start, and the base caller's own scores:
+    trace score (mean quality of the calls after its trim), PUP score (purity of
+    the peaks) and CRL (contiguous read length: the longest stretch of good
+    bases). Only what the file has; FASTA and GenBank records have none.
+    """
+    annotations = record.annotations
+    details: dict[str, str | int] = {}
+    for key, source in (
+        ("instrument", "machine_model"),
+        ("well", "sample_well"),
+        ("run_start", "run_start"),
+    ):
+        text = _annotation_text(annotations.get(source))
+        if text is not None:
+            details[key] = text
+    for key in ("trace_score", "pup_score", "crl_score"):
+        number = _annotation_int(annotations.get(key))
+        if number is not None:
+            details[key] = number
+    return details
 
 
 def _display_qualities(
@@ -545,5 +588,6 @@ __all__ = [
     "parse_navigation_request",
     "parse_orientation_request",
     "parse_trim_window_request",
+    "read_run_details",
     "trim_config_for_display_window",
 ]

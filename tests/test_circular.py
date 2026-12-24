@@ -320,7 +320,7 @@ def test_the_span_summary_and_exports_use_the_references_numbering() -> None:
     )
     summary = covered_span_summary(result)
     assert f"reference {LENGTH - 249:,}–350 (across the origin)" in summary
-    assert "100.0% identity over 600 bp" in summary
+    assert "100% identity over 600 bp" in summary
     header = format_reference_alignment_fasta(result).splitlines()[0]
     assert header == f">pTEST circular, rotated to start at position {LENGTH - 249}"
 

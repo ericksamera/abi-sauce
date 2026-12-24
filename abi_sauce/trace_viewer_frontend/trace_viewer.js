@@ -154,6 +154,24 @@ function iupacFor(a, b) {
   return IUPAC_PAIRS[[a, b].sort().join("")] || null;
 }
 
+// A Find query that is a base number ("250", "1,250") or a range ("200-300",
+// "200–300", "200..300", "200 to 300"): [first, last] as typed, else null.
+function parseGoTo(text) {
+  const match = /^(\d[\d,]*)(?:\s*(?:-|–|—|\.\.|to)\s*(\d[\d,]*))?$/i.exec(
+    text.trim(),
+  );
+  if (!match) return null;
+  const first = Number(match[1].replaceAll(",", ""));
+  const last = match[2] ? Number(match[2].replaceAll(",", "")) : first;
+  return Number.isSafeInteger(first) && Number.isSafeInteger(last)
+    ? [first, last]
+    : null;
+}
+
+// A range typed as far as its first number and the dash ("200-", "200 to").
+const partialGoTo = (text) =>
+  /^\d[\d,]*\s*(?:-|–|—|\.{1,2}|to?)\s*$/i.test(text.trim());
+
 const prefs = loadPrefs();
 const viewByRead = new Map();
 // Focus requests already applied (a read opened from an alignment), so that a
@@ -232,6 +250,7 @@ function buildRead(data) {
     key: `${data.record}\u0000${data.orientation}`,
     record: data.record,
     name: data.name || data.record,
+    run: data.run || {},
     orientation: data.orientation,
     n,
     bases: data.bases,
@@ -455,6 +474,9 @@ function columnMaxima(read) {
 }
 
 // First column whose base index is >= index (columns are in increasing order).
+// 1234 → "1,234".
+const fmtCount = (value) => Number(value).toLocaleString("en-US");
+
 function columnForIndex(read, index) {
   let lo = 0;
   let hi = read.n;
@@ -566,7 +588,8 @@ const SHORTCUTS = [
   ["← →, with Shift", "Move or extend the selection"],
   ["Ctrl/Cmd + C", "Copy the selected bases"],
   ["F, Shift + F", "Next or previous flagged base"],
-  ["/", "Find bases"],
+  ["/", "Find bases, or go to a base"],
+  ["250, 200-300 in Find", "Go to base 250, or select bases 200–300"],
   ["Enter, Shift + Enter", "Next or previous match (in Find)"],
   ["[ and ]", "Previous or next sample"],
   ["Home, End", "Jump to the start or end of the kept region"],
@@ -576,11 +599,12 @@ const SHORTCUTS = [
 
 const TEMPLATE = `
   <div class="abi-tv-toolbar">
-    <input type="search" class="abi-tv-find" placeholder="Find bases, e.g. GAATTC" aria-label="Find bases" spellcheck="false" autocomplete="off">
+    <input type="search" class="abi-tv-find" placeholder="Find bases or go to, e.g. GAATTC or 250" aria-label="Find bases, or go to a base" title="Bases (IUPAC letters) are found on both strands. A number goes to that base; a range such as 200-300 selects it. Enter goes to the next match." spellcheck="false" autocomplete="off">
     <span class="abi-tv-find-count" role="status"></span>
     <label class="abi-tv-ctl"><input type="checkbox" class="abi-tv-basecol">Base colours</label>
     <label class="abi-tv-ctl abi-tv-orient" title="Show this read as its reverse complement. It is saved with the read, so exports, BLAST and alignments use it too." hidden><input type="checkbox" role="switch" class="abi-tv-switch abi-tv-rc">Reverse-complement</label>
     <span class="abi-tv-spacer"></span>
+    <button type="button" class="abi-tv-btn abi-tv-export-btn" title="Save what the trace shows as a picture: PNG for slides and notes, SVG to edit for a figure">Export view</button>
     <button type="button" class="abi-tv-btn abi-tv-shortcuts-btn" aria-expanded="false">Shortcuts</button>
   </div>
   <div class="abi-tv-shortcuts" hidden></div>
@@ -588,7 +612,6 @@ const TEMPLATE = `
     <div class="abi-tv-stage">
       <canvas class="abi-tv-canvas" tabindex="0" aria-label="Chromatogram trace. Arrow keys move the selection; Shift extends it; right-click a base for trim and copy actions."></canvas>
       <div class="abi-tv-tip" role="status"></div>
-      <div class="abi-tv-toast" role="status" hidden></div>
       <div class="abi-tv-grip" title="Drag right for wider bases. Double-click to reset."></div>
     </div>
     <div class="abi-tv-rail" title="Peak height. Scroll to change, double-click to reset.">
@@ -606,12 +629,13 @@ const TEMPLATE = `
     <button type="button" class="abi-tv-btn abi-tv-fit" title="Fit the whole read in view">Fit read</button>
   </div>
   <div class="abi-tv-status">
+    <div class="abi-tv-toast" role="status" hidden></div>
     <span class="abi-tv-flags"></span>
     <button type="button" class="abi-tv-btn abi-tv-next-flag" title="Jump to the next flagged base (F)" hidden></button>
     <span class="abi-tv-sel"></span>
     <span class="abi-tv-spacer"></span>
     <span class="abi-tv-keep"></span>
-    <button type="button" class="abi-tv-btn abi-tv-undo" title="Undo the last trim change (Ctrl/Cmd + Z)">Undo</button>
+    <button type="button" class="abi-tv-btn abi-tv-undo" title="Undo the last trim change or call edit (Ctrl/Cmd + Z)" hidden>Undo</button>
   </div>
   <div class="abi-tv-divider" role="separator" aria-orientation="horizontal" tabindex="0" aria-label="Resize the bottom pane" title="Drag to resize the bottom pane. Double-click to hide or show it."><i></i></div>
   <div class="abi-tv-bottom">
@@ -673,11 +697,14 @@ class Viewer {
     this.seqPanel = $('.abi-tv-panel[data-panel="sequence"]');
     this.textDrag = null;
     this.textScrollFrame = 0;
+    this.goTarget = null;
     this.flagsEl = $(".abi-tv-flags");
     this.nextFlagBtn = $(".abi-tv-next-flag");
     this.selEl = $(".abi-tv-sel");
     this.keepEl = $(".abi-tv-keep");
     this.undoBtn = $(".abi-tv-undo");
+    this.copyKeptBtn = $(".abi-tv-copy-kept");
+    this.copyFastaBtn = $(".abi-tv-copy-fasta");
     this.gainInput = $(".abi-tv-gain");
     this.gainOut = $(".abi-tv-gain-out");
     this.autoBtn = $(".abi-tv-auto");
@@ -687,6 +714,8 @@ class Viewer {
     this.findInput = $(".abi-tv-find");
     this.findCount = $(".abi-tv-find-count");
     this.shortcutsBtn = $(".abi-tv-shortcuts-btn");
+    this.exportBtn = $(".abi-tv-export-btn");
+    this.exportPanel = null;
     this.shortcutsEl = $(".abi-tv-shortcuts");
     this.styleButtons = [...this.root.querySelectorAll(".abi-tv-seg button")];
     this.probe = $(".abi-tv-probe");
@@ -753,6 +782,7 @@ class Viewer {
   }
 
   destroy() {
+    this.exportPanel?.close();
     cancelAnimationFrame(this.frame);
     clearTimeout(this.pendingTimer);
     clearTimeout(this.toastTimer);
@@ -830,6 +860,8 @@ class Viewer {
     this.closeMenu();
 
     const sameRead = previousKey === this.read.key;
+    // An export of another read (or the other way round) would be stale.
+    if (!sameRead) this.exportPanel?.close();
     if (!sameRead) {
       this.sel = null;
       this.hover = -1;
@@ -1219,6 +1251,30 @@ class Viewer {
     this.editListEl.replaceChildren(table, foot);
   }
 
+  // What the file says about its run: the instrument, the plate well and when
+  // it started, and the base caller's own scores, as a core facility quotes them.
+  runRows(run) {
+    const rows = [];
+    if (run.instrument) rows.push(["Instrument", run.instrument]);
+    if (run.well) rows.push(["Well", run.well]);
+    if (run.run_start) rows.push(["Run started", run.run_start]);
+    const scores = [
+      run.trace_score != null ? `Trace ${run.trace_score}` : null,
+      run.pup_score != null ? `PUP ${run.pup_score}` : null,
+      run.crl_score != null ? `CRL ${fmtCount(run.crl_score)}` : null,
+    ].filter(Boolean);
+    if (scores.length) {
+      rows.push([
+        "Base caller's scores",
+        scores.join(" · "),
+        "From the file. Trace score: mean quality of the calls after the base " +
+          "caller's own trim. PUP: how pure the peaks are. CRL: contiguous read " +
+          "length, the longest stretch of good bases.",
+      ]);
+    }
+    return rows;
+  }
+
   editSummary() {
     const edits = this.read.edits;
     if (!edits.count) return `None · ${EDIT_KEY}+click a base to edit its call`;
@@ -1304,11 +1360,15 @@ class Viewer {
           ? read.qc.flags.map((flag) => flag.label).join(" · ")
           : "No flags",
       ],
+      ...this.runRows(read.run),
     ];
-    const items = rows.map(([term, value]) => {
+    const items = rows.map(([term, value, title]) => {
       const item = document.createElement("div");
+      // The file name gets a row of its own, so it isn't broken mid-name.
+      if (term === "File") item.className = "abi-tv-details-wide";
       const dt = document.createElement("dt");
       dt.textContent = term;
+      if (title) dt.title = title;
       const dd = document.createElement("dd");
       dd.textContent = value;
       item.append(dt, dd);
@@ -1541,18 +1601,48 @@ class Viewer {
     const size = this.prepareCanvas(this.canvas, ctx);
     if (!size) return;
     const { width, height } = size;
-    const p = this.palette;
+    if (read) {
+      const maxScroll = Math.max(0, read.n * prefs.cellWidth - width);
+      this.scrollX = clamp(this.scrollX, 0, maxScroll);
+    }
+    this.paint(ctx, {
+      width,
+      height,
+      scrollX: this.scrollX,
+      cw: prefs.cellWidth,
+      palette: this.palette,
+      live: true,
+      selection: this.sel,
+      quality: true,
+      edits: true,
+      trimmed: "dim",
+    });
+  }
+
+  // Draw the trace, from scrollX, into width × height. live adds what only
+  // the screen has: the pointed-at column, Find matches and the trim handles.
+  // An export (live false) picks the selection to show, the quality bars,
+  // the edit marks, and trimmed ends greyed ("dim") or left out ("hide").
+  paint(ctx, view) {
+    const read = this.read;
+    const { width, height } = view;
+    const p = view.palette;
     ctx.fillStyle = p.background;
     ctx.fillRect(0, 0, width, height);
     if (!read) return;
 
-    const cw = prefs.cellWidth;
-    const maxScroll = Math.max(0, read.n * cw - width);
-    this.scrollX = clamp(this.scrollX, 0, maxScroll);
-
-    const first = Math.max(0, Math.floor(this.scrollX / cw));
-    const last = Math.min(read.n - 1, Math.ceil((this.scrollX + width) / cw));
-    const X = (col) => col * cw - this.scrollX;
+    const cw = view.cw;
+    const scrollX = view.scrollX;
+    // An export names its columns, so nothing spills past its edges.
+    const first = view.first ?? Math.max(0, Math.floor(scrollX / cw));
+    const last =
+      view.last ?? Math.min(read.n - 1, Math.ceil((scrollX + width) / cw));
+    const X = (col) => col * cw - scrollX;
+    const sampleX = (col, sample) => {
+      const span = read.right[col] - read.left[col];
+      const u = span > 0 ? (sample - read.left[col]) / span : 0.5;
+      return (col + u) * cw - scrollX;
+    };
     const bottom =
       height - LAYOUT.qualityHeight - LAYOUT.qualityGap - LAYOUT.bottomPad;
     const traceTop = LAYOUT.traceTop;
@@ -1576,7 +1666,7 @@ class Viewer {
     const keep = this.keepColumns();
 
     // Hover column.
-    if (this.hover >= first && this.hover <= last && !this.drag) {
+    if (view.live && this.hover >= first && this.hover <= last && !this.drag) {
       ctx.fillStyle = p.faint;
       ctx.globalAlpha = 0.5;
       ctx.fillRect(X(this.hover), 0, cw, height);
@@ -1584,7 +1674,7 @@ class Viewer {
     }
 
     // Find matches.
-    if (this.hits.length) {
+    if (view.live && this.hits.length) {
       ctx.fillStyle = p.hit;
       for (let k = 0; k < this.hits.length; k += 1) {
         const [a, b] = this.hits[k];
@@ -1598,7 +1688,7 @@ class Viewer {
     // Quality strip.
     const stripBottom = height - LAYOUT.bottomPad;
     const gap = cw > 4 ? 1 : 0;
-    for (let col = first; col <= last; col += 1) {
+    for (let col = first; view.quality && col <= last; col += 1) {
       const q = read.quality[col];
       if (q === MISSING_QUALITY) continue;
       const h = Math.max(1, (Math.min(q, 60) / 60) * LAYOUT.qualityHeight);
@@ -1710,7 +1800,7 @@ class Viewer {
     // that for a call you added). Calls you removed: a red line where each
     // was, faint down through the trace.
     const edits = read.edits;
-    if (edits.byCol.size) {
+    if (view.edits && edits.byCol.size) {
       ctx.fillStyle = p.text;
       const inset = cw > 6 ? 1.5 : 0;
       for (const [col, edit] of edits.byCol) {
@@ -1728,11 +1818,12 @@ class Viewer {
         }
       }
     }
-    if (edits.removed.length) {
+    if (view.edits && edits.removed.length) {
       ctx.fillStyle = REMOVED_COLOUR;
+      const reach = view.live ? 1 : 0;
       for (const mark of edits.removed) {
-        if (mark.col < first - 1 || mark.col > last + 1) continue;
-        const x = this.sampleX(mark.col, mark.position);
+        if (mark.col < first - reach || mark.col > last + reach) continue;
+        const x = sampleX(mark.col, mark.position);
         ctx.fillRect(
           x - 1,
           LAYOUT.letterCenter - 8,
@@ -1761,28 +1852,41 @@ class Viewer {
 
     // Trimmed regions: washed out; hatched where quality trimming removed them.
     const washTo = stripBottom - LAYOUT.qualityHeight - 2;
-    ctx.fillStyle = p.background;
-    ctx.globalAlpha = 0.62;
     const leftX = X(keep.left);
     const rightX = X(keep.right);
-    if (leftX > 0) ctx.fillRect(0, 0, leftX, washTo);
-    if (rightX < width) ctx.fillRect(rightX, 0, width - rightX, washTo);
-    ctx.globalAlpha = 1;
-    this.drawHatch(ctx, 0, Math.min(X(keep.qualityLeft), width), washTo);
-    this.drawHatch(ctx, Math.max(X(keep.qualityRight), 0), width, washTo);
+    if (view.trimmed !== "hide") {
+      ctx.fillStyle = p.background;
+      ctx.globalAlpha = 0.62;
+      if (leftX > 0) ctx.fillRect(0, 0, leftX, washTo);
+      if (rightX < width) ctx.fillRect(rightX, 0, width - rightX, washTo);
+      ctx.globalAlpha = 1;
+      this.drawHatch(
+        ctx,
+        0,
+        Math.min(X(keep.qualityLeft), width),
+        washTo,
+        0,
+        p,
+      );
+      this.drawHatch(
+        ctx,
+        Math.max(X(keep.qualityRight), 0),
+        width,
+        washTo,
+        0,
+        p,
+      );
+    }
 
     // Selection.
-    if (this.sel) {
+    const sel = view.selection;
+    if (sel) {
       ctx.fillStyle = p.selection;
       ctx.globalAlpha = p.dark ? 0.28 : 0.18;
-      ctx.fillRect(
-        X(this.sel[0]),
-        0,
-        (this.sel[1] - this.sel[0] + 1) * cw,
-        height,
-      );
+      ctx.fillRect(X(sel[0]), 0, (sel[1] - sel[0] + 1) * cw, height);
       ctx.globalAlpha = 1;
     }
+    if (!view.live) return;
 
     // Trim handles, each labelled with the kept base next to it.
     const handles = [
@@ -1822,13 +1926,310 @@ class Viewer {
     ctx.globalAlpha = 1;
   }
 
-  drawHatch(ctx, x0, x1, y1, y0 = 0) {
+  // ---- export ---------------------------------------------------------------
+
+  // The light theme's colours, for an export on white whatever the app shows.
+  whitePalette() {
+    return {
+      ...this.palette,
+      dark: false,
+      background: "#ffffff",
+      text: "#31333f",
+      muted: "rgba(49, 51, 63, 0.42)",
+      faint: "rgba(49, 51, 63, 0.12)",
+      trace: LIGHT_TRACE,
+      qualityLow: "#ff4b4b",
+      qualityMid: "#faca2b",
+      selection: "#1c83e1",
+      hit: "#803df5",
+    };
+  }
+
+  // The Export view panel: what to export, how, and a preview.
+  openExport() {
+    const read = this.read;
+    if (!read || this.exportPanel) return;
+    this.closeMenu();
+    this.hideTip();
+    const cw = prefs.cellWidth;
+    const view = this.canvas.clientWidth || 800;
+    const number = (col) => read.baseIndex[col] + 1;
+    const shownFirst = clamp(Math.floor(this.scrollX / cw), 0, read.n - 1);
+    const shownLast = clamp(
+      Math.ceil((this.scrollX + view) / cw) - 1,
+      shownFirst,
+      read.n - 1,
+    );
+    const sel = this.sel ? [...this.sel] : null;
+    const keep = this.keepColumns();
+    const keptFirst = keep.left;
+    const keptLast = keep.right - 1;
+    const span = (a, b) =>
+      `${number(Math.min(a, b))}–${number(Math.max(a, b))}`;
+    const edited = read.edits.count;
+    const spec = [
+      {
+        key: "what",
+        label: "What",
+        type: "choice",
+        choices: [
+          {
+            value: "shown",
+            label: "The bases shown",
+            note: span(shownFirst, shownLast),
+          },
+          {
+            value: "selection",
+            label: "The selected bases",
+            note: sel ? span(sel[0], sel[1]) : "",
+            hidden: () => !sel,
+          },
+          { value: "range", label: "A range" },
+          {
+            value: "kept",
+            label: "The kept bases",
+            note: keptLast >= keptFirst ? span(keptFirst, keptLast) : "",
+            hidden: () => keptLast < keptFirst,
+          },
+          {
+            value: "all",
+            label: "The whole read",
+            note: `${fmtCount(read.n)} bases`,
+          },
+        ],
+      },
+      {
+        type: "range",
+        label: "Range",
+        unit: `of 1–${fmtCount(read.n)}`,
+        showIf: (options) => options.what === "range",
+      },
+      {
+        key: "perRow",
+        label: "Bases per row",
+        type: "choice",
+        choices: [
+          { value: "50", label: "50" },
+          { value: "100", label: "100" },
+          { value: "150", label: "150" },
+          { value: "one", label: "All in one row" },
+        ],
+      },
+      {
+        key: "height",
+        label: "Trace height",
+        type: "choice",
+        choices: [
+          { value: "short", label: "Short" },
+          { value: "medium", label: "Medium" },
+          { value: "tall", label: "Tall" },
+        ],
+      },
+      {
+        key: "include",
+        label: "Include",
+        type: "checks",
+        choices: [
+          { value: "title", label: "The read's name and bases" },
+          { value: "quality", label: "Quality bars" },
+          {
+            value: "edits",
+            label: "Marks on calls you edited",
+            hidden: () => !edited,
+          },
+          {
+            value: "highlight",
+            label: "The selection, highlighted",
+            hidden: (o) => !sel || o.what === "selection",
+          },
+        ],
+      },
+      {
+        key: "trimmed",
+        label: "Trimmed ends",
+        type: "choice",
+        choices: [
+          { value: "dim", label: "Greyed, as on screen" },
+          { value: "hide", label: "Left out" },
+        ],
+      },
+      {
+        key: "background",
+        label: "Background",
+        type: "choice",
+        choices: [
+          { value: "white", label: "White, for slides and papers" },
+          { value: "screen", label: "As on screen" },
+        ],
+      },
+      {
+        key: "format",
+        label: "Format",
+        type: "choice",
+        choices: [
+          { value: "png", label: `PNG, ${FIGURE_PNG_SCALE}× sharp` },
+          { value: "svg", label: "SVG, to edit" },
+        ],
+      },
+    ];
+    const initial = sel || [shownFirst, shownLast];
+    const options = {
+      what: sel && sel[1] > sel[0] ? "selection" : "shown",
+      from: String(number(Math.min(...initial))),
+      to: String(number(Math.max(...initial))),
+      perRow: "100",
+      height: "medium",
+      title: true,
+      quality: true,
+      edits: true,
+      highlight: true,
+      trimmed: "dim",
+      background: "white",
+      format: "png",
+    };
+    const build = (o) => {
+      let a;
+      let b;
+      if (o.what === "selection" && sel) [a, b] = [sel[0], sel[1]];
+      else if (o.what === "kept") [a, b] = [keptFirst, keptLast];
+      else if (o.what === "all") [a, b] = [0, read.n - 1];
+      else if (o.what === "range") {
+        const from = Number(o.from);
+        const to = Number(o.to);
+        if (
+          !Number.isInteger(from) ||
+          !Number.isInteger(to) ||
+          !o.from ||
+          !o.to
+        )
+          return { error: "Type the first and last base of the range." };
+        if (Math.min(from, to) < 1) return { error: "Bases start at 1." };
+        if (Math.max(from, to) > read.n)
+          return { error: `The read has ${fmtCount(read.n)} bases.` };
+        a = columnForIndex(read, Math.min(from, to) - 1);
+        b = columnForIndex(read, Math.max(from, to) - 1);
+      } else [a, b] = [shownFirst, shownLast];
+      if (o.trimmed === "hide") {
+        a = Math.max(a, keptFirst);
+        b = Math.min(b, keptLast);
+        if (b < a)
+          return {
+            error:
+              "Those bases are all trimmed off. Choose Greyed under Trimmed ends to include them.",
+          };
+      }
+      const count = b - a + 1;
+      const perRow =
+        o.perRow === "one" ? count : Math.min(count, Number(o.perRow) || 100);
+      const rows = Math.ceil(count / perRow);
+      const traceHeight =
+        { short: 110, medium: 170, tall: 250 }[o.height] || 170;
+      const rowHeight =
+        LAYOUT.traceTop +
+        traceHeight +
+        LAYOUT.qualityGap +
+        LAYOUT.qualityHeight +
+        LAYOUT.bottomPad;
+      const pad = 16;
+      const rowGap = 18;
+      const palette =
+        o.background === "screen" ? this.palette : this.whitePalette();
+      let title = "";
+      if (o.title) {
+        title = `${read.name} · bases ${span(a, b)}`;
+        if (read.orientation !== "forward") title += " · reverse complement";
+        if (o.edits && edited)
+          title += ` · ${edited} call${edited === 1 ? "" : "s"} edited`;
+      }
+      const titleHeight = title ? 26 : 0;
+      const titleFont = `600 13px ${palette.font}`;
+      let titleWidth = 0;
+      if (title) {
+        figureProbe ||= document.createElement("canvas").getContext("2d");
+        figureProbe.font = titleFont;
+        titleWidth = Math.ceil(figureProbe.measureText(title).width);
+      }
+      const width = pad * 2 + Math.max(perRow * cw, titleWidth);
+      const height =
+        pad * 2 + titleHeight + rows * rowHeight + (rows - 1) * rowGap;
+      // Highlighting the selection only says something beside other bases.
+      const selection =
+        o.highlight && sel && o.what !== "selection" ? sel : null;
+      const paint = (ctx) => {
+        ctx.fillStyle = palette.background;
+        ctx.fillRect(0, 0, width, height);
+        if (title) {
+          ctx.font = titleFont;
+          ctx.fillStyle = palette.text;
+          ctx.textAlign = "left";
+          ctx.textBaseline = "alphabetic";
+          ctx.fillText(title, pad, pad + 13);
+        }
+        for (let row = 0; row < rows; row += 1) {
+          const c0 = a + row * perRow;
+          const c1 = Math.min(b, c0 + perRow - 1);
+          const rowWidth = (c1 - c0 + 1) * cw;
+          ctx.save();
+          ctx.translate(pad, pad + titleHeight + row * (rowHeight + rowGap));
+          // Room either side for a base number at the row's edge.
+          ctx.beginPath();
+          ctx.rect(-pad, 0, rowWidth + pad * 2, rowHeight);
+          ctx.clip();
+          this.paint(ctx, {
+            width: rowWidth,
+            height: rowHeight,
+            first: c0,
+            last: c1,
+            scrollX: c0 * cw,
+            cw,
+            palette,
+            live: false,
+            selection,
+            quality: o.quality,
+            edits: o.edits,
+            trimmed: o.trimmed,
+          });
+          ctx.restore();
+        }
+      };
+      return {
+        figure: { width, height, paint },
+        name: `${figureFileStem(read.name.replace(/\.[^.]+$/, ""), "read")} bases ${number(a)}-${number(b)}`,
+        note: rows > 1 ? `${rows} rows` : "",
+      };
+    };
+    this.exportPanel = new FigureExportPanel({
+      host: this.root,
+      title: "Export view",
+      spec,
+      options,
+      build,
+      prefsKey: "trace",
+      remember: [
+        "perRow",
+        "height",
+        "title",
+        "quality",
+        "edits",
+        "highlight",
+        "trimmed",
+        "background",
+        "format",
+      ],
+    });
+    this.exportPanel.onClose = () => {
+      this.exportPanel = null;
+      this.exportBtn.focus({ preventScroll: true });
+    };
+  }
+
+  drawHatch(ctx, x0, x1, y1, y0 = 0, palette = this.palette) {
     if (x1 <= x0) return;
     ctx.save();
     ctx.beginPath();
     ctx.rect(x0, y0, x1 - x0, y1 - y0);
     ctx.clip();
-    ctx.strokeStyle = this.palette.muted;
+    ctx.strokeStyle = palette.muted;
     ctx.globalAlpha = 0.35;
     ctx.lineWidth = 1;
     ctx.beginPath();
@@ -2057,7 +2458,10 @@ class Viewer {
     selection.addRange(range);
     this.sel = [lo, hi];
     this.selAnchor = a <= b ? lo : hi;
-    if (scroll) this.ensureVisible(lo, hi);
+    if (scroll) {
+      this.ensureVisible(lo, hi);
+      this.revealInText(lo);
+    }
     this.updateStatus();
     this.requestDraw();
   }
@@ -2201,6 +2605,24 @@ class Viewer {
   runFind(jump) {
     const read = this.read;
     if (!read) return;
+    // A number or a range: Enter goes there (see goTo).
+    this.goTarget = parseGoTo(this.findInput.value);
+    if (this.goTarget) {
+      this.hits = [];
+      this.hitIndex = -1;
+      this.findCount.textContent = this.goToText(this.goTarget);
+      if (this.spans.length) this.styleSequence();
+      this.requestDraw();
+      return;
+    }
+    if (partialGoTo(this.findInput.value)) {
+      this.hits = [];
+      this.hitIndex = -1;
+      this.findCount.textContent = "Type where the range ends";
+      if (this.spans.length) this.styleSequence();
+      this.requestDraw();
+      return;
+    }
     const { query, hits, valid } = findMatches(
       read.bases,
       this.findInput.value,
@@ -2216,6 +2638,45 @@ class Viewer {
     if (this.spans.length) this.styleSequence();
     if (jump && hits.length) this.stepHit(1);
     this.requestDraw();
+  }
+
+  // What Enter would do with a base number or range, or why it can't.
+  goToText([first, last]) {
+    const length = this.read.sequenceLength;
+    if (Math.min(first, last) < 1) return "Bases start at 1";
+    if (Math.max(first, last) > length)
+      return `Past the end · the read is ${length} bp`;
+    return first === last
+      ? `Enter: go to base ${first}`
+      : `Enter: select ${Math.min(first, last)}–${Math.max(first, last)}`;
+  }
+
+  // Select a base, or bases first–last (base numbers as shown, 1-based),
+  // and show them in the trace and the text.
+  goTo([first, last]) {
+    const read = this.read;
+    if (!read) return false;
+    const lo = Math.min(first, last);
+    const hi = Math.max(first, last);
+    if (lo < 1 || hi > read.sequenceLength) return false;
+    const a = clamp(columnForIndex(read, lo - 1), 0, read.n - 1);
+    const b = clamp(columnForIndex(read, hi - 1), 0, read.n - 1);
+    this.selectColumns(a, b);
+    this.findCount.textContent =
+      lo === hi ? `Base ${lo}` : `Selected ${lo}–${hi}`;
+    return true;
+  }
+
+  // Scroll the sequence text (when its tab is open) to show a base, if it
+  // is out of view.
+  revealInText(col) {
+    const span = this.spans[col];
+    const pane = this.seqPanel;
+    if (!span || !pane || pane.hidden || !pane.offsetParent) return;
+    const box = pane.getBoundingClientRect();
+    const at = span.getBoundingClientRect();
+    if (at.top >= box.top && at.bottom <= box.bottom) return;
+    pane.scrollTop += at.top - box.top - (box.height - at.height) / 2;
   }
 
   stepHit(direction) {
@@ -2327,7 +2788,51 @@ class Viewer {
         ? `kept ${this.keep.start + 1}–${this.keep.end} (${kept} bp) · trimmed ${this.keep.start} left, ${read.sequenceLength - this.keep.end} right`
         : "nothing kept";
     this.keepEl.textContent = `${read.sequenceLength} bp read · ${keptText}${this.pending ? " · applying…" : ""}`;
-    this.undoBtn.disabled = !this.ui.can_undo;
+    // Only once there is something to undo, as in the record view.
+    this.undoBtn.hidden = !this.ui.can_undo;
+    this.updateCopyButtons();
+  }
+
+  // The Sequence tab's copy buttons copy the selection when there is one.
+  updateCopyButtons() {
+    const read = this.read;
+    const sel = this.sel;
+    if (sel) {
+      const [a, b] = sel;
+      const range = `${read.baseIndex[a] + 1}–${read.baseIndex[b] + 1}`;
+      this.setButtonLabel(this.copyKeptBtn, `Copy ${b - a + 1} bp`);
+      this.copyKeptBtn.title = `Copy bases ${range}`;
+      this.copyFastaBtn.title = `Copy bases ${range} as FASTA`;
+    } else {
+      this.setButtonLabel(this.copyKeptBtn, "Copy kept sequence");
+      this.copyKeptBtn.title = "Copy the kept bases";
+      this.copyFastaBtn.title = "Copy the kept bases as FASTA";
+    }
+  }
+
+  // A label that a "Copied" flash (flashButton) puts back as it is now.
+  setButtonLabel(button, label) {
+    if (button.dataset.label !== undefined) button.dataset.label = label;
+    else button.textContent = label;
+  }
+
+  // What the copy buttons copy: the selection, else the kept bases, with a
+  // FASTA header naming the read and, for a selection, its bases.
+  copySource() {
+    const read = this.read;
+    if (this.sel) {
+      const [a, b] = this.sel;
+      return {
+        bases: read.bases.slice(a, b + 1),
+        header: `${read.name} ${read.baseIndex[a] + 1}-${read.baseIndex[b] + 1}`,
+        empty: "Nothing selected",
+      };
+    }
+    return {
+      bases: this.keptBases(),
+      header: read.name,
+      empty: "Nothing kept",
+    };
   }
 
   describeColumn(col) {
@@ -2394,20 +2899,24 @@ class Viewer {
       this.toast.append(button, hint);
     }
     this.toast.hidden = false;
+    // What it covers in the status line steps aside, so none peeks out.
+    this.toast.parentElement.classList.add("abi-tv-toasting");
     this.toastTimer = setTimeout(() => this.hideToast(), TOAST_MS);
   }
 
   hideToast() {
     clearTimeout(this.toastTimer);
     this.toast.hidden = true;
+    this.toast.parentElement.classList.remove("abi-tv-toasting");
   }
 
   flashButton(button, text) {
-    const original = button.dataset.label || button.textContent;
+    const original = button.dataset.label ?? button.textContent;
     button.dataset.label = original;
     button.textContent = text;
     setTimeout(() => {
-      button.textContent = original;
+      button.textContent = button.dataset.label;
+      delete button.dataset.label;
     }, 1300);
   }
 
@@ -3768,7 +4277,8 @@ class Viewer {
     this.listen(this.findInput, "keydown", (event) => {
       if (event.key === "Enter") {
         event.preventDefault();
-        this.stepHit(event.shiftKey ? -1 : 1);
+        if (this.goTarget) this.goTo(this.goTarget);
+        else this.stepHit(event.shiftKey ? -1 : 1);
       } else if (event.key === "Escape") {
         this.findInput.value = "";
         this.runFind(false);
@@ -3780,19 +4290,21 @@ class Viewer {
     );
     this.listen(this.undoBtn, "click", () => this.history("undo"));
     this.listen(this.shortcutsBtn, "click", () => this.toggleShortcuts());
-    const copyKept = this.root.querySelector(".abi-tv-copy-kept");
+    this.listen(this.exportBtn, "click", () => this.openExport());
+    const copyKept = this.copyKeptBtn;
     this.listen(copyKept, "click", () => {
       if (!this.read) return;
-      this.copyWithFeedback(this.keptBases(), copyKept, "Nothing kept");
+      const { bases, empty } = this.copySource();
+      this.copyWithFeedback(bases, copyKept, empty);
     });
-    const copyFasta = this.root.querySelector(".abi-tv-copy-fasta");
+    const copyFasta = this.copyFastaBtn;
     this.listen(copyFasta, "click", () => {
       if (!this.read) return;
-      const bases = this.keptBases();
+      const { bases, header, empty } = this.copySource();
       this.copyWithFeedback(
-        bases ? `>${this.read.name}\n${bases}\n` : "",
+        bases ? `>${header}\n${bases}\n` : "",
         copyFasta,
-        "Nothing kept",
+        empty,
       );
     });
 

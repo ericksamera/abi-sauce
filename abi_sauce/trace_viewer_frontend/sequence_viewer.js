@@ -53,6 +53,9 @@ const MIN_FILL_HEIGHT = 520;
 const MIN_MAIN_HEIGHT = 160;
 const MIN_BOTTOM_HEIGHT = 96;
 const DEFAULT_BOTTOM_SHARE = 0.34;
+// Each tab keeps its own pane height. The map tab starts fitted to the map;
+// a drag that ends this close (px) to that height goes back to fitting it.
+const FIT_SNAP_PX = 16;
 const BOTTOM_TABS = ["map", "circular", "features"];
 // A circular record's sequence loops when scrolled past either end: it is
 // drawn three times and the scroll kept in the middle copy. Up to this length
@@ -120,18 +123,28 @@ function loadPrefs() {
     features: true,
     translation: true,
     bothStrands: false,
-    bottom: null,
+    bottomByTab: { map: null, circular: null, features: null },
     bottomOpen: true,
     bottomTab: "map",
   };
   try {
     const stored = JSON.parse(window.localStorage.getItem(PREFS_KEY) || "{}");
-    const bottom = Number(stored.bottom);
+    const height = (value) => {
+      const number = Number(value);
+      return Number.isFinite(number) && number > 0 ? number : null;
+    };
+    // One height for every tab before: it carries over, except to the map.
+    const old = height(stored.bottom);
+    const byTab = stored.bottomByTab || {};
     return {
       features: stored.features !== false,
       translation: stored.translation !== false,
       bothStrands: stored.bothStrands === true,
-      bottom: Number.isFinite(bottom) && bottom > 0 ? bottom : null,
+      bottomByTab: {
+        map: height(byTab.map),
+        circular: height(byTab.circular) ?? old,
+        features: height(byTab.features) ?? old,
+      },
       bottomOpen: stored.bottomOpen !== false,
       bottomTab: BOTTOM_TABS.includes(stored.bottomTab)
         ? stored.bottomTab
@@ -149,6 +162,10 @@ function savePrefs() {
     // Preferences then last for this tab only.
   }
 }
+
+// The class Streamlit gives an element with a key: st-key- and the key, with
+// anything but letters, digits, _ and - as -.
+const cssKey = (key) => String(key).replace(/[^A-Za-z0-9_-]/g, "-");
 
 function el(tag, className, text) {
   const node = document.createElement(tag);
@@ -189,6 +206,24 @@ async function copyText(text) {
   area.remove();
   return copied;
 }
+
+// A Find query that is a base number ("250", "1,250") or a range ("200-300",
+// "200–300", "200..300", "200 to 300"): [first, last] as typed, else null.
+function parseGoTo(text) {
+  const match = /^(\d[\d,]*)(?:\s*(?:-|–|—|\.\.|to)\s*(\d[\d,]*))?$/i.exec(
+    text.trim(),
+  );
+  if (!match) return null;
+  const first = Number(match[1].replaceAll(",", ""));
+  const last = match[2] ? Number(match[2].replaceAll(",", "")) : first;
+  return Number.isSafeInteger(first) && Number.isSafeInteger(last)
+    ? [first, last]
+    : null;
+}
+
+// A range typed as far as its first number and the dash ("200-", "200 to").
+const partialGoTo = (text) =>
+  /^\d[\d,]*\s*(?:-|–|—|\.{1,2}|to?)\s*$/i.test(text.trim());
 
 // Matches of a base query on either strand, as [first, last, strand]: strand 1
 // where the query reads on the shown strand, -1 where its reverse complement
@@ -279,22 +314,39 @@ const TEMPLATE = `
       </table>
     </div>
     <div class="abi-sv-seqpanel">
-      <div class="abi-tv-toolbar">
-        <span class="abi-tv-seqtitle">Sequence</span>
-        <label class="abi-tv-ctl abi-sv-if-features"><input type="checkbox" class="abi-sv-show-features">Features</label>
-        <label class="abi-tv-ctl abi-sv-if-features"><input type="checkbox" class="abi-sv-show-translation">Translation</label>
-        <label class="abi-tv-ctl"><input type="checkbox" class="abi-sv-show-both">Both strands</label>
-        <label class="abi-tv-ctl abi-tv-orient abi-sv-orient" title="Show this sequence as its reverse complement. It is saved with the sequence, so exports, BLAST and alignments use it too." hidden><input type="checkbox" role="switch" class="abi-tv-switch abi-sv-rc">Reverse-complement</label>
-        <input type="search" class="abi-tv-find abi-sv-find" placeholder="Find bases or a feature" aria-label="Find bases or a feature" spellcheck="false" autocomplete="off">
-        <span class="abi-tv-find-count" role="status"></span>
-        <span class="abi-tv-spacer"></span>
-        <button type="button" class="abi-tv-btn abi-sv-copy">Copy sequence</button>
-        <button type="button" class="abi-tv-btn abi-sv-copy-fasta">Copy FASTA</button>
+      <div class="abi-tv-toolbar abi-sv-toolbar">
+        <span class="abi-sv-drop" data-drop="view">
+          <button type="button" class="abi-tv-btn abi-sv-drop-btn" aria-haspopup="true" aria-expanded="false" title="What the sequence shows">View ▾</button>
+          <div class="abi-tv-menu abi-sv-pop abi-sv-view-pop" hidden>
+            <label class="abi-tv-ctl abi-sv-if-features"><input type="checkbox" class="abi-sv-show-features">Features</label>
+            <label class="abi-tv-ctl abi-sv-if-features"><input type="checkbox" class="abi-sv-show-translation">Translation of the picked CDS</label>
+            <label class="abi-tv-ctl"><input type="checkbox" class="abi-sv-show-both">Both strands</label>
+            <div class="abi-sv-orient" hidden>
+              <div class="abi-tv-menu-rule"></div>
+              <label class="abi-tv-ctl abi-tv-orient"><input type="checkbox" role="switch" class="abi-tv-switch abi-sv-rc">Reverse-complement</label>
+              <div class="abi-sv-pop-note">Saved with the sequence, so exports, BLAST and alignments use it too.</div>
+            </div>
+          </div>
+        </span>
+        <span class="abi-sv-drop" data-drop="tools" hidden>
+          <button type="button" class="abi-tv-btn abi-sv-drop-btn" aria-haspopup="menu" aria-expanded="false" title="Add, find and download features">Features ▾</button>
+          <div class="abi-tv-menu abi-sv-pop" role="menu" hidden></div>
+        </span>
+        <button type="button" class="abi-tv-btn abi-sv-undo" hidden>↶ Undo</button>
+        <span class="abi-sv-drop" data-drop="copy">
+          <button type="button" class="abi-tv-btn abi-sv-drop-btn abi-sv-copy" aria-haspopup="menu" aria-expanded="false">Copy ▾</button>
+          <div class="abi-tv-menu abi-sv-pop" role="menu" hidden></div>
+        </span>
+        <span class="abi-sv-findbox">
+          <input type="search" class="abi-tv-find abi-sv-find" placeholder="Find bases or a feature, or go to 1234" aria-label="Find bases or a feature, or go to a position" title="Bases (IUPAC letters) are found on both strands, and a name finds features. A number goes to that position; a range such as 1200-1300 selects it. Enter goes to the next match." spellcheck="false" autocomplete="off">
+          <span class="abi-tv-find-count" role="status"></span>
+        </span>
       </div>
       <div class="abi-sv-seq" tabindex="0" aria-label="Sequence with features"></div>
       <div class="abi-tv-status abi-sv-status">
         <span class="abi-sv-detail"></span>
         <span class="abi-sv-note"></span>
+        <button type="button" class="abi-tv-btn abi-sv-save" hidden>Download GenBank</button>
         <span class="abi-tv-sel"></span>
         <span class="abi-tv-spacer"></span>
         <button type="button" class="abi-tv-btn abi-sv-add" hidden>Add feature</button>
@@ -351,7 +403,21 @@ class SequenceViewer {
     this.noteEl = $(".abi-sv-note");
     this.selEl = $(".abi-tv-sel");
     this.copyBtn = $(".abi-sv-copy");
-    this.copyFastaBtn = $(".abi-sv-copy-fasta");
+    this.undoBtn = $(".abi-sv-undo");
+    this.saveBtn = $(".abi-sv-save");
+    this.drops = Object.fromEntries(
+      [...this.root.querySelectorAll(".abi-sv-drop")].map((drop) => [
+        drop.dataset.drop,
+        {
+          el: drop,
+          button: drop.querySelector(".abi-sv-drop-btn"),
+          pop: drop.querySelector(".abi-sv-pop"),
+        },
+      ]),
+    );
+    this.drops.tools.fill = (pop) => this.fillToolsMenu(pop);
+    this.drops.copy.fill = (pop) => this.fillCopyMenu(pop);
+    this.headerEl = null;
     this.copyDnaBtn = $(".abi-sv-copy-dna");
     this.copyProteinBtn = $(".abi-sv-copy-protein");
     this.addBtn = $(".abi-sv-add");
@@ -419,6 +485,7 @@ class SequenceViewer {
     this.selDrag = null;
     this.paintedSel = null;
     this.suppressClick = false;
+    this.goTarget = null;
     this.scrollFrame = 0;
     this.charW = 0;
     this.perLine = 0;
@@ -469,7 +536,7 @@ class SequenceViewer {
       this.load(data);
     } else {
       if (editable !== this.editable) this.editable = editable;
-      this.data = { ...this.data, unsaved: data.unsaved };
+      this.data = { ...this.data, unsaved: data.unsaved, tools: data.tools };
       this.updateStatus();
       // A rerun can change what sits above the view (a notice, say).
       this.fitToWindow();
@@ -499,6 +566,7 @@ class SequenceViewer {
   // MIN_FILL_HEIGHT the panes keep their minimums and the page scrolls.
   fitToWindow() {
     if (!this.panes || !this.data || !this.root.isConnected) return;
+    this.placeToolbar();
     const scroller = this.root.closest('[data-testid="stMain"]');
     const top =
       this.root.getBoundingClientRect().top +
@@ -529,7 +597,7 @@ class SequenceViewer {
       this.bottomEl.style.height = "";
     } else {
       const outer = (node) => {
-        if (node.hidden) return 0;
+        if (node.hidden || node.classList.contains("abi-sv-lifted")) return 0;
         const style = getComputedStyle(node);
         return (
           node.offsetHeight +
@@ -543,7 +611,12 @@ class SequenceViewer {
         0,
       );
       const room = total - others;
-      const wanted = prefs.bottom ?? Math.round(room * DEFAULT_BOTTOM_SHARE);
+      const tab = this.currentTab();
+      const wanted =
+        prefs.bottomByTab[tab] ??
+        (tab === "map"
+          ? this.mapFitHeight()
+          : Math.round(room * DEFAULT_BOTTOM_SHARE));
       const height = clamp(
         wanted,
         MIN_BOTTOM_HEIGHT,
@@ -558,6 +631,41 @@ class SequenceViewer {
       );
     }
     this.setupLoop();
+  }
+
+  currentTab() {
+    const tabs = this.availableTabs();
+    return tabs.includes(prefs.bottomTab) ? prefs.bottomTab : tabs[0];
+  }
+
+  // The pane's height that shows the whole linear map and no more: the tab
+  // strip, the panel's padding and the map (which scales with the width).
+  mapFitHeight() {
+    const panel = this.panels.map;
+    const style = getComputedStyle(panel);
+    const pane = getComputedStyle(this.bottomEl);
+    return Math.ceil(
+      this.tabStrip.offsetHeight +
+        parseFloat(style.paddingTop || "0") +
+        parseFloat(style.paddingBottom || "0") +
+        parseFloat(pane.borderTopWidth || "0") +
+        parseFloat(pane.borderBottomWidth || "0") +
+        this.mapEl.offsetHeight +
+        2,
+    );
+  }
+
+  // Remember a pane height (px) for the tab shown; near the map's fitted
+  // height, the map tab goes back to fitting it.
+  setBottomHeight(height) {
+    const tab = this.currentTab();
+    prefs.bottomByTab[tab] = height;
+    this.layoutPanes();
+    prefs.bottomByTab[tab] =
+      tab === "map" &&
+      Math.abs(this.bottomWanted - this.mapFitHeight()) < FIT_SNAP_PX
+        ? null
+        : this.bottomWanted;
   }
 
   availableTabs() {
@@ -585,6 +693,166 @@ class SequenceViewer {
     for (const [name, panel] of Object.entries(this.panels))
       panel.hidden = name !== tab;
     this.popoutBtn.hidden = tab !== "circular";
+  }
+
+  // ---- the toolbar -------------------------------------------------------------
+
+  // The menus come first and Find last, at the right: a Streamlit toast
+  // (top right) then covers the find box for a moment, not the buttons.
+  // With data.toolbar_into (a container key), the toolbar moves up into that
+  // row of the page (the header, beside the sample picker) when it fits on
+  // one line to the right of what the row holds; otherwise it keeps its own
+  // row above the sequence.
+  placeToolbar() {
+    const bar = this.toolbarEl;
+    bar.classList.remove("abi-sv-lifted");
+    bar.style.left = bar.style.top = bar.style.width = "";
+    const key = this.data?.toolbar_into;
+    const header = key
+      ? document.querySelector(`.st-key-${cssKey(key)}`)
+      : null;
+    if (!header) return;
+    if (header !== this.headerEl) {
+      this.headerEl = header;
+      this.resizeObserver?.observe(header);
+    }
+    const box = header.getBoundingClientRect();
+    // What the row shows: not the wrapper of the hidden feature tools, which
+    // can stretch across the rest of the row.
+    const tools = Object.values(this.data.tools || {})
+      .filter((value) => typeof value === "string" && !value.includes(" "))
+      .map((value) => `.st-key-${cssKey(value)}`)
+      .join(",");
+    let used = box.left;
+    for (const child of header.children) {
+      if (tools && child.querySelector(tools)) continue;
+      const part = child.getBoundingClientRect();
+      if (part.width > 2 && part.height > 2) used = Math.max(used, part.right);
+    }
+    const gap = 24;
+    const width = Math.floor(box.right - used - gap);
+    if (width < 320) return;
+    bar.classList.add("abi-sv-lifted");
+    const base = (bar.offsetParent || this.root).getBoundingClientRect();
+    bar.style.width = `${width}px`;
+    bar.style.left = `${Math.round(used + gap - base.left)}px`;
+    bar.style.top = `${Math.round(box.top + (box.height - bar.offsetHeight) / 2 - base.top)}px`;
+    // Not if it would need a second line there.
+    if (bar.scrollWidth > bar.clientWidth + 1) {
+      bar.classList.remove("abi-sv-lifted");
+      bar.style.left = bar.style.top = bar.style.width = "";
+    }
+  }
+
+  // Room in the find box for its count ("3 of 12 · both strands").
+  fitFindCount() {
+    const width = this.findCount.textContent ? this.findCount.offsetWidth : 0;
+    this.findInput.style.paddingRight = width ? `${width + 36}px` : "";
+  }
+
+  // View ▾, Features ▾ and Copy ▾: one open at a time.
+  toggleDrop(name) {
+    const drop = this.drops[name];
+    const opening = drop.pop.hidden;
+    this.closeDrops();
+    if (!opening) return;
+    this.closeMenu();
+    drop.fill?.(drop.pop);
+    drop.pop.hidden = false;
+    drop.button.setAttribute("aria-expanded", "true");
+    drop.pop
+      .querySelector("button:not(:disabled), input:not(:disabled)")
+      ?.focus({ preventScroll: true });
+  }
+
+  closeDrops() {
+    for (const drop of Object.values(this.drops)) {
+      if (drop.pop.hidden) continue;
+      drop.pop.hidden = true;
+      drop.button.setAttribute("aria-expanded", "false");
+    }
+  }
+
+  dropItem(label, note, action, disabled = false) {
+    const item = el("button", "abi-tv-menu-item");
+    item.type = "button";
+    item.disabled = disabled;
+    item.setAttribute("role", "menuitem");
+    item.append(el("span", "", label), el("span", "abi-tv-menu-note", note));
+    item.addEventListener("click", () => {
+      this.closeDrops();
+      action();
+    });
+    return item;
+  }
+
+  // Click one of the page's own buttons (the feature tools, hidden in the
+  // header row) by its widget key.
+  clickPageButton(key) {
+    const button = key
+      ? document.querySelector(`.st-key-${cssKey(key)} button`)
+      : null;
+    if (!button || button.disabled) return false;
+    button.click();
+    return true;
+  }
+
+  fillToolsMenu(pop) {
+    const tools = this.data?.tools || {};
+    const sel = this.selRange;
+    const items = [
+      this.dropItem(
+        "Add feature…",
+        sel ? `at ${fmt(sel[0])}–${fmt(sel[1])}` : "type its location",
+        () => (sel ? this.requestAdd() : this.clickPageButton(tools.add)),
+        !(sel || tools.add),
+      ),
+      this.dropItem(
+        "Find ORFs…",
+        "both strands",
+        () => this.clickPageButton(tools.orfs),
+        !tools.orfs,
+      ),
+      this.dropItem(
+        "Download GenBank",
+        this.data?.unsaved
+          ? "keeps the features changed here"
+          : "for ApE, SnapGene, Benchling",
+        () => this.clickPageButton(tools.genbank),
+        !tools.genbank,
+      ),
+    ];
+    if (tools.undo_label) {
+      items.push(el("div", "abi-tv-menu-rule"));
+      items.push(
+        this.dropItem(tools.undo_label, "", () =>
+          this.clickPageButton(tools.undo),
+        ),
+      );
+    }
+    pop.replaceChildren(...items);
+  }
+
+  fillCopyMenu(pop) {
+    const data = this.data;
+    if (!data) return;
+    const sel = this.selRange;
+    const bases = sel ? this.selectedBases() : data.sequence;
+    const size = `${fmt(bases.length)} bp`;
+    const name = sel ? `${data.name}:${sel[0]}-${sel[1]}` : data.name;
+    pop.replaceChildren(
+      this.dropItem(sel ? "Copy selection" : "Copy sequence", size, () =>
+        this.copy(bases, this.copyBtn),
+      ),
+      this.dropItem("Copy reverse complement", size, () =>
+        this.copy(reverseComplement(bases), this.copyBtn),
+      ),
+      this.dropItem(
+        "Copy FASTA",
+        sel ? "the selection" : "the whole sequence",
+        () => this.copy(`>${name}\n${bases}\n`, this.copyBtn),
+      ),
+    );
   }
 
   // ---- the circular map, popped out ------------------------------------------
@@ -1667,6 +1935,8 @@ class SequenceViewer {
     } else {
       const summary = [`${fmt(data.length)} bp`, data.topology];
       if (this.looping) summary.push("scrolls round past the origin");
+      if (data.orientation === "reverse_complement")
+        summary.push("shown reverse-complemented");
       if (this.features.length)
         summary.push("click a feature to see its details and translation");
       this.detailEl.textContent = summary.join(" · ");
@@ -1682,14 +1952,23 @@ class SequenceViewer {
     this.editBtn.hidden = !(this.editable && feature);
     this.deleteBtn.hidden = !(this.editable && feature);
     this.selEl.textContent = this.selRange
-      ? `Selected ${fmt(this.selRange[0])}–${fmt(this.selRange[1])} · ${fmt(this.selRange[1] - this.selRange[0] + 1)} bp`
+      ? this.selRange[0] === this.selRange[1]
+        ? `Base ${fmt(this.selRange[0])} · ${data.sequence[this.selRange[0] - 1]}`
+        : `Selected ${fmt(this.selRange[0])}–${fmt(this.selRange[1])} · ${fmt(this.selRange[1] - this.selRange[0] + 1)} bp`
       : hit
         ? `Match ${fmt(hit[0])}–${fmt(hit[1])} · ${directionArrow(hit[2])} ${matchStrandText(hit[2])}`
         : "";
-    this.copyBtn.textContent = this.selRange
-      ? "Copy selection"
-      : "Copy sequence";
-    delete this.copyBtn.dataset.label;
+    this.copyBtn.title = this.selRange
+      ? "Copy the selected bases (Ctrl/Cmd + C), or as FASTA"
+      : "Copy the sequence, or as FASTA";
+    const tools = data.tools || {};
+    this.saveBtn.hidden = !(data.unsaved && tools.genbank);
+    this.drops.tools.el.hidden = !(
+      this.editable &&
+      (tools.add || tools.orfs || tools.genbank)
+    );
+    this.undoBtn.hidden = !tools.undo_label;
+    this.undoBtn.title = tools.undo_label || "";
   }
 
   // ---- selecting bases -------------------------------------------------------
@@ -1799,6 +2078,8 @@ class SequenceViewer {
     mark.style.cssText = `top:${ROW.ruler + 2}px;left:calc(var(--abi-sv-ch) * ${from - start});width:calc(var(--abi-sv-ch) * ${to - from + 1});height:${ROW.bases * rows}px`;
     mark.classList.toggle("abi-sv-sel-first", from === range[0]);
     mark.classList.toggle("abi-sv-sel-last", to === range[1]);
+    // One base would be a faint letter: it gets an outline.
+    mark.classList.toggle("abi-sv-sel-one", range[0] === range[1]);
   }
 
   // The drag's moving end, from the pointer. The pointer counts as inside
@@ -1883,6 +2164,22 @@ class SequenceViewer {
   runFind() {
     if (!this.data) return;
     const query = this.findInput.value.trim();
+    // A position or a range: Enter goes there (see goTo).
+    this.goTarget = parseGoTo(query);
+    if (this.goTarget || partialGoTo(query)) {
+      const searching = this.hits.length > 0 || this.featureHits.length > 0;
+      this.featureHits = [];
+      this.hits = [];
+      this.hitIndex = -1;
+      this.featureHitIndex = -1;
+      this.findCount.textContent = this.goTarget
+        ? this.goToText(this.goTarget)
+        : "Type where the range ends";
+      // Redraw only to take away the marks of an earlier search.
+      if (searching) this.renderSequence(true);
+      this.updateStatus();
+      return;
+    }
     // A query that is part of a feature name finds features; otherwise bases.
     this.featureHits =
       query.length >= 2
@@ -1903,6 +2200,33 @@ class SequenceViewer {
     else this.findCount.textContent = query.length < 2 ? "" : "No matches";
     this.renderSequence(true);
     this.updateStatus();
+  }
+
+  // What Enter would do with a position or range, or why it can't.
+  goToText([first, last]) {
+    const length = this.shownLength;
+    const lo = Math.min(first, last);
+    const hi = Math.max(first, last);
+    if (lo < 1) return "Positions start at 1";
+    if (hi > length) return `Past the end · ${fmt(length)} bp`;
+    if (first > last && this.data.topology === "circular")
+      return "Across the origin: select each side";
+    return lo === hi
+      ? `Enter: go to ${fmt(lo)}`
+      : `Enter: select ${fmt(lo)}–${fmt(hi)}`;
+  }
+
+  // Select a position, or positions first–last, and scroll to it.
+  goTo([first, last]) {
+    const lo = Math.min(first, last);
+    const hi = Math.max(first, last);
+    if (lo < 1 || hi > this.shownLength) return false;
+    if (first > last && this.data.topology === "circular") return false;
+    this.setSelection(lo, hi);
+    this.scrollToPosition(lo);
+    this.findCount.textContent =
+      lo === hi ? `At ${fmt(lo)}` : `Selected ${fmt(lo)}–${fmt(hi)}`;
+    return true;
   }
 
   stepFind(direction) {
@@ -2421,24 +2745,50 @@ class SequenceViewer {
     this.listen(this.findInput, "keydown", (event) => {
       if (event.key === "Enter") {
         event.preventDefault();
-        this.stepFind(event.shiftKey ? -1 : 1);
+        if (this.goTarget) this.goTo(this.goTarget);
+        else this.stepFind(event.shiftKey ? -1 : 1);
       } else if (event.key === "Escape") {
         this.findInput.value = "";
         this.runFind();
       }
     });
 
-    this.listen(this.copyBtn, "click", () => {
-      if (!this.data) return;
-      const text = this.selRange ? this.selectedBases() : this.data.sequence;
-      this.copy(text, this.copyBtn);
+    for (const [name, drop] of Object.entries(this.drops)) {
+      this.listen(drop.button, "click", () => this.toggleDrop(name));
+      this.listen(drop.pop, "keydown", (event) => {
+        const items = [
+          ...drop.pop.querySelectorAll(
+            "button:not(:disabled), input:not(:disabled)",
+          ),
+        ];
+        const at = items.indexOf(document.activeElement);
+        if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+          event.preventDefault();
+          const step = event.key === "ArrowDown" ? 1 : -1;
+          items[(at + step + items.length) % items.length]?.focus();
+        } else if (event.key === "Escape" || event.key === "Tab") {
+          if (event.key === "Escape") event.preventDefault();
+          this.closeDrops();
+          if (event.key === "Escape")
+            drop.button.focus({ preventScroll: true });
+        }
+      });
+    }
+    this.listen(document, "pointerdown", (event) => {
+      for (const drop of Object.values(this.drops))
+        if (!drop.pop.hidden && !drop.el.contains(event.target))
+          this.closeDrops();
     });
-    this.listen(this.copyFastaBtn, "click", () => {
-      if (!this.data) return;
-      this.copy(
-        `>${this.data.name}\n${this.data.sequence}\n`,
-        this.copyFastaBtn,
-      );
+    this.listen(this.undoBtn, "click", () =>
+      this.clickPageButton(this.data?.tools?.undo),
+    );
+    this.listen(this.saveBtn, "click", () =>
+      this.clickPageButton(this.data?.tools?.genbank),
+    );
+    new MutationObserver(() => this.fitFindCount()).observe(this.findCount, {
+      childList: true,
+      characterData: true,
+      subtree: true,
     });
     this.listen(this.copyDnaBtn, "click", () => {
       if (this.selected)
@@ -2514,6 +2864,10 @@ class SequenceViewer {
           })
         )
           event.preventDefault();
+      } else if (event.key === "/" && !modifier && !event.altKey) {
+        event.preventDefault();
+        this.findInput.focus();
+        this.findInput.select();
       } else if (modifier && !event.altKey && key === "a") {
         event.preventDefault();
         this.setSelection(1, this.shownLength);
@@ -2598,9 +2952,7 @@ class SequenceViewer {
     this.listen(this.dividerEl, "pointermove", (event) => {
       const drag = this.dividerDrag;
       if (!drag) return;
-      prefs.bottom = drag.height - (event.clientY - drag.y);
-      this.layoutPanes();
-      prefs.bottom = this.bottomWanted;
+      this.setBottomHeight(drag.height - (event.clientY - drag.y));
     });
     const endDivider = () => {
       if (!this.dividerDrag) return;
@@ -2615,9 +2967,7 @@ class SequenceViewer {
       event.preventDefault();
       prefs.bottomOpen = true;
       const step = event.key === "ArrowUp" ? 24 : -24;
-      prefs.bottom = this.bottomEl.offsetHeight + step;
-      this.layoutPanes();
-      prefs.bottom = this.bottomWanted;
+      this.setBottomHeight(this.bottomEl.offsetHeight + step);
       savePrefs();
     });
     this.listen(window, "resize", () => this.fitToWindow());

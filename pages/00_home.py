@@ -1,12 +1,14 @@
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 from plotly.subplots import make_subplots
 
+from abi_sauce.alignment_state import read_alignment_session_state
 from abi_sauce.assembly_planning import split_filename
+from abi_sauce.assembly_state import read_assembly_session_state
 from abi_sauce.demo_batch import can_load_demo_sample, load_demo_sample
 from abi_sauce.file_drop import UPLOADER_SUFFIXES, add_dropped_files
 from abi_sauce.home_samples import (
@@ -20,13 +22,17 @@ from abi_sauce.home_samples import (
     mark_samples,
     next_step,
     read_status_marks,
+    result_text,
     sample_statuses,
     status_counts,
 )
 from abi_sauce.models import SequenceRecord, is_sequence_only
 from abi_sauce.paste_sequence import file_stem, genbank_file, read_pasted
 from abi_sauce.sequence_viewer import SOURCE_FORMAT_LABELS
+from abi_sauce.services.batch_parse import ParsedBatch
+from abi_sauce.services.batch_trim import PreparedBatch
 from abi_sauce.streamlit_cache import (
+    job_findings_for_samples,
     prepare_batch_for_trim_state,
     sample_rows_for_batch,
 )
@@ -415,7 +421,9 @@ def _names_caption(rows: Sequence[SampleRow]) -> str:
 
 
 def _samples_frame(
-    rows: Sequence[SampleRow], statuses: dict[str, SampleStatus]
+    rows: Sequence[SampleRow],
+    statuses: dict[str, SampleStatus],
+    findings: Mapping[str, tuple[str, ...]],
 ) -> pd.DataFrame:
     return pd.DataFrame(
         {
@@ -423,7 +431,7 @@ def _samples_frame(
             "status": [STATUS_LABELS[statuses[row.sample]] for row in rows],
             "reads": [[read.summary for read in row.reads] for row in rows],
             "kept": [[read.kept_length for read in row.reads] for row in rows],
-            "result": [row.result for row in rows],
+            "result": [result_text(row, findings.get(row.sample, ())) for row in rows],
         }
     )
 
@@ -445,7 +453,9 @@ def _render_mark_buttons(
 
 
 def _render_selection(
-    picked: Sequence[SampleRow], statuses: dict[str, SampleStatus]
+    picked: Sequence[SampleRow],
+    statuses: dict[str, SampleStatus],
+    findings: Mapping[str, tuple[str, ...]],
 ) -> None:
     if not picked:
         st.caption(
@@ -459,7 +469,7 @@ def _render_selection(
             row = picked[0]
             st.markdown(
                 f"**{_md(row.sample)}** · {STATUS_LABELS[statuses[row.sample]]} · "
-                f"{_md(row.result)}"
+                f"{_md(result_text(row, findings.get(row.sample, ())))}"
             )
         else:
             st.markdown(f"**{_plural(len(picked), 'sample')} selected**")
@@ -477,8 +487,34 @@ def _render_selection(
             _render_mark_buttons(samples, statuses)
 
 
+def _job_findings(
+    parsed_batch: ParsedBatch, prepared_batch: PreparedBatch
+) -> dict[str, tuple[str, ...]]:
+    """What each sample's assemblies and alignments found (for these files only)."""
+    assembly_state = read_assembly_session_state(st.session_state)
+    alignment_state = read_alignment_session_state(st.session_state)
+    assemblies = (
+        tuple(assembly_state.assemblies_by_id.values())
+        if assembly_state.batch_signature == parsed_batch.signature
+        else ()
+    )
+    alignments = (
+        tuple(alignment_state.alignments_by_id.values())
+        if alignment_state.batch_signature == parsed_batch.signature
+        else ()
+    )
+    if not assemblies and not alignments:
+        return {}
+    with st.spinner("Reading what the assemblies and alignments found…"):
+        return job_findings_for_samples(
+            prepared_batch, assemblies=assemblies, alignments=alignments
+        )
+
+
 def _render_samples(
-    rows: Sequence[SampleRow], statuses: dict[str, SampleStatus]
+    rows: Sequence[SampleRow],
+    statuses: dict[str, SampleStatus],
+    findings: Mapping[str, tuple[str, ...]],
 ) -> None:
     st.subheader("Samples")
     counts = status_counts(statuses)
@@ -507,7 +543,7 @@ def _render_samples(
         st.info(f"No sample is marked {FILTER_LABELS[status_filter]}.")
         return
     longest = max((read.kept_length for row in rows for read in row.reads), default=0)
-    frame = _samples_frame(shown, statuses)
+    frame = _samples_frame(shown, statuses, findings)
     nonce = int(st.session_state.get(_TABLE_NONCE_KEY, 0))
     event = st.dataframe(
         frame.style.map(lambda value: _STATUS_COLORS.get(value, ""), subset=["status"]),
@@ -534,13 +570,18 @@ def _render_samples(
                 color="#5b8def",
                 width="small",
             ),
-            "result": st.column_config.TextColumn("Result", width="large"),
+            "result": st.column_config.TextColumn(
+                "Result",
+                help="The reads' problems, then what this sample's assemblies "
+                "and alignments on a reference found.",
+                width="large",
+            ),
         },
     )
     picked = [
         shown[index] for index in event["selection"]["rows"] if index < len(shown)
     ]
-    _render_selection(picked, statuses)
+    _render_selection(picked, statuses, findings)
 
 
 # --- Splash (before any files) -------------------------------------------------
@@ -550,10 +591,10 @@ _DROP_NONCE_KEY = "abi_sauce.home.drop_nonce"
 _PASTE_NAME_KEY = "home_paste_name"
 _PASTE_TEXT_KEY = "home_paste_text"
 _PASTE_SHAPE_KEY = "home_paste_shape"
-# The two naming styles the lab uses: sample_primer_…, and well_sample_date.
+# Two common naming styles: sample_primer_…, and well_sample_date.
 _NAME_EXAMPLES: tuple[str, ...] = (
-    "TBG-MG3_27-F_Zymo_G2_20220712.ab1",
-    "A2_KK7_20211013_154803.ab1",
+    "Sample-12_27-F_KitA_G2_20240312.ab1",
+    "A2_Sample-7_20240312_154803.ab1",
 )
 _TASKS: tuple[tuple[str, str, str], ...] = (
     (
@@ -701,22 +742,17 @@ def _render_splash() -> None:
         "appear at the top."
     )
 
-    demo_column, names_column = st.columns(2)
-    with demo_column, st.container(border=True, height="stretch"):
-        st.markdown("**Try the demo**")
-        st.caption("One ABI trace, to try the Sequence Viewer.")
-        demo_available = can_load_demo_sample()
-        if st.button(
-            "Open the demo trace",
-            disabled=not demo_available,
-            key="home_demo",
-        ):
-            load_demo_sample(st.session_state)
-            st.rerun()
-        if not demo_available:
-            st.caption(
-                "Demo sample unavailable: tests/fixtures/example.ab1 was not found."
-            )
+    # Without the demo trace (an install that left it out), its card isn't shown.
+    if can_load_demo_sample():
+        demo_column, names_column = st.columns(2)
+        with demo_column, st.container(border=True, height="stretch"):
+            st.markdown("**Try the demo**")
+            st.caption("One ABI trace, to try the Sequence Viewer.")
+            if st.button("Open the demo trace", key="home_demo"):
+                load_demo_sample(st.session_state)
+                st.rerun()
+    else:
+        (names_column,) = st.columns(1)
     with names_column, st.container(border=True, height="stretch"):
         st.markdown("**File names become samples**")
         st.markdown("  \n".join(_name_example(filename) for filename in _NAME_EXAMPLES))
@@ -775,7 +811,7 @@ if step is not None:
     _render_next(step)
 
 if sample_rows:
-    _render_samples(sample_rows, statuses)
+    _render_samples(sample_rows, statuses, _job_findings(parsed_batch, prepared_batch))
 
 if sequence_records:
     st.subheader("Sequences")
@@ -792,7 +828,7 @@ if sequence_records:
             "filename": st.column_config.TextColumn("File"),
             "name": st.column_config.TextColumn("Name"),
             "format": st.column_config.TextColumn("Format"),
-            "length": st.column_config.NumberColumn("Length (bp)", format="%d"),
+            "length": st.column_config.NumberColumn("Length (bp)", format="localized"),
             "topology": st.column_config.TextColumn("Topology"),
             "features": st.column_config.NumberColumn("Features", format="%d"),
         },
@@ -854,7 +890,10 @@ if read_records:
                 ),
                 "crl_score": st.column_config.NumberColumn(
                     "CRL",
-                    format="%.0f",
+                    format="localized",
+                ),
+                "sequence_length": st.column_config.NumberColumn(
+                    "Length (bp)", format="localized"
                 ),
             },
         )

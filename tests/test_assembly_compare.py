@@ -66,17 +66,17 @@ def _isolates(seed: int = 9) -> dict[str, str]:
 
     a, b = mutate(root, 20), mutate(root, 20)
     return {
-        "TBG-03": "".join(mutate(a, 2)),
-        "TBG-15": "".join(mutate(a, 2)),
-        "TBG-40": "".join(mutate(b, 2)),
+        "SMP-03": "".join(mutate(a, 2)),
+        "SMP-15": "".join(mutate(a, 2)),
+        "SMP-40": "".join(mutate(b, 2)),
     }
 
 
 def test_members_are_named_once_and_unusable_picks_say_why() -> None:
     computed = {
-        "x": _computed("x", "TBG-03", _consensus("TBG-03", "ACGT" * 30)),
-        "y": _computed("y", "TBG-03", _consensus("TBG-03", "ACGA" * 30)),
-        "z": _computed("z", "TBG-99", None),
+        "x": _computed("x", "SMP-03", _consensus("SMP-03", "ACGT" * 30)),
+        "y": _computed("y", "SMP-03", _consensus("SMP-03", "ACGA" * 30)),
+        "z": _computed("z", "SMP-99", None),
     }
     strain = SequenceRecord(
         record_id="Bsub",
@@ -89,8 +89,8 @@ def test_members_are_named_once_and_unusable_picks_say_why() -> None:
         computed, ["x", "y", "z"], {"strains.fasta": strain}, ["strains.fasta"]
     )
     assert [member.name for member in members] == [
-        "TBG-03",
-        "TBG-03 (2)",
+        "SMP-03",
+        "SMP-03 (2)",
         "B_subtilis_T",
     ]
     assert [member.key for member in members] == [
@@ -101,7 +101,7 @@ def test_members_are_named_once_and_unusable_picks_say_why() -> None:
     assert members[0].about == "an assembly of 2 reads"
     assert members[2].about == "a loaded sequence"
     assert members[2].record.qualities is None
-    assert [(item.name, item.reason) for item in unusable] == [("TBG-99", "no overlap")]
+    assert [(item.name, item.reason) for item in unusable] == [("SMP-99", "no overlap")]
     assert assembly_id_of(assembly_key("y")) == "y"
     assert assembly_id_of("strains.fasta") is None
 
@@ -113,8 +113,8 @@ def test_consensus_sequences_are_aligned_with_each_other() -> None:
         for name, sequence in isolates.items()
     }
     # One assembly reads on the other strand: it is turned round.
-    computed["TBG-40"] = _computed(
-        "TBG-40", "TBG-40", _consensus("TBG-40", _reverse(isolates["TBG-40"]))
+    computed["SMP-40"] = _computed(
+        "SMP-40", "SMP-40", _consensus("SMP-40", _reverse(isolates["SMP-40"]))
     )
     members, _unusable = compared_members(computed, list(computed), {}, [])
     result = compare_members(members, look_for_mafft=False)
@@ -122,7 +122,7 @@ def test_consensus_sequences_are_aligned_with_each_other() -> None:
     assert result.included_member_count == 3
     fasta = format_compared_fasta(result)
     assert fasta.count(">") == 3
-    assert ">TBG-40" in fasta
+    assert ">SMP-40" in fasta
 
 
 def _compare_app():
@@ -139,7 +139,7 @@ def _compare_app():
         record_id="Bsub",
         name="B_subtilis_T",
         description="",
-        sequence=isolates["TBG-03"][:300] + "A" + isolates["TBG-03"][301:],
+        sequence=isolates["SMP-03"][:300] + "A" + isolates["SMP-03"][301:],
         source_format="fasta",
     )
     batch = parse_uploads(
@@ -188,10 +188,10 @@ def test_compare_assemblies_opens_on_a_tree_of_the_assemblies() -> None:
     assert payload["open_tab"] == "tree"
     assert payload["row_noun"] == "sequence"
     tree = payload["tree"]
-    assert [tip["name"] for tip in tree["tips"]] == ["TBG-03", "TBG-15", "TBG-40"]
+    assert [tip["name"] for tip in tree["tips"]] == ["SMP-03", "SMP-15", "SMP-40"]
     assert tree["tips"][0]["about"] == "an assembly of 2 reads"
     assert set(payload["open_labels"].values()) == {"Open this assembly"}
-    # TBG-03 and TBG-15 come from one parent, TBG-40 from another.
+    # SMP-03 and SMP-15 come from one parent, SMP-40 from another.
     events = tree["events"]
     assert events[0][1] < events[0][2]
 
@@ -200,7 +200,7 @@ def test_compare_assemblies_opens_on_a_tree_of_the_assemblies() -> None:
     assert not app.exception
     payload = _component_payload(app, "abi_sauce_alignment_viewer")
     names = [tip["name"] for tip in payload["tree"]["tips"]]
-    assert names == ["TBG-03", "TBG-15", "TBG-40", "B_subtilis_T"]
+    assert names == ["SMP-03", "SMP-15", "SMP-40", "B_subtilis_T"]
     assert payload["tree"]["events"][0][3] == 1
 
     # Back to one assembly at a time.

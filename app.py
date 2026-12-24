@@ -27,7 +27,8 @@ _UPLOADER_NONCE_SESSION_KEY = "abi_sauce.uploader_nonce"
 _UPLOADER_KEY_PREFIX = "abi_sauce.active_batch_uploads"
 
 
-st.set_page_config(page_title="ABI Sauce", layout="wide")
+# The 🍎 is the logo's too. Each page names its tab after what it shows.
+st.set_page_config(page_title="ABI Sauce", page_icon="🍎", layout="wide")
 st.markdown(
     """
 <style>

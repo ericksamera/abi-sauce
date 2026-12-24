@@ -64,7 +64,7 @@ ORIGIN
 # spaces, written as {pad} here) for empty fields, and its settings as a
 # COMMENT.
 _APE = """\
-LOCUS       hisD gene                 60 bp ds-DNA     linear       07-DEC-2021
+LOCUS       lacZ gene                 60 bp ds-DNA     linear       07-DEC-2021
 DEFINITION  .
 ACCESSION{pad}
 VERSION{pad}
@@ -174,12 +174,12 @@ def test_edited_features_keep_the_record_details() -> None:
 
 
 def test_an_ape_file_keeps_its_molecule_type_and_settings() -> None:
-    record = _load(_APE, "hisD gene.ape")
+    record = _load(_APE, "lacZ gene.ape")
     text = to_genbank(record, today=_TODAY)
     back = _biopython(text)
     assert back.annotations["molecule_type"] == "ds-DNA"
     assert "ApEinfo:methylated:1" in str(back.annotations["comment"])
-    reloaded = _load(text, "hisD_gene.gb")
+    reloaded = _load(text, "lacZ_gene.gb")
     assert reloaded.sequence == record.sequence
     assert [feature.name for feature in reloaded.features] == ["start region"]
 

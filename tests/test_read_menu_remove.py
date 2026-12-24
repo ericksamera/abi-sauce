@@ -39,11 +39,11 @@ def test_a_read_comes_out_of_an_alignment_and_back(
 ) -> None:
     alignment = create_alignment_definition(
         state,
-        name="Run · hisD",
+        name="Run · lacZ",
         source_filenames=("a.ab1", "b.ab1", "c.ab1"),
         engine_kind="reference_multi",
-        reference_name="hisD",
-        reference_text=">hisD\nACGT",
+        reference_name="lacZ",
+        reference_text=">lacZ\nACGT",
     )
 
     def current():
@@ -56,14 +56,14 @@ def test_a_read_comes_out_of_an_alignment_and_back(
         "b.ab1",
         page="alignments",
         item_id=alignment.alignment_id,
-        labels={"b.ab1": "EM8_R"},
+        labels={"b.ab1": "CL8_R"},
     )
     assert current().source_filenames == ("a.ab1", "c.ab1")
     assert current().engine_kind == "reference_multi"
-    assert current().reference_text == ">hisD\nACGT"
+    assert current().reference_text == ">lacZ\nACGT"
     notice = actions.removal_notice("notice", alignment.alignment_id)
     assert notice is not None
-    assert (notice["label"], notice["item_name"]) == ("EM8_R", "Run · hisD")
+    assert (notice["label"], notice["item_name"]) == ("CL8_R", "Run · lacZ")
 
     # Down to one read: a single-read alignment.
     _remove(monkeypatch, "c.ab1", page="alignments", item_id=alignment.alignment_id)
@@ -125,7 +125,7 @@ def test_an_assembly_keeps_its_strand_when_its_first_read_goes(
 ) -> None:
     assembly = create_assembly_definition(
         state,
-        name="TBG-15",
+        name="SMP-15",
         source_filenames=("r1.ab1", "r2.ab1", "r3.ab1"),
         config=AssemblyConfig(),
         engine_kind="multi",
@@ -190,13 +190,13 @@ def test_the_assembly_page_removes_a_read_and_undoes_it(
     app.session_state["abi_sauce.assembly.auto_prompted_signature"] = "skip"
     app.run()
     reads = (
-        "C1_EM6_F_20211013_183745.ab1",
-        "D1_EM6_mid-F_20211013_183746.ab1",
-        "E1_EM6_R_20211013_183747.ab1",
+        "C1_CL6_F_20211013_183745.ab1",
+        "D1_CL6_mid-F_20211013_183746.ab1",
+        "E1_CL6_R_20211013_183747.ab1",
     )
     em6 = create_assembly_definition(
         app.session_state,
-        name="EM6",
+        name="CL6",
         source_filenames=reads,
         config=AssemblyConfig(),
         engine_kind="multi",
@@ -210,7 +210,7 @@ def test_the_assembly_page_removes_a_read_and_undoes_it(
         "min_reads": 2,
     }
 
-    # The menu on EM6_R's name: Remove from assembly.
+    # The menu on CL6_R's name: Remove from assembly.
     monkeypatch.setattr(st, "session_state", app.session_state)
     monkeypatch.setattr(actions, "read_remove_read_request", lambda key: reads[2])
     actions.apply_remove_read(
@@ -218,7 +218,7 @@ def test_the_assembly_page_removes_a_read_and_undoes_it(
         page="assembly",
         item_id=em6.assembly_id,
         notice_key="assembly.remove_notice",
-        labels={reads[2]: "EM6_R"},
+        labels={reads[2]: "CL6_R"},
     )
     monkeypatch.undo()
     app.run()
@@ -229,7 +229,7 @@ def test_the_assembly_page_removes_a_read_and_undoes_it(
     assert definition.source_filenames == reads[:2]
     assert definition.engine_kind == "pairwise"
     texts = " ".join(str(item.value) for item in app.success)
-    assert "Removed EM6_R from EM6: the consensus is rebuilt from 2 reads." in texts
+    assert "Removed CL6_R from CL6: the consensus is rebuilt from 2 reads." in texts
 
     app.button(key="assembly.remove_notice.undo").click().run()
     assert not app.exception
@@ -238,4 +238,4 @@ def test_the_assembly_page_removes_a_read_and_undoes_it(
     ]
     assert definition.source_filenames == reads
     assert definition.engine_kind == "multi"
-    assert "Removed EM6_R" not in " ".join(str(item.value) for item in app.success)
+    assert "Removed CL6_R" not in " ".join(str(item.value) for item in app.success)

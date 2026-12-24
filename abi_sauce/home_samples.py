@@ -1,8 +1,8 @@
 """The Home page's samples: one row per sample, its reads, and a status.
 
 A sample is what comes before the primer in a read's file name
-(``assembly_planning.split_filename``), so ``TBG-50_27-F_A1.ab1`` and
-``TBG-50_1492-R_A2.ab1`` are two reads of sample ``TBG-50``. Nothing here
+(``assembly_planning.split_filename``), so ``SMP-50_27-F_A1.ab1`` and
+``SMP-50_1492-R_A2.ab1`` are two reads of sample ``SMP-50``. Nothing here
 assumes what was sequenced: plasmid clones, 16S isolates and primer walks are
 all just samples with reads.
 
@@ -23,7 +23,6 @@ by sample name and win over the starting status.
 
 from __future__ import annotations
 
-import re
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -33,6 +32,7 @@ from typing import Any, Final, Literal, TypeAlias, cast
 from abi_sauce.assembly_planning import (
     anchor_read,
     file_read_label,
+    natural_key,
     reads_apart,
     split_filename,
 )
@@ -59,7 +59,6 @@ FILTER_LABELS: Final[dict[StatusFilter, str]] = {
 JOIN_MIN_OVERLAP: Final[int] = 30
 
 _STATUS_SESSION_KEY: Final[str] = "abi_sauce.home.sample_status"
-_DIGITS: Final[re.Pattern[str]] = re.compile(r"(\d+)")
 
 # Streamlit's session state, or a plain dict in tests (as in viewer_state).
 SessionStateReader: TypeAlias = Any
@@ -72,7 +71,7 @@ class SampleRead:
 
     filename: str
     # The primer, or more of the file name where two reads of the sample
-    # share a primer (``27-F_Zymo`` and ``27-F_with-Betaine``).
+    # share a primer (``27-F_KitA`` and ``27-F_with-DMSO``).
     label: str
     kept_length: int
     mean_quality: float | None
@@ -157,14 +156,16 @@ def _read_labels(filenames: Sequence[str], sample: str) -> dict[str, str]:
     }
 
 
-def natural_key(text: str) -> tuple[tuple[int, int | str], ...]:
-    """Sort key with numbers in number order: TBG-9 before TBG-10, 27-F before
-    1492-R, T7 before T7term."""
-    return tuple(
-        (0, int(part)) if part.isdigit() else (1, part)
-        for part in _DIGITS.split(text.casefold())
-        if part
-    )
+def result_text(row: SampleRow, findings: Sequence[str] = ()) -> str:
+    """Home's Result: the problems, then what the sample's jobs found.
+
+    With no jobs yet, ``row.result``: the problems, or the reads. ``findings``
+    come from ``home_results`` ("Assembled: 1,440 bp, no disagreements").
+    """
+    if not findings:
+        return row.result
+    found = " · ".join(findings)
+    return f"{'; '.join(row.problems)} · {found}" if row.problems else found
 
 
 def _join_words(labels: Sequence[str]) -> str:
@@ -237,7 +238,7 @@ def build_sample_rows(
     """One row per sample, samples and their reads in natural order.
 
     Samples sort by name and reads by label, numbers in number order
-    (``natural_key``), so TBG-9 comes before TBG-10 and 27-F before 1492-R.
+    (``natural_key``), so SMP-9 comes before SMP-10 and 27-F before 1492-R.
 
     ``read_names`` are the reads' file names; ``kept`` is each read's kept
     (trimmed) sequence, and ``qc_by_read`` its QC under the current trim.
@@ -419,6 +420,7 @@ __all__ = [
     "natural_key",
     "next_step",
     "read_status_marks",
+    "result_text",
     "sample_statuses",
     "status_counts",
 ]

@@ -69,13 +69,13 @@ def _rows(reads: dict[str, tuple[ReadQc, str]]):
 def test_reads_group_into_samples_by_file_name_in_order() -> None:
     rows = _rows(
         {
-            "TBG-50_27-F_A1_20221104.ab1": (_qc(900), _FORWARD),
-            "TBG-50_1492-R_A2_20221104.ab1": (_qc(900), _REVERSE),
-            "TBG-51_27-F_B1_20221104.ab1": (_qc(900), _FORWARD),
-            "TBG-51_1492-R_B2_20221104.ab1": (_qc(900), _REVERSE),
+            "SMP-50_27-F_A1_20221104.ab1": (_qc(900), _FORWARD),
+            "SMP-50_1492-R_A2_20221104.ab1": (_qc(900), _REVERSE),
+            "SMP-51_27-F_B1_20221104.ab1": (_qc(900), _FORWARD),
+            "SMP-51_1492-R_B2_20221104.ab1": (_qc(900), _REVERSE),
         }
     )
-    assert [row.sample for row in rows] == ["TBG-50", "TBG-51"]
+    assert [row.sample for row in rows] == ["SMP-50", "SMP-51"]
     assert [read.label for read in rows[0].reads] == ["27-F", "1492-R"]
     assert rows[0].problems == ()
     assert rows[0].result == "2 reads: 27-F, 1492-R"
@@ -83,16 +83,16 @@ def test_reads_group_into_samples_by_file_name_in_order() -> None:
 
 
 def test_samples_and_reads_sort_with_numbers_in_number_order() -> None:
-    # Uploads come sorted by file name: TBG-10 before TBG-9, 1492-R before 27-F.
+    # Uploads come sorted by file name: SMP-10 before SMP-9, 1492-R before 27-F.
     rows = _rows(
         {
-            "TBG-10_1492-R.ab1": (_qc(900), _REVERSE),
-            "TBG-10_27-F.ab1": (_qc(900), _FORWARD),
-            "TBG-9_1492-R.ab1": (_qc(900), _REVERSE),
-            "TBG-9_27-F.ab1": (_qc(900), _FORWARD),
+            "SMP-10_1492-R.ab1": (_qc(900), _REVERSE),
+            "SMP-10_27-F.ab1": (_qc(900), _FORWARD),
+            "SMP-9_1492-R.ab1": (_qc(900), _REVERSE),
+            "SMP-9_27-F.ab1": (_qc(900), _FORWARD),
         }
     )
-    assert [row.sample for row in rows] == ["TBG-9", "TBG-10"]
+    assert [row.sample for row in rows] == ["SMP-9", "SMP-10"]
     assert [read.label for read in rows[0].reads] == ["27-F", "1492-R"]
     assert sorted(["T7term", "T7", "M13R", "M13F"], key=natural_key) == [
         "M13F",
@@ -105,24 +105,24 @@ def test_samples_and_reads_sort_with_numbers_in_number_order() -> None:
 def test_two_reads_with_one_primer_are_told_apart_by_more_of_the_name() -> None:
     rows = _rows(
         {
-            "TBG-MG3_27-F_Zymo_G2_20220712.ab1": (_qc(900), _FORWARD),
-            "TBG-MG3_27-F_with-Betaine_A1_20220714.ab1": (_qc(900), _FORWARD),
-            "TBG-MG3_1492-R_Zymo_G3_20220712.ab1": (_qc(900), _REVERSE),
+            "SMP-AB3_27-F_KitA_G2_20220712.ab1": (_qc(900), _FORWARD),
+            "SMP-AB3_27-F_with-DMSO_A1_20220714.ab1": (_qc(900), _FORWARD),
+            "SMP-AB3_1492-R_KitA_G3_20220712.ab1": (_qc(900), _REVERSE),
         }
     )
     labels = [read.label for read in rows[0].reads]
-    assert labels == ["27-F_with-Betaine", "27-F_Zymo", "1492-R"]
+    assert labels == ["27-F_KitA", "27-F_with-DMSO", "1492-R"]
 
     # The same read run twice: only the file names differ.
     rows = _rows(
         {
-            "EM3_F_20211013.ab1": (_qc(900), _FORWARD),
-            "EM3_F_20211020.ab1": (_qc(900), _FORWARD),
+            "CL3_F_20211013.ab1": (_qc(900), _FORWARD),
+            "CL3_F_20211020.ab1": (_qc(900), _FORWARD),
         }
     )
     assert [read.label for read in rows[0].reads] == [
-        "EM3_F_20211013",
-        "EM3_F_20211020",
+        "CL3_F_20211013",
+        "CL3_F_20211020",
     ]
 
 
@@ -183,10 +183,10 @@ def test_a_read_that_meets_no_other_is_named_among_three() -> None:
         {
             "W1_M13F.ab1": (_qc(900), _FORWARD),
             "W1_M13R.ab1": (_qc(900), _REVERSE),
-            "W1_hisD-F.ab1": (_qc(900), _ELSEWHERE),
+            "W1_lacZ-F.ab1": (_qc(900), _ELSEWHERE),
         }
     )
-    assert rows[0].problems == ("hisD-F likely won't join the others",)
+    assert rows[0].problems == ("lacZ-F likely won't join the others",)
 
 
 def test_a_read_summary_gives_primer_kept_quality_and_flags() -> None:

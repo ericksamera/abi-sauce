@@ -89,21 +89,21 @@ def _by_sample(payload: dict[str, Any], site: dict[str, Any]) -> dict[str, Any]:
 
 def test_reads_that_share_a_sample_name_are_one_sample() -> None:
     rows = [
-        _row("EM3", _REFERENCE, source="A4_EM3_F.ab1"),
-        _row("EM4", _REFERENCE),
-        _row("EM3", _REFERENCE, source="A5_EM3_R.ab1", strand="reverse_complement"),
+        _row("CL3", _REFERENCE, source="A4_CL3_F.ab1"),
+        _row("CL4", _REFERENCE),
+        _row("CL3", _REFERENCE, source="A5_CL3_R.ab1", strand="reverse_complement"),
         _row(" ", _REFERENCE, source="unnamed.ab1"),
     ]
     groups = group_rows_by_sample(rows)
     assert [(group.name, group.rows) for group in groups] == [
-        ("EM3", (0, 2)),
-        ("EM4", (1,)),
+        ("CL3", (0, 2)),
+        ("CL4", (1,)),
         ("unnamed.ab1", (3,)),
     ]
 
 
 def test_changes_in_one_codon_read_as_one_allele_per_sample() -> None:
-    # Like hisG46 revertants: neighbouring changes in one codon, one sample each.
+    # Like lacY46 revertants: neighbouring changes in one codon, one sample each.
     ser = _with({6: "T"})  # GCC -> TCC
     val = _with({7: "T"})  # GCC -> GTC
     phe = _with({6: "T", 7: "T"})  # GCC -> TTC
@@ -250,9 +250,9 @@ def test_samples_from_a_real_alignment_read_forward_and_reverse_together() -> No
         return "".join(complement[base] for base in reversed(text))
 
     records: dict[str, SequenceRecord] = {
-        "A1_EM2_F.ab1": _read("EM2", variant_text[20:140]),
-        "A2_EM2_R.ab1": _read("EM2", reverse(variant_text[30:150])),
-        "A3_EM3_F.ab1": _read("EM3", reference[10:130]),
+        "A1_CL2_F.ab1": _read("CL2", variant_text[20:140]),
+        "A2_CL2_R.ab1": _read("CL2", reverse(variant_text[30:150])),
+        "A3_CL3_F.ab1": _read("CL3", reference[10:130]),
         "ref.fasta": SequenceRecord(
             record_id="ref",
             name="ref",
@@ -272,21 +272,21 @@ def test_samples_from_a_real_alignment_read_forward_and_reverse_together() -> No
     )
     computed = compute_reference_multi_alignment(
         prepared,
-        source_filenames=["A1_EM2_F.ab1", "A2_EM2_R.ab1", "A3_EM3_F.ab1"],
+        source_filenames=["A1_CL2_F.ab1", "A2_CL2_R.ab1", "A3_CL3_F.ab1"],
         reference_text=f">ref\n{reference}",
     )
     grid = grid_from_reference_multi(computed.result)
     payload = build_alignment_viewer_payload(grid, alignment_id="a", title="t")
     assert [(sample["name"], len(sample["rows"])) for sample in payload["samples"]] == [
-        ("EM2", 2),
-        ("EM3", 1),
+        ("CL2", 2),
+        ("CL3", 1),
     ]
     column = grid.reference_positions().index(81)
     alleles = _by_sample(payload, _site_at(payload, column))
-    assert alleles["EM2"]["state"] == "differs"
-    assert alleles["EM2"]["bases"] == variant_text[80]
-    assert alleles["EM2"]["strands"] == ["forward", "reverse_complement"]
-    assert (alleles["EM3"]["state"], alleles["EM3"]["bases"]) == (
+    assert alleles["CL2"]["state"] == "differs"
+    assert alleles["CL2"]["bases"] == variant_text[80]
+    assert alleles["CL2"]["strands"] == ["forward", "reverse_complement"]
+    assert (alleles["CL3"]["state"], alleles["CL3"]["bases"]) == (
         "same",
         reference[80],
     )
@@ -310,20 +310,20 @@ def _gene_samples_payload(*rows: AlignmentGridRow) -> dict[str, Any]:
 def test_samples_are_grouped_by_the_protein_each_makes() -> None:
     from tests.test_alignment_viewer import GENE, _with
 
-    # hisD3052 (−C at 28), its revertants (−CG at 13–14 as well: in frame),
-    # and the wild type. TA1538 has a forward and a reverse read.
+    # The frameshift allele (−C at 28), its revertants (−CG at 13–14 as well: in frame),
+    # and the wild type. PA1538 has a forward and a reverse read.
     parent, revertant = _with({28}), _with({13, 14, 28})
     payload = _gene_samples_payload(
-        _row("TA1538", parent, source="TA1538_F.ab1"),
-        _row("TA1538", parent, source="TA1538_R.ab1", strand="reverse_complement"),
-        _row("EM8", revertant),
-        _row("EM10", revertant),
+        _row("PA1538", parent, source="PA1538_F.ab1"),
+        _row("PA1538", parent, source="PA1538_R.ab1", strand="reverse_complement"),
+        _row("CL8", revertant),
+        _row("CL10", revertant),
         _row("WT", GENE),
     )
     assert [sample["name"] for sample in payload["samples"]] == [
-        "TA1538",
-        "EM8",
-        "EM10",
+        "PA1538",
+        "CL8",
+        "CL10",
         "WT",
     ]
     (protein,) = payload["sample_proteins"]
@@ -343,13 +343,13 @@ def test_samples_are_grouped_by_the_protein_each_makes() -> None:
     c_site = _site_at(payload, 27)
     cg = _by_sample(payload, cg_site)
     c = _by_sample(payload, c_site)
-    assert cg["EM8"]["change"] == "−2 · in frame with 28"
-    assert c["EM8"]["change"] == "−1 · in frame with 13–14"
-    assert c["TA1538"]["change"] == "frameshift (−1)"
-    assert cg["TA1538"]["state"] == "same"
+    assert cg["CL8"]["change"] == "−2 · in frame with 28"
+    assert c["CL8"]["change"] == "−1 · in frame with 13–14"
+    assert c["PA1538"]["change"] == "frameshift (−1)"
+    assert cg["PA1538"]["state"] == "same"
     # A differing sample's outcome is the protein that sample makes.
-    assert c["EM8"]["outcome"] == "Ala6_Ala9delinsGlyHisArg"
-    assert c["TA1538"]["outcome"] == "Arg10Glyfs*4"
+    assert c["CL8"]["outcome"] == "Ala6_Ala9delinsGlyHisArg"
+    assert c["PA1538"]["outcome"] == "Arg10Glyfs*4"
     assert "outcome" not in c["WT"]
 
     # Every codon of every sample, in-frame ones too, for the protein rows.
@@ -357,7 +357,7 @@ def test_samples_are_grouped_by_the_protein_each_makes() -> None:
     em8 = frames["samples"][1]["codons"]
     assert [codon[3] for codon in em8[:10]] == list("MELPRGHRRQ")
     assert [codon[2] for codon in em8[3:9]] == ["s", "s", "c", "c", "c", "i"]
-    assert frames["samples"][0]["after"] is not None  # after TA1538's stop
+    assert frames["samples"][0]["after"] is not None  # after PA1538's stop
     assert frames["samples"][3]["codons"][0] == [2, 4, "i", "M"]
 
 

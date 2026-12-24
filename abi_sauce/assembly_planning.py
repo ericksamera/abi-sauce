@@ -7,15 +7,15 @@ sample (or, if asked, one assembly of every ticked read).
 
 A read's sample starts as its ABI sample name. When names differ only by a
 trailing primer label, the label is taken off so that those reads land in one
-sample: ``{sample}_{primer}[-{F/R}]`` (``TBG-56_27-F`` ... ``TBG-56_1492-R``
-are sample ``TBG-56``), or a primer label after another separator
-(``EM3-fwd`` / ``EM3-rev``). The user can edit any sample name in the dialog.
+sample: ``{sample}_{primer}[-{F/R}]`` (``SMP-56_27-F`` ... ``SMP-56_1492-R``
+are sample ``SMP-56``), or a primer label after another separator
+(``CL3-fwd`` / ``CL3-rev``). The user can edit any sample name in the dialog.
 
 Samples can come from file names instead, which are easier to rename than an
 ABI file's sample name: the sample is what comes before the primer, and what
 follows it (DNA prep, additive, well, run date) only describes the read, so
-``TBG-MG3_27-F_Zymo_G2_20220712.ab1`` and ``TBG-MG3_27-F_with-Betaine_A1``
-are both sample ``TBG-MG3``.
+``SMP-AB3_27-F_KitA_G2_20220712.ab1`` and ``SMP-AB3_27-F_with-DMSO_A1``
+are both sample ``SMP-AB3``.
 
 The engine follows the number of reads: two are joined pairwise, three or more
 are each aligned to the longest read (the multi-read engine). That engine
@@ -59,7 +59,7 @@ _BARCODE = (
 )
 # A primer label: a direction alone (F, rev), a vector primer (M13F, M13-21,
 # T7term, SP6, BGH-R), a 16S, ITS or COI primer (27F, 1492R, ITS4, LCO1490),
-# or a gene primer ending in a direction (hisD-F, hisDR2).
+# or a gene primer ending in a direction (lacZ-F, lacZR2).
 _LABEL = (
     _DIRECTION
     + r"|m13[\s_\-]?(?:"
@@ -80,10 +80,10 @@ _LABEL = (
 _PRIMER_LABEL: Final[re.Pattern[str]] = re.compile(
     _SEPARATOR + r"(?:" + _LABEL + r")$", re.IGNORECASE
 )
-# Names written {sample}_{primer}[-{F/R}] (TBG-56_1100-R, TBG-56_27-F,
-# EM3_M13-F): after the last underscore, a primer label, a 16S primer number
+# Names written {sample}_{primer}[-{F/R}] (SMP-56_1100-R, SMP-56_27-F,
+# CL3_M13-F): after the last underscore, a primer label, a 16S primer number
 # with or without its direction (1100, 1100R, 1100-R), or any primer name
-# whose direction follows a hyphen (685-R, hisD-F). The sample, hyphens and
+# whose direction follows a hyphen (685-R, lacZ-F). The sample, hyphens and
 # all, is everything before that underscore.
 _UNDERSCORE_PRIMER: Final[re.Pattern[str]] = re.compile(
     r"(?:"
@@ -99,13 +99,14 @@ _UNDERSCORE_PRIMER: Final[re.Pattern[str]] = re.compile(
 )
 
 
-# File names, split on underscores (TBG-MG3_27-F_Zymo_G2_20220712.ab1):
+# File names, split on underscores (SMP-AB3_27-F_KitA_G2_20220712.ab1):
 # run dates and times the sequencer adds, a plate well (A1-P24), and a primer
 # token. In a file name every token is judged on its own, so only clear primer
 # tokens count: a direction alone, a vector, 16S or ITS primer, or a name with
-# a hyphenated direction (27-F, 1100-R, hisD-F). Words like Zymo or Water are
+# a hyphenated direction (27-F, 1100-R, lacZ-F). Words like KitA or Water are
 # never taken for a primer.
 _DATE_TIME: Final[re.Pattern[str]] = re.compile(r"\d{6}|\d{8}|\d{12}|\d{14}")
+_DIGITS: Final[re.Pattern[str]] = re.compile(r"(\d+)")
 _WELL: Final[re.Pattern[str]] = re.compile(
     r"[a-p](?:0?[1-9]|1\d|2[0-4])", re.IGNORECASE
 )
@@ -132,7 +133,7 @@ _FILE_PRIMER: Final[re.Pattern[str]] = re.compile(
     r"(?:" + _NAMED_PRIMER + r"|[a-z0-9]{1,12}[\s\-]" + _DIRECTION + r"\d?)",
     re.IGNORECASE,
 )
-# A direction joined to a name with a hyphen or space (EM3-F, EM3 rev).
+# A direction joined to a name with a hyphen or space (CL3-F, CL3 rev).
 _JOINED_DIRECTION: Final[re.Pattern[str]] = re.compile(
     r"[\s\-]" + _DIRECTION + r"$", re.IGNORECASE
 )
@@ -168,8 +169,8 @@ def primer_stem(name: str) -> str | None:
     """``name`` without a trailing primer label, or None when it has none.
 
     ``{sample}_{primer}[-{F/R}]`` comes first: the sample is everything before
-    the last underscore, so ``TBG-56_1100-R`` is sample ``TBG-56``. Otherwise
-    a primer label after any separator is taken off (``EM3-fwd``).
+    the last underscore, so ``SMP-56_1100-R`` is sample ``SMP-56``. Otherwise
+    a primer label after any separator is taken off (``CL3-fwd``).
     """
     name = name.strip()
     head, underscore, tail = name.rpartition("_")
@@ -185,7 +186,7 @@ def guess_samples(names: Mapping[str, str]) -> dict[str, str]:
     """Each read's sample, by file name, from its ABI sample name.
 
     A trailing primer label is taken off only when that puts the read together
-    with another read, so a lone ``EM3_F`` keeps its name.
+    with another read, so a lone ``CL3_F`` keeps its name.
     """
     keys = {
         filename: primer_stem(name) or name.strip() or filename
@@ -221,7 +222,7 @@ def _file_tokens(filename: str) -> list[str]:
 def file_read_label(filename: str) -> str:
     """A file's name without its extension, run date and time, and plate well.
 
-    ``TBG-MG3_27-F_Zymo_G2_20220712.ab1`` is ``TBG-MG3_27-F_Zymo``.
+    ``SMP-AB3_27-F_KitA_G2_20220712.ab1`` is ``SMP-AB3_27-F_KitA``.
     """
     tokens = _without_well(_file_tokens(filename))
     return "_".join(tokens) or PurePath(filename).stem
@@ -242,12 +243,12 @@ def split_filename(filename: str) -> FileNameParts:
 
     The sample is the biological sample; what follows the primer describes
     the read (the DNA prep or PCR additive, the plate well, the run date), so
-    ``TBG-MG3_27-F_Zymo_G2_20220712.ab1`` and
-    ``TBG-MG3_1492-R_with-Betaine_A2_20220714.ab1`` are both ``TBG-MG3``, read
+    ``SMP-AB3_27-F_KitA_G2_20220712.ab1`` and
+    ``SMP-AB3_1492-R_with-DMSO_A2_20220714.ab1`` are both ``SMP-AB3``, read
     with primers ``27-F`` and ``1492-R``. A plate well before the sample is
-    dropped (``A1_EM3_F_20211013_183743.ab1`` is ``EM3``, primer ``F``). With
+    dropped (``A1_CL3_F_20211013_183743.ab1`` is ``CL3``, primer ``F``). With
     no primer token, the name without its well and run date is the sample,
-    less a direction joined to it (``EM3-F_A1`` is ``EM3``, primer ``F``).
+    less a direction joined to it (``CL3-F_A1`` is ``CL3``, primer ``F``).
     """
     tokens = _file_tokens(filename)
     first = next(
@@ -258,7 +259,7 @@ def split_filename(filename: str) -> FileNameParts:
         head = _without_well(tokens[:first])
         if head and not all(_WELL.fullmatch(token) for token in head):
             return FileNameParts("_".join(head), tokens[first])
-    # No primer token, or only a well before it (EM3-F_A1: the hyphenated
+    # No primer token, or only a well before it (CL3-F_A1: the hyphenated
     # "primer" was the name): drop named primers alone.
     named = [token for token in tokens if _FILE_NAMED_PRIMER.fullmatch(token)]
     rest = [token for token in tokens if not _FILE_NAMED_PRIMER.fullmatch(token)]
@@ -278,8 +279,8 @@ def split_filename(filename: str) -> FileNameParts:
 def sample_from_filename(filename: str) -> str:
     """A read's sample from its file name: what comes before the primer.
 
-    See ``split_filename``: ``TBG-MG3_27-F_Zymo_G2_20220712.ab1`` is
-    ``TBG-MG3``, and ``EM3-F_A1`` is ``EM3``.
+    See ``split_filename``: ``SMP-AB3_27-F_KitA_G2_20220712.ab1`` is
+    ``SMP-AB3``, and ``CL3-F_A1`` is ``CL3``.
     """
     return split_filename(filename).sample
 
@@ -332,6 +333,16 @@ def reads_apart(
     )
 
 
+def natural_key(text: str) -> tuple[tuple[int, int | str], ...]:
+    """Sort key with numbers in number order: SMP-9 before SMP-10, 27-F before
+    1492-R, T7 before T7term."""
+    return tuple(
+        (0, int(part)) if part.isdigit() else (1, part)
+        for part in _DIGITS.split(text.casefold())
+        if part
+    )
+
+
 def _planned(
     *,
     name: str,
@@ -372,7 +383,12 @@ def plan_assemblies(
         for name in reads
         if not kept.get(name)
     ]
-    usable = [name for name in reads if kept.get(name)]
+    # Natural order (27-F before 1492-R, as Home lists them): an assembly
+    # reads on its first read's strand, which is then usually the forward one.
+    usable = sorted(
+        (name for name in reads if kept.get(name)),
+        key=lambda name: (natural_key(name), name),
+    )
 
     if not per_sample:
         if len(usable) < 2:
@@ -433,6 +449,7 @@ __all__ = [
     "file_read_label",
     "guess_samples",
     "guess_samples_from_files",
+    "natural_key",
     "overlap_words",
     "plan_assemblies",
     "primer_stem",

@@ -44,6 +44,11 @@ from abi_sauce.chromatogram import (
     build_chromatogram_column_view,
     build_chromatogram_view,
 )
+from abi_sauce.home_results import (
+    alignment_findings,
+    assembly_findings,
+    merge_findings,
+)
 from abi_sauce.home_samples import SampleRow, build_sample_rows
 from abi_sauce.models import SequenceRecord, encode_int_sequence, is_sequence_only
 from abi_sauce.msa import aligner_label, find_mafft
@@ -71,7 +76,11 @@ from abi_sauce.read_qc import (
     measure_secondary_peaks,
     summarize_read_qc,
 )
-from abi_sauce.trace_viewer import build_call_edit_marks, build_trace_viewer_payload
+from abi_sauce.trace_viewer import (
+    build_call_edit_marks,
+    build_trace_viewer_payload,
+    read_run_details,
+)
 from abi_sauce.trim_state import (
     BatchTrimState,
     ResolvedBatchTrimInputs,
@@ -126,12 +135,13 @@ _COMPUTED_ASSEMBLIES_CACHE_VERSION = 2
 _COMPUTED_ALIGNMENT_CACHE_VERSION = 1
 _FIGURE_CACHE_VERSION = 1
 _CHROMATOGRAM_VIEWS_CACHE_VERSION = 1
-_TRACE_VIEWER_PAYLOAD_CACHE_VERSION = 3
+_TRACE_VIEWER_PAYLOAD_CACHE_VERSION = 4
 _SECONDARY_PEAKS_CACHE_VERSION = 2
 _READ_QC_CACHE_VERSION = 1
 _SAMPLE_ROWS_CACHE_VERSION = 2
 _ASSEMBLY_TRACE_ROW_SOURCE_CACHE_VERSION = 1
 _ASSEMBLY_TRACE_VIEW_CACHE_VERSION = 2
+_JOB_FINDINGS_CACHE_VERSION = 1
 
 
 def build_parsed_batch_cache_key(
@@ -555,6 +565,7 @@ def _build_trace_viewer_payload_cached(
             call_marks=build_call_edit_marks(
                 _record, trace_length=raw_view.trace_length
             ),
+            run=read_run_details(_record),
         ),
         None,
     )
@@ -809,6 +820,75 @@ def compute_saved_alignment_for_definition(
         definition=definition,
         _prepared_batch=prepared_batch,
     )
+
+
+@st.cache_resource(show_spinner=False, max_entries=16)
+def _assembly_findings_cached(
+    *,
+    cache_version: int,
+    prepared_batch_key: PreparedBatchCacheKey,
+    definitions_key: AssemblyDefinitionsCacheKey,
+    _prepared_batch: PreparedBatch,
+    _definitions: tuple[AssemblyDefinition, ...],
+) -> tuple[dict[str, str], ...]:
+    computed = compute_saved_assemblies_for_definitions(_prepared_batch, _definitions)
+    return tuple(
+        assembly_findings(computed[definition.assembly_id])
+        for definition in _definitions
+        if definition.assembly_id in computed
+    )
+
+
+# Small: only the text each sample gets, not the alignment.
+@st.cache_resource(show_spinner=False, max_entries=128)
+def _alignment_findings_cached(
+    *,
+    cache_version: int,
+    prepared_batch_key: PreparedBatchCacheKey,
+    definition: AlignmentDefinition,
+    _prepared_batch: PreparedBatch,
+) -> dict[str, str]:
+    return alignment_findings(
+        compute_saved_alignment_for_definition(_prepared_batch, definition)
+    )
+
+
+def job_findings_for_samples(
+    prepared_batch: PreparedBatch,
+    *,
+    assemblies: Iterable[AssemblyDefinition],
+    alignments: Iterable[AlignmentDefinition],
+) -> dict[str, tuple[str, ...]]:
+    """What each sample's assemblies and alignments on a reference found, for Home.
+
+    An alignment is computed here only the first time (its findings are kept),
+    as the Alignments page would when it is opened.
+    """
+    prepared_batch_key = build_prepared_batch_cache_key(prepared_batch)
+    assembly_definitions = tuple(assemblies)
+    found: list[dict[str, str]] = list(
+        _assembly_findings_cached(
+            cache_version=_JOB_FINDINGS_CACHE_VERSION,
+            prepared_batch_key=prepared_batch_key,
+            definitions_key=build_assembly_definitions_cache_key(assembly_definitions),
+            _prepared_batch=prepared_batch,
+            _definitions=assembly_definitions,
+        )
+        if assembly_definitions
+        else ()
+    )
+    for definition in alignments:
+        if not definition.reference_text:
+            continue
+        found.append(
+            _alignment_findings_cached(
+                cache_version=_JOB_FINDINGS_CACHE_VERSION,
+                prepared_batch_key=prepared_batch_key,
+                definition=definition,
+                _prepared_batch=prepared_batch,
+            )
+        )
+    return merge_findings(found)
 
 
 @st.cache_resource(show_spinner=False, max_entries=16)

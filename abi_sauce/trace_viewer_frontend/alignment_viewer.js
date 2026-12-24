@@ -325,6 +325,7 @@ const TEMPLATE = `
     <label class="abi-tv-ctl abi-av-if-coding"><input type="checkbox" class="abi-av-show-translation">Translation</label>
     <label class="abi-tv-ctl abi-av-if-coding" title="A row of amino acids above each read: its sample's protein, read in the sample's own frame"><input type="checkbox" class="abi-av-show-sample-protein">Each sample's protein</label>
     <label class="abi-tv-ctl"><input type="checkbox" class="abi-av-show-dots">Dots for agreeing bases</label>
+    <button type="button" class="abi-tv-btn abi-av-export" title="Save the alignment as a picture: PNG for slides and notes, SVG to edit for a figure">Export view</button>
     <span class="abi-tv-spacer"></span>
     <div class="abi-av-navgroup">
       <div class="abi-av-seg abi-av-step" role="group" aria-label="Disagreements to step through" hidden>
@@ -478,6 +479,8 @@ class AlignmentViewer {
     this.showTraces = $(".abi-av-show-traces");
     this.showTranslation = $(".abi-av-show-translation");
     this.showDots = $(".abi-av-show-dots");
+    this.exportBtn = $(".abi-av-export");
+    this.exportPanel = null;
     this.showSampleProtein = $(".abi-av-show-sample-protein");
     this.badgeEl = $(".abi-av-badge");
     this.whereEl = $(".abi-av-where");
@@ -596,6 +599,7 @@ class AlignmentViewer {
   }
 
   destroy() {
+    this.exportPanel?.close();
     clearTimeout(this.feedbackTimer);
     this.saveView();
     this.resizeObserver?.disconnect();
@@ -659,6 +663,8 @@ class AlignmentViewer {
       (data.samples || []).length,
     ].join("\u0000");
     if (signature !== this.signature) {
+      // An export of the alignment as it was would be stale.
+      this.exportPanel?.close();
       this.saveView();
       this.signature = signature;
       this.load(data);
@@ -1230,15 +1236,36 @@ class AlignmentViewer {
     const text = this.resolveColor(
       `var(--st-text-color, ${dark ? "#fafafa" : "#31333f"})`,
     );
-    const rgb = parseColor(text) || { r: 49, g: 51, b: 63 };
-    const alpha = (a) => `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, ${a})`;
     this.probe.style.fontFamily = "var(--st-code-font, monospace)";
     const codeFont = getComputedStyle(this.probe).fontFamily;
     this.probe.style.fontFamily = "";
-    return {
+    return this.makePalette({
       dark,
       background:
         parsed && parsed.a > 0 ? background : dark ? "#0e1117" : "#ffffff",
+      text,
+      font: getComputedStyle(this.root).fontFamily,
+      codeFont,
+    });
+  }
+
+  // The light theme's colours, for an export on white whatever the app shows.
+  whitePalette() {
+    return this.makePalette({
+      dark: false,
+      background: "#ffffff",
+      text: "#31333f",
+      font: this.palette.font,
+      codeFont: this.palette.codeFont,
+    });
+  }
+
+  makePalette({ dark, background, text, font, codeFont }) {
+    const rgb = parseColor(text) || { r: 49, g: 51, b: 63 };
+    const alpha = (a) => `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, ${a})`;
+    return {
+      dark,
+      background,
       text,
       muted: alpha(0.55),
       soft: alpha(0.35),
@@ -1270,7 +1297,7 @@ class AlignmentViewer {
       hoverBand: alpha(dark ? 0.05 : 0.045),
       mateBand: alpha(0.022),
       hoverBar: alpha(0.32),
-      font: getComputedStyle(this.root).fontFamily,
+      font,
       codeFont,
     };
   }
@@ -1463,21 +1490,30 @@ class AlignmentViewer {
     const size = this.prepareCanvas(this.canvas, ctx);
     if (!size) return;
     this.clampOffset();
-    const { width } = size;
+    this.paintBases(ctx, size.width);
+  }
+
+  // The bases view, from this.offset, into width (the gutter included).
+  // For an export, range [first, last] names the columns, so none spill, and
+  // gutter false leaves the read names out (with edge px kept left of the
+  // first column for its position number).
+  paintBases(ctx, width, range = null, { gutter = true, edge = 0 } = {}) {
     const p = this.palette;
     const cw = this.colWidth();
     const tops = this.layout();
-    const first = Math.max(0, Math.floor(this.offset));
-    const last = Math.min(
-      this.data.length - 1,
-      Math.ceil(this.offset + (width - GUTTER) / cw),
-    );
+    const first = range ? range[0] : Math.max(0, Math.floor(this.offset));
+    const last = range
+      ? range[1]
+      : Math.min(
+          this.data.length - 1,
+          Math.ceil(this.offset + (width - GUTTER) / cw),
+        );
     const letters = cw >= LETTER_MIN_COL;
     const codeSize = Math.min(13, Math.max(9, cw + 1));
 
     ctx.save();
     ctx.beginPath();
-    ctx.rect(GUTTER, 0, width - GUTTER, tops.height);
+    ctx.rect(GUTTER - edge, 0, width - GUTTER + edge, tops.height);
     ctx.clip();
 
     this.clipRows(ctx, tops, GUTTER, width, () =>
@@ -1505,7 +1541,7 @@ class AlignmentViewer {
     }
 
     this.drawRuler(ctx, tops.ruler, first, last);
-    this.drawFeatures(ctx, tops.features, first, last);
+    if (this.laneCount) this.drawFeatures(ctx, tops.features, first, last);
     for (const [index, lane] of tops.translationLanes.entries())
       this.drawTranslation(
         ctx,
@@ -1621,7 +1657,7 @@ class AlignmentViewer {
     this.clipRows(ctx, tops, GUTTER, width, () => this.drawCrossing(ctx, tops));
     ctx.restore();
 
-    this.drawGutter(ctx, tops);
+    if (gutter) this.drawGutter(ctx, tops);
     this.drawRowsEdge(ctx, tops, width);
   }
 
@@ -1892,7 +1928,7 @@ class AlignmentViewer {
     }
   }
 
-  // "→ EM8_F: G (Q45) · sample EM8, with EM8_R", for the status line; with
+  // "→ CL8_F: G (Q45) · sample CL8, with CL8_R", for the status line; with
   // no column, a nudge to pick one.
   pickedText(index, start, end) {
     const row = this.rows[index];
@@ -3079,9 +3115,15 @@ class AlignmentViewer {
       );
     }
     const where = this.positionText(start, end);
-    this.whereEl.textContent = /^\d/.test(where)
+    let whereText = /^\d/.test(where)
       ? `Reference ${where}`
       : where.charAt(0).toUpperCase() + where.slice(1);
+    // The reference's base goes with where it is: "Reference 49: G".
+    if (this.reference) {
+      const reference = this.reference.slice(start, end + 1);
+      whereText += `: ${reference.replaceAll("-", "–") || "–"}`;
+    }
+    this.whereEl.textContent = whereText;
     const covering = this.rows
       .map((row, index) => index)
       .filter((index) => {
@@ -3090,34 +3132,44 @@ class AlignmentViewer {
           if (this.rows[index].bases[column] !== " ") return true;
         return false;
       });
-    const parts = [];
-    // The picked read first, with its call here.
-    const picked = this.pickedCovering(null);
-    if (picked !== null) parts.push(this.pickedText(picked, start, end));
-    if (this.reference) {
-      const reference = this.reference.slice(start, end + 1);
-      parts.push(`reference ${reference.replaceAll("-", "–") || "–"}`);
-    }
+    // Three parts, set apart: the column (where, its reference base, and its
+    // consensus quality, run and effect), the picked read's call, the reads.
+    const column = [];
     const consensusQuality = this.consensusQuality(start, end);
-    if (consensusQuality !== null) parts.push(`consensus Q${consensusQuality}`);
-    if (item?.run) parts.push(this.runText(item.run));
+    if (consensusQuality !== null)
+      column.push(`consensus Q${consensusQuality}`);
+    if (item?.run) column.push(this.runText(item.run));
+    if (item?.feature) column.push(`${item.feature}: ${this.effectText(item)}`);
+    if (item?.why) column.push(item.why);
+    const picked = this.pickedCovering(null);
+    const pickedPart =
+      picked !== null ? [this.pickedText(picked, start, end)] : [];
+    const reads = [];
     // With several samples the allele panel below lists what each one has.
     const panel = this.renderAlleles(start, end);
-    if (panel)
-      parts.push(`${covering.length} ${this.rowNoun(covering.length)}`);
+    if (!covering.length) reads.push("no reads here");
+    else if (panel)
+      reads.push(`${covering.length} ${this.rowNoun(covering.length)}`);
     else
       for (const { row, bases, quality } of this.cellsText(
         start,
         end,
         covering.filter((index) => index !== picked),
       ))
-        parts.push(
+        reads.push(
           `${row.label} ${bases.replaceAll("-", "–")}${quality === null ? "" : ` (Q${quality})`}`,
         );
-    if (!covering.length) parts.push("no reads here");
-    if (item?.feature) parts.push(`${item.feature}: ${this.effectText(item)}`);
-    if (item?.why) parts.push(item.why);
-    this.detailEl.textContent = parts.join(" · ");
+    this.detailEl.replaceChildren(
+      ...[
+        [column, "abi-av-part-column"],
+        [pickedPart, "abi-av-part-picked"],
+        [reads, "abi-av-part-reads"],
+      ]
+        .filter(([texts]) => texts.length)
+        .map(([texts, kind]) =>
+          el("span", `abi-av-part ${kind}`, texts.join(" · ")),
+        ),
+    );
     // Open the picked read when it covers the column, else the one that
     // disagrees, else the first.
     const target =
@@ -4281,6 +4333,381 @@ class AlignmentViewer {
   }
 
   // ---- the Samples tab's downloads ----------------------------------------------
+
+  // ---- export ---------------------------------------------------------------
+
+  // Draw with the export's choices in place of the screen's, then put the
+  // screen's back. paint runs at once (no frames in between).
+  withExportState(state, paint) {
+    const saved = {
+      offset: this.offset,
+      panes: this.panes,
+      scrollY: this.scrollY,
+      hiddenRows: this.hiddenRows,
+      selected: this.selected,
+      current: this.current,
+      selectedRow: this.selectedRow,
+      hoverRow: this.hoverRow,
+      hoverSample: this.hoverSample,
+      hoverSamples: this.hoverSamples,
+      setTrigger: this.setTrigger,
+      palette: this.palette,
+      laneCount: this.laneCount,
+      traces: prefs.traces,
+      translation: prefs.translation,
+      sampleProtein: prefs.sampleProtein,
+    };
+    try {
+      this.offset = state.offset ?? this.offset;
+      this.panes = false;
+      this.scrollY = 0;
+      this.hiddenRows = state.hiddenRows;
+      this.selected = state.selected;
+      this.current = -1;
+      this.selectedRow = null;
+      this.hoverRow = null;
+      this.hoverSample = null;
+      this.hoverSamples = null;
+      this.setTrigger = null;
+      this.palette = state.palette;
+      this.laneCount = state.features ? saved.laneCount : 0;
+      prefs.traces = state.traces;
+      prefs.translation = state.translation;
+      prefs.sampleProtein = state.translation && saved.sampleProtein;
+      return paint();
+    } finally {
+      this.offset = saved.offset;
+      this.panes = saved.panes;
+      this.scrollY = saved.scrollY;
+      this.hiddenRows = saved.hiddenRows;
+      this.selected = saved.selected;
+      this.current = saved.current;
+      this.selectedRow = saved.selectedRow;
+      this.hoverRow = saved.hoverRow;
+      this.hoverSample = saved.hoverSample;
+      this.hoverSamples = saved.hoverSamples;
+      this.setTrigger = saved.setTrigger;
+      this.palette = saved.palette;
+      this.laneCount = saved.laneCount;
+      prefs.traces = saved.traces;
+      prefs.translation = saved.translation;
+      prefs.sampleProtein = saved.sampleProtein;
+    }
+  }
+
+  // The Export view panel: what to export, how, and a preview. It draws the
+  // bases view (also from Whole alignment), through paintBases.
+  openExport() {
+    const data = this.data;
+    if (!data || this.exportPanel) return;
+    this.closeMenu();
+    const length = data.length;
+    const cw = this.colWidth();
+    const shownFirst = clamp(Math.floor(this.offset), 0, length - 1);
+    const shownLast = clamp(
+      Math.ceil(this.offset + this.visibleColumns()) - 1,
+      shownFirst,
+      length - 1,
+    );
+    const whole = prefs.zoom === "whole";
+    const picked = this.selectedRow;
+    const pickedSample =
+      picked !== null && this.samples.length > 1
+        ? this.sampleOfRow[picked]
+        : null;
+    const sampleName =
+      pickedSample === null ? "" : this.samples[pickedSample].name;
+    const hasTraces = this.rows.some((row) => row.traceData);
+    const hasTranslation =
+      this.codingLanes.length > 0 ||
+      this.frameLanes.length > 0 ||
+      this.readFrames.length > 0 ||
+      this.sampleFrames.length > 0;
+    const column = this.selected;
+    const known = this.positions.filter((position) => position !== null);
+    const noun = this.reference ? "reference" : "consensus";
+    const covered = known.length
+      ? `${noun} ${fmt(Math.min(...known))}–${fmt(Math.max(...known))}`
+      : "";
+    const shownReads = this.shownCount();
+    const sampleReads =
+      pickedSample === null
+        ? 0
+        : this.samples[pickedSample].rows.filter((index) => this.isShown(index))
+            .length;
+    const spec = [
+      {
+        key: "what",
+        label: "What",
+        type: "choice",
+        choices: [
+          {
+            value: "shown",
+            label: "The bases shown",
+            note: this.positionText(shownFirst, shownLast),
+            hidden: () => whole,
+          },
+          { value: "range", label: "A range" },
+          {
+            value: "all",
+            label: "The whole alignment",
+            note: `${fmt(length)} columns`,
+          },
+        ],
+      },
+      {
+        type: "range",
+        label: "Range",
+        unit: `${noun} positions${covered ? ` (${covered.replace(`${noun} `, "")})` : ""}`,
+        showIf: (options) => options.what === "range",
+      },
+      {
+        key: "reads",
+        label: "Reads",
+        type: "choice",
+        choices: [
+          {
+            value: "all",
+            label: "All shown",
+            note: `${shownReads} read${shownReads === 1 ? "" : "s"}`,
+          },
+          {
+            value: "sample",
+            label: "The picked read's sample",
+            note: `${sampleName}, ${sampleReads} read${sampleReads === 1 ? "" : "s"}`,
+            hidden: () => pickedSample === null || !sampleReads,
+          },
+        ],
+      },
+      {
+        key: "perRow",
+        label: "Columns per row",
+        type: "choice",
+        choices: [
+          { value: "60", label: "60" },
+          { value: "100", label: "100" },
+          { value: "150", label: "150" },
+          { value: "one", label: "All in one row" },
+        ],
+      },
+      {
+        key: "include",
+        label: "Include",
+        type: "checks",
+        choices: [
+          { value: "title", label: "The alignment's name and positions" },
+          { value: "names", label: "Read names" },
+          { value: "traces", label: "Traces", hidden: () => !hasTraces },
+          {
+            value: "features",
+            label: "Features",
+            hidden: () => !this.laneCount,
+          },
+          {
+            value: "translation",
+            label: "Translation",
+            hidden: () => !hasTranslation,
+          },
+          {
+            value: "highlight",
+            label: "The selected column, highlighted",
+            hidden: () => column === null,
+          },
+        ],
+      },
+      {
+        key: "background",
+        label: "Background",
+        type: "choice",
+        choices: [
+          { value: "white", label: "White, for slides and papers" },
+          { value: "screen", label: "As on screen" },
+        ],
+      },
+      {
+        key: "format",
+        label: "Format",
+        type: "choice",
+        choices: [
+          { value: "png", label: `PNG, ${FIGURE_PNG_SCALE}× sharp` },
+          { value: "svg", label: "SVG, to edit" },
+        ],
+      },
+    ];
+    const startAt = (index) =>
+      this.positions[index] ?? this.neighbourPosition(index, 1);
+    const options = {
+      what: whole ? "all" : "shown",
+      from: String(startAt(shownFirst) ?? ""),
+      to: String(
+        this.positions[shownLast] ??
+          this.neighbourPosition(shownLast, -1) ??
+          "",
+      ),
+      reads: "all",
+      perRow: "100",
+      title: true,
+      names: true,
+      traces: prefs.traces,
+      features: true,
+      translation: prefs.translation,
+      highlight: true,
+      background: "white",
+      format: "png",
+    };
+    const build = (o) => {
+      let a;
+      let b;
+      if (o.what === "all") [a, b] = [0, length - 1];
+      else if (o.what === "range") {
+        const from = Number(o.from);
+        const to = Number(o.to);
+        if (
+          !Number.isInteger(from) ||
+          !Number.isInteger(to) ||
+          !o.from ||
+          !o.to
+        )
+          return { error: `Type the first and last ${noun} position.` };
+        const low = Math.min(from, to);
+        const high = Math.max(from, to);
+        a = this.positions.findIndex(
+          (position) =>
+            position !== null && position >= low && position <= high,
+        );
+        if (a < 0)
+          return {
+            error: `No column is at ${noun} ${fmt(low)}–${fmt(high)}${covered ? `: the alignment covers ${covered}` : ""}.`,
+          };
+        b = a;
+        for (let index = a; index < length; index += 1) {
+          const position = this.positions[index];
+          if (position !== null && position >= low && position <= high)
+            b = index;
+        }
+      } else [a, b] = [shownFirst, shownLast];
+
+      const hiddenRows = new Set(this.hiddenRows);
+      if (o.reads === "sample" && pickedSample !== null)
+        this.rows.forEach((_row, index) => {
+          if (this.sampleOfRow[index] !== pickedSample) hiddenRows.add(index);
+        });
+      if (hiddenRows.size >= this.rows.length)
+        return { error: "No reads to show." };
+
+      const count = b - a + 1;
+      const perRow =
+        o.perRow === "one" ? count : Math.min(count, Number(o.perRow) || 100);
+      const blocks = Math.ceil(count / perRow);
+      const palette =
+        o.background === "screen" ? this.palette : this.whitePalette();
+      const state = {
+        hiddenRows,
+        selected: o.highlight ? column : null,
+        palette,
+        features: o.features,
+        traces: o.traces && hasTraces,
+        translation: o.translation && hasTranslation,
+      };
+      const blockHeight = this.withExportState(
+        state,
+        () => this.layout().content,
+      );
+      const names = o.names;
+      const gutter = names ? GUTTER : 0;
+      // Room past the last column for a position number at the edge.
+      const edge = 14;
+      const pad = 16;
+      const blockGap = 18;
+      let title = "";
+      if (o.title) {
+        title = `${data.title || "Alignment"} · ${this.positionText(a, b)}`;
+        if (o.reads === "sample" && pickedSample !== null)
+          title += ` · sample ${sampleName}`;
+      }
+      const titleFont = `600 13px ${palette.font}`;
+      let titleWidth = 0;
+      if (title) {
+        figureProbe ||= document.createElement("canvas").getContext("2d");
+        figureProbe.font = titleFont;
+        titleWidth = Math.ceil(figureProbe.measureText(title).width);
+      }
+      const titleHeight = title ? 26 : 0;
+      const width = pad * 2 + Math.max(gutter + perRow * cw + edge, titleWidth);
+      const height =
+        pad * 2 + titleHeight + blocks * blockHeight + (blocks - 1) * blockGap;
+      const paint = (ctx) => {
+        ctx.fillStyle = palette.background;
+        ctx.fillRect(0, 0, width, height);
+        if (title) {
+          ctx.font = titleFont;
+          ctx.fillStyle = palette.text;
+          ctx.textAlign = "left";
+          ctx.textBaseline = "alphabetic";
+          ctx.fillText(title, pad, pad + 13);
+        }
+        for (let block = 0; block < blocks; block += 1) {
+          const c0 = a + block * perRow;
+          const c1 = Math.min(b, c0 + perRow - 1);
+          const columns = (c1 - c0 + 1) * cw;
+          ctx.save();
+          ctx.translate(
+            pad - (names ? 0 : GUTTER),
+            pad + titleHeight + block * (blockHeight + blockGap),
+          );
+          ctx.beginPath();
+          ctx.rect(
+            names ? 0 : GUTTER - edge,
+            0,
+            gutter + columns + edge * (names ? 1 : 2),
+            blockHeight,
+          );
+          ctx.clip();
+          this.withExportState({ ...state, offset: c0 }, () =>
+            this.paintBases(ctx, GUTTER + columns + edge, [c0, c1], {
+              gutter: names,
+              edge: names ? 0 : edge,
+            }),
+          );
+          ctx.restore();
+        }
+      };
+      const stem = figureFileStem(data.title, "alignment");
+      const where = this.positionText(a, b)
+        .replace(/^(consensus |between |column )/, "")
+        .replaceAll(",", "")
+        .replace("–", "-")
+        .replace(" and ", "-");
+      return {
+        figure: { width, height, paint },
+        name: `${stem} ${where}`,
+        note: blocks > 1 ? `${blocks} rows` : "",
+      };
+    };
+    this.exportPanel = new FigureExportPanel({
+      host: this.root,
+      title: "Export view",
+      spec,
+      options,
+      build,
+      prefsKey: "alignment",
+      remember: [
+        "perRow",
+        "title",
+        "names",
+        "traces",
+        "features",
+        "translation",
+        "highlight",
+        "background",
+        "format",
+      ],
+    });
+    this.exportPanel.onClose = () => {
+      this.exportPanel = null;
+      this.exportBtn.focus({ preventScroll: true });
+    };
+  }
 
   treeFileStem() {
     const title = String(this.data.title || "alignment").trim() || "alignment";
@@ -5558,6 +5985,7 @@ class AlignmentViewer {
     this.listen(this.widerBtn, "click", () =>
       this.setColumnWidth(prefs.col + 2),
     );
+    this.listen(this.exportBtn, "click", () => this.openExport());
     const toggles = [
       [this.showTraces, "traces"],
       [this.showTranslation, "translation"],

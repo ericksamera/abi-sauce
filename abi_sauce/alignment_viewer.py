@@ -1627,8 +1627,8 @@ def row_sample_names(rows: Sequence[AlignmentGridRow]) -> list[str]:
     """Each read's sample, as the New assembly dialog guesses it from ABI
     sample names (abi_sauce.assembly_planning): the name, less a trailing
     primer label when that puts the read with another one, so
-    ``HyB-48-A-SK_LCO1490`` and ``HyB-48-A-SK_HCO2198`` are ``HyB-48-A-SK``
-    and ``TBG-56_27-F`` and ``TBG-56_1492-R`` are ``TBG-56``."""
+    ``SMP-48-A-XY_LCO1490`` and ``SMP-48-A-XY_HCO2198`` are ``SMP-48-A-XY``
+    and ``SMP-56_27-F`` and ``SMP-56_1492-R`` are ``SMP-56``."""
     guessed = guess_samples(
         {
             str(index): row.name.strip() or row.source_filename

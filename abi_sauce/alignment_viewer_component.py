@@ -41,7 +41,11 @@ _alignment_viewer = st.components.v2.component(
         + "\n"
         + (_FRONTEND_DIR / "alignment_viewer.css").read_text(encoding="utf-8")
     ),
-    js=(_FRONTEND_DIR / "alignment_viewer.js").read_text(encoding="utf-8"),
+    # The figure export is shared with the trace viewer: its script goes
+    # first, so its names are top-level in the viewer's.
+    js=(_FRONTEND_DIR / "figure_export.js").read_text(encoding="utf-8")
+    + "\n"
+    + (_FRONTEND_DIR / "alignment_viewer.js").read_text(encoding="utf-8"),
     isolate_styles=False,
 )
 

@@ -32,53 +32,53 @@ def _zip(entries: dict[str, bytes]) -> bytes:
 def test_loose_files_are_kept_or_skipped_by_suffix() -> None:
     result = unpack_dropped(
         [
-            DroppedFile("TBG-50_27-F_A1.ab1", b"abif"),
+            DroppedFile("SMP-50_27-F_A1.ab1", b"abif"),
             DroppedFile("ref.FASTA", _FASTA),
-            DroppedFile("TBG-50_27-F_A1.seq", b"ACGT"),
+            DroppedFile("SMP-50_27-F_A1.seq", b"ACGT"),
             DroppedFile("run report.pdf", b"%PDF"),
             DroppedFile(".DS_Store", b""),
         ]
     )
-    assert [file.name for file in result.files] == ["TBG-50_27-F_A1.ab1", "ref.FASTA"]
-    assert result.skipped == ("TBG-50_27-F_A1.seq", "run report.pdf")
+    assert [file.name for file in result.files] == ["SMP-50_27-F_A1.ab1", "ref.FASTA"]
+    assert result.skipped == ("SMP-50_27-F_A1.seq", "run report.pdf")
     assert result.duplicates == () and result.problems == ()
 
 
 def test_a_folder_is_added_by_file_name_without_its_folders() -> None:
     result = unpack_dropped(
         [
-            DroppedFile("run_2022-11-04/TBG-50_27-F_A1.ab1", b"one"),
-            DroppedFile("run_2022-11-04/plate2/TBG-51_27-F_A1.ab1", b"two"),
-            DroppedFile("run_2022-11-04/plate2/TBG-50_27-F_A1.ab1", b"three"),
-            DroppedFile("run_2022-11-04/__MACOSX/._TBG-50_27-F_A1.ab1", b""),
+            DroppedFile("run_2022-11-04/SMP-50_27-F_A1.ab1", b"one"),
+            DroppedFile("run_2022-11-04/plate2/SMP-51_27-F_A1.ab1", b"two"),
+            DroppedFile("run_2022-11-04/plate2/SMP-50_27-F_A1.ab1", b"three"),
+            DroppedFile("run_2022-11-04/__MACOSX/._SMP-50_27-F_A1.ab1", b""),
             DroppedFile("run_2022-11-04\\notes.txt", b"hi"),
         ]
     )
     assert [(file.name, file.content) for file in result.files] == [
-        ("TBG-50_27-F_A1.ab1", b"one"),
-        ("TBG-51_27-F_A1.ab1", b"two"),
+        ("SMP-50_27-F_A1.ab1", b"one"),
+        ("SMP-51_27-F_A1.ab1", b"two"),
     ]
-    assert result.duplicates == ("run_2022-11-04/plate2/TBG-50_27-F_A1.ab1",)
+    assert result.duplicates == ("run_2022-11-04/plate2/SMP-50_27-F_A1.ab1",)
     assert result.skipped == ("run_2022-11-04/notes.txt",)
 
 
 def test_a_zip_is_opened_and_what_it_holds_is_sorted_out() -> None:
     archive = _zip(
         {
-            "run/TBG-50_27-F_A1.ab1": b"abif",
+            "run/SMP-50_27-F_A1.ab1": b"abif",
             "run/ref.gb": b"LOCUS",
-            "run/TBG-50_27-F_A1.seq": b"ACGT",
-            "run/TBG-50_27-F_A1.phd.1": b"x",
+            "run/SMP-50_27-F_A1.seq": b"ACGT",
+            "run/SMP-50_27-F_A1.phd.1": b"x",
             "run/inner.zip": _zip({"a.ab1": b"x"}),
-            "__MACOSX/run/._TBG-50_27-F_A1.ab1": b"",
+            "__MACOSX/run/._SMP-50_27-F_A1.ab1": b"",
             "run/": b"",
         }
     )
     result = unpack_dropped([DroppedFile("run.zip", archive)])
-    assert [file.name for file in result.files] == ["TBG-50_27-F_A1.ab1", "ref.gb"]
+    assert [file.name for file in result.files] == ["SMP-50_27-F_A1.ab1", "ref.gb"]
     assert result.skipped == (
-        "run.zip/run/TBG-50_27-F_A1.seq",
-        "run.zip/run/TBG-50_27-F_A1.phd.1",
+        "run.zip/run/SMP-50_27-F_A1.seq",
+        "run.zip/run/SMP-50_27-F_A1.phd.1",
         "run.zip/run/inner.zip",
     )
     assert result.problems == ()

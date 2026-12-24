@@ -32,7 +32,11 @@ _COMPONENT_NAME: Final[str] = "abi_sauce_trace_viewer"
 _trace_viewer = st.components.v2.component(
     _COMPONENT_NAME,
     css=(_FRONTEND_DIR / "trace_viewer.css").read_text(encoding="utf-8"),
-    js=(_FRONTEND_DIR / "trace_viewer.js").read_text(encoding="utf-8"),
+    # The figure export is shared with the alignment viewer: its script goes
+    # first, so its names are top-level in the viewer's.
+    js=(_FRONTEND_DIR / "figure_export.js").read_text(encoding="utf-8")
+    + "\n"
+    + (_FRONTEND_DIR / "trace_viewer.js").read_text(encoding="utf-8"),
     isolate_styles=False,
 )
 

@@ -36,18 +36,18 @@ def _assembly_app() -> AppTest:
     rng = random.Random(7)
     template = "".join(rng.choice("ACGT") for _ in range(900))
     records = {
-        "A1_EM3_F_20211013_183743.ab1": _read("EM3_F", template[0:400]),
-        "B1_EM3_R_20211013_183744.ab1": _read("EM3_R", _reverse(template[250:650])),
+        "A1_CL3_F_20211013_183743.ab1": _read("CL3_F", template[0:400]),
+        "B1_CL3_R_20211013_183744.ab1": _read("CL3_R", _reverse(template[250:650])),
         # A walk: C overlaps B but not A, the longest read.
-        "C1_EM6_F_20211013_183745.ab1": _read("EM6_F", template[0:450]),
-        "D1_EM6_mid-F_20211013_183746.ab1": _read("EM6_midF", template[350:750]),
-        "E1_EM6_R_20211013_183747.ab1": _read("EM6_R", _reverse(template[650:900])),
-        "F1_EM5_F_20211013_183748.ab1": _read("EM5_F", template[0:400]),
-        # EM7's reads disagree at two neighbouring bases (template 120-121).
-        "G1_EM7_F_20211013_183749.ab1": _read(
-            "EM7_F", template[0:120] + "AA" + template[122:400]
+        "C1_CL6_F_20211013_183745.ab1": _read("CL6_F", template[0:450]),
+        "D1_CL6_mid-F_20211013_183746.ab1": _read("CL6_midF", template[350:750]),
+        "E1_CL6_R_20211013_183747.ab1": _read("CL6_R", _reverse(template[650:900])),
+        "F1_CL5_F_20211013_183748.ab1": _read("CL5_F", template[0:400]),
+        # CL7's reads disagree at two neighbouring bases (template 120-121).
+        "G1_CL7_F_20211013_183749.ab1": _read(
+            "CL7_F", template[0:120] + "AA" + template[122:400]
         ),
-        "H1_EM7_R_20211013_183750.ab1": _read("EM7_R", _reverse(template[60:500])),
+        "H1_CL7_R_20211013_183750.ab1": _read("CL7_R", _reverse(template[60:500])),
     }
     batch = parse_uploads(
         [SequenceUpload(name, b"x") for name in records],
@@ -67,11 +67,11 @@ def test_new_assembly_makes_one_assembly_per_sample() -> None:
     assert not app.exception
     assert not [box for box in app.selectbox if box.label == "Engine"]
     text = " ".join(str(markdown.value) for markdown in app.markdown)
-    assert "**EM3**: 2 reads joined (EM3_F, EM3_R)" in text
+    assert "**CL3**: 2 reads joined (CL3_F, CL3_R)" in text
     assert (
-        "3 reads (EM6_F, EM6_mid-F, EM6_R), each aligned to the longest, EM6_F" in text
+        "3 reads (CL6_F, CL6_mid-F, CL6_R), each aligned to the longest, CL6_F" in text
     )
-    assert "EM6_R doesn't seem to overlap EM6_F, so it will likely be left out" in text
+    assert "CL6_R doesn't seem to overlap CL6_F, so it will likely be left out" in text
     [create] = [button for button in app.button if button.label.startswith("Create")]
     assert create.label == "Create 3 assemblies"
     create.click().run()
@@ -81,18 +81,18 @@ def test_new_assembly_makes_one_assembly_per_sample() -> None:
     by_name = {
         definition.name: definition for definition in state.assemblies_by_id.values()
     }
-    assert set(by_name) == {"EM3", "EM6", "EM7"}
-    assert by_name["EM3"].engine_kind == "pairwise"
-    assert by_name["EM3"].source_filenames == (
-        "A1_EM3_F_20211013_183743.ab1",
-        "B1_EM3_R_20211013_183744.ab1",
+    assert set(by_name) == {"CL3", "CL6", "CL7"}
+    assert by_name["CL3"].engine_kind == "pairwise"
+    assert by_name["CL3"].source_filenames == (
+        "A1_CL3_F_20211013_183743.ab1",
+        "B1_CL3_R_20211013_183744.ab1",
     )
-    assert by_name["EM6"].engine_kind == "multi"
-    assert len(by_name["EM6"].source_filenames) == 3
+    assert by_name["CL6"].engine_kind == "multi"
+    assert len(by_name["CL6"].source_filenames) == 3
     # The first is shown, and the dialog opens fresh next time.
-    assert state.selected_assembly_id == by_name["EM3"].assembly_id
+    assert state.selected_assembly_id == by_name["CL3"].assembly_id
     assert app.selectbox(key="assembly.selected_assembly_widget").value == (
-        by_name["EM3"].assembly_id
+        by_name["CL3"].assembly_id
     )
     assert "assembly.dialog.new.per_sample" not in app.session_state
 
@@ -129,11 +129,11 @@ def test_the_viewer_shows_an_assemblys_reads_as_one_sample() -> None:
     app.run()
     _created(
         app,
-        "EM6",
+        "CL6",
         (
-            "C1_EM6_F_20211013_183745.ab1",
-            "D1_EM6_mid-F_20211013_183746.ab1",
-            "E1_EM6_R_20211013_183747.ab1",
+            "C1_CL6_F_20211013_183745.ab1",
+            "D1_CL6_mid-F_20211013_183746.ab1",
+            "E1_CL6_R_20211013_183747.ab1",
         ),
     )
     app.run()
@@ -148,29 +148,29 @@ def test_the_viewer_shows_an_assemblys_reads_as_one_sample() -> None:
     [reads] = payload["tables"]
     assert (reads["id"], reads["label"]) == ("reads", "Reads")
     assert [row["source"] for row in reads["rows"]] == [
-        "C1_EM6_F_20211013_183745.ab1",
-        "D1_EM6_mid-F_20211013_183746.ab1",
-        "E1_EM6_R_20211013_183747.ab1",
+        "C1_CL6_F_20211013_183745.ab1",
+        "D1_CL6_mid-F_20211013_183746.ab1",
+        "E1_CL6_R_20211013_183747.ab1",
     ]
     assert [row["muted"] for row in reads["rows"]] == [False, False, True]
     assert list(app.main)[-1].type == "bidi_component"
     assert not app.dataframe
     assert not app.success
-    assert [row["name"] for row in payload["rows"]] == ["EM6_F", "EM6_midF"]
-    assert payload["samples"] == [{"name": "EM6", "rows": [0, 1]}]
+    assert [row["name"] for row in payload["rows"]] == ["CL6_F", "CL6_midF"]
+    assert payload["samples"] == [{"name": "CL6", "rows": [0, 1]}]
     assert payload["disagreements"] == []
     alerts = " ".join(str(alert.value) for alert in app.warning)
-    assert "Left out: EM6_R" in alerts
+    assert "Left out: CL6_R" in alerts
     assert _summary(app)[0].startswith("2 of 3 reads joined · consensus ")
 
     _created(
-        app, "EM7", ("G1_EM7_F_20211013_183749.ab1", "H1_EM7_R_20211013_183750.ab1")
+        app, "CL7", ("G1_CL7_F_20211013_183749.ab1", "H1_CL7_R_20211013_183750.ab1")
     )
     app.run()
     assert not app.exception
     payload = _component_payload(app, "abi_sauce_alignment_viewer")
     assert payload["kind"] == "pairwise"
-    assert payload["samples"] == [{"name": "EM7", "rows": [0, 1]}]
+    assert payload["samples"] == [{"name": "CL7", "rows": [0, 1]}]
     # Two good reads disagree and neither leads by Q20: the consensus is N.
     [conflict] = payload["disagreements"]
     assert (conflict["kind"], conflict["start"], conflict["end"]) == (
@@ -190,20 +190,20 @@ def test_a_read_opened_from_an_assembly_comes_back_to_it() -> None:
     app.session_state["abi_sauce.assembly.auto_prompted_signature"] = "skip"
     app.run()
     em7 = _created(
-        app, "EM7", ("G1_EM7_F_20211013_183749.ab1", "H1_EM7_R_20211013_183750.ab1")
+        app, "CL7", ("G1_CL7_F_20211013_183749.ab1", "H1_CL7_R_20211013_183750.ab1")
     )
     _created(
-        app, "EM3", ("A1_EM3_F_20211013_183743.ab1", "B1_EM3_R_20211013_183744.ab1")
+        app, "CL3", ("A1_CL3_F_20211013_183743.ab1", "B1_CL3_R_20211013_183744.ab1")
     )
     app.run()
-    assert _component_payload(app, "abi_sauce_alignment_viewer")["title"] == "EM3"
+    assert _component_payload(app, "abi_sauce_alignment_viewer")["title"] == "CL3"
 
     arrival = store_read_arrival(
         app.session_state,
-        OpenReadRequest(source="G1_EM7_F_20211013_183749.ab1", index=120, column=120),
+        OpenReadRequest(source="G1_CL7_F_20211013_183749.ab1", index=120, column=120),
         record_orientation="forward",
         alignment_id=em7,
-        alignment_name="EM7",
+        alignment_name="CL7",
         page="assembly",
     )
     # The Sequence Viewer offers the way back to the assembly.
@@ -223,7 +223,7 @@ def test_a_read_opened_from_an_assembly_comes_back_to_it() -> None:
     app.run()
     assert not app.exception
     payload = _component_payload(app, "abi_sauce_alignment_viewer")
-    assert payload["title"] == "EM7"
+    assert payload["title"] == "CL7"
     assert payload["focus"]["column"] == 120
     assert read_alignment_focus(app.session_state) is None
 
@@ -256,24 +256,24 @@ def test_samples_can_come_from_abi_names_instead_of_file_names() -> None:
     app = _assembly_app()
     app.run()
     text = " ".join(str(markdown.value) for markdown in app.markdown)
-    # File names: EM5_F's file is sample EM5.
-    assert "EM5_F: the only read of sample EM5:" in text
+    # File names: CL5_F's file is sample CL5.
+    assert "CL5_F: the only read of sample CL5:" in text
     app.radio(key="assembly.dialog.new.samples_from").set_value("abi").run()
     assert not app.exception
     text = " ".join(str(markdown.value) for markdown in app.markdown)
-    # ABI names: a lone EM5_F keeps its name; F/R pairs still pair.
-    assert "EM5_F: the only read of sample EM5_F:" in text
-    assert "**EM3**: 2 reads joined (EM3_F, EM3_R)" in text
+    # ABI names: a lone CL5_F keeps its name; F/R pairs still pair.
+    assert "CL5_F: the only read of sample CL5_F:" in text
+    assert "**CL3**: 2 reads joined (CL3_F, CL3_R)" in text
 
 
 def test_reads_shorter_than_the_minimum_length_start_unticked() -> None:
     rng = random.Random(9)
     template = "".join(rng.choice("ACGT") for _ in range(400))
     records = {
-        "A1_EM9_F_20211013_183743.ab1": _read("EM9_F", template[0:20]),  # < 25
-        "B1_EM9_R_20211013_183744.ab1": _read("EM9_R", _reverse(template[50:400])),
-        "C1_EM2_F_20211013_183745.ab1": _read("EM2_F", template[0:300]),
-        "D1_EM2_R_20211013_183746.ab1": _read("EM2_R", _reverse(template[100:400])),
+        "A1_CL9_F_20211013_183743.ab1": _read("CL9_F", template[0:20]),  # < 25
+        "B1_CL9_R_20211013_183744.ab1": _read("CL9_R", _reverse(template[50:400])),
+        "C1_CL2_F_20211013_183745.ab1": _read("CL2_F", template[0:300]),
+        "D1_CL2_R_20211013_183746.ab1": _read("CL2_R", _reverse(template[100:400])),
     }
     batch = parse_uploads(
         [SequenceUpload(name, b"x") for name in records],
@@ -287,10 +287,10 @@ def test_reads_shorter_than_the_minimum_length_start_unticked() -> None:
     app.run()
     assert not app.exception
     text = " ".join(str(markdown.value) for markdown in app.markdown)
-    assert "**EM2**: 2 reads joined (EM2_F, EM2_R)" in text
-    # EM9_F keeps 20 bases: unticked, so EM9_R has nothing to join.
-    assert "EM9_R: the only read of sample EM9" in text
-    assert "EM9_F" not in text
+    assert "**CL2**: 2 reads joined (CL2_F, CL2_R)" in text
+    # CL9_F keeps 20 bases: unticked, so CL9_R has nothing to join.
+    assert "CL9_R: the only read of sample CL9" in text
+    assert "CL9_F" not in text
 
 
 def test_an_assembly_can_be_reverse_complemented_from_the_page() -> None:
@@ -298,12 +298,12 @@ def test_an_assembly_can_be_reverse_complemented_from_the_page() -> None:
     app.session_state["abi_sauce.assembly.auto_prompted_signature"] = "skip"
     app.run()
     em7 = _created(
-        app, "EM7", ("G1_EM7_F_20211013_183749.ab1", "H1_EM7_R_20211013_183750.ab1")
+        app, "CL7", ("G1_CL7_F_20211013_183749.ab1", "H1_CL7_R_20211013_183750.ab1")
     )
     app.run()
     assert not app.exception
     before = _component_payload(app, "abi_sauce_alignment_viewer")
-    assert "On the strand of EM7_F, its first read." in _summary(app)[1]
+    assert "On the strand of CL7_F, its first read." in _summary(app)[1]
     # The downloads are in the header's ⋯ menu.
     labels = [getattr(button, "label", "") for button in app.get("download_button")]
     assert labels == ["Consensus FASTA", "Consensus FASTQ", "Alignment FASTA"]
@@ -321,7 +321,7 @@ def test_an_assembly_can_be_reverse_complemented_from_the_page() -> None:
     ]
     summary, tooltip = _summary(app)
     assert summary.endswith(" · reverse-complemented")
-    assert "Reverse-complemented: on the other strand from EM7_F" in tooltip
+    assert "Reverse-complemented: on the other strand from CL7_F" in tooltip
 
 
 def test_new_assemblies_can_be_made_reverse_complemented() -> None:
@@ -373,13 +373,13 @@ def test_the_trimmed_consensus_ends_can_be_hidden_or_downloaded() -> None:
     app = _assembly_app()
     app.session_state["abi_sauce.assembly.auto_prompted_signature"] = "skip"
     app.run()
-    # EM7_F covers template 0-400 and EM7_R 60-500: trimmed to what both cover.
+    # CL7_F covers template 0-400 and CL7_R 60-500: trimmed to what both cover.
     create_assembly_definition(
         app.session_state,
-        name="EM7",
+        name="CL7",
         source_filenames=(
-            "G1_EM7_F_20211013_183749.ab1",
-            "H1_EM7_R_20211013_183750.ab1",
+            "G1_CL7_F_20211013_183749.ab1",
+            "H1_CL7_R_20211013_183750.ab1",
         ),
         config=AssemblyConfig(consensus_trim_single_read=True),
         engine_kind="pairwise",
@@ -400,11 +400,11 @@ def test_the_trimmed_consensus_ends_can_be_hidden_or_downloaded() -> None:
     # The consensus is in the details dialog, from the header's ⋯ menu.
     assert not app.code
     _open_details(app)
-    [fasta] = [block for block in app.code if str(block.value).startswith(">EM7")]
+    [fasta] = [block for block in app.code if str(block.value).startswith(">CL7")]
     assert len(str(fasta.value).splitlines()[1]) == 340
     app.checkbox(key="assembly.downloads.include_trimmed_ends").check().run()
     _open_details(app)
-    [fasta] = [block for block in app.code if str(block.value).startswith(">EM7")]
+    [fasta] = [block for block in app.code if str(block.value).startswith(">CL7")]
     assert len(str(fasta.value).splitlines()[1]) == 500
 
     app.toggle(key="assembly.show_trimmed_ends").set_value(False).run()
@@ -449,11 +449,11 @@ def test_the_header_is_one_row_and_the_menu_holds_the_rest() -> None:
     app.run()
     _created(
         app,
-        "EM6",
+        "CL6",
         (
-            "C1_EM6_F_20211013_183745.ab1",
-            "D1_EM6_mid-F_20211013_183746.ab1",
-            "E1_EM6_R_20211013_183747.ab1",
+            "C1_CL6_F_20211013_183745.ab1",
+            "D1_CL6_mid-F_20211013_183746.ab1",
+            "E1_CL6_R_20211013_183747.ab1",
         ),
     )
     app.run()

@@ -20,6 +20,7 @@ from abi_sauce.assembly_state import set_selected_assembly_id
 from abi_sauce.call_edit_actions import apply_call_request, restore_call_edits
 from abi_sauce.call_editing import CallEditError
 from abi_sauce.feature_editor import (
+    feature_tools_for_viewer,
     features_changed_here,
     handle_edit_trigger,
     render_feature_editor,
@@ -60,6 +61,7 @@ from abi_sauce.sequence_viewer_component import (
     read_sequence_orientation_request,
     render_sequence_viewer,
 )
+from abi_sauce.tab_titles import read_subject, set_tab_title
 from abi_sauce.trace_viewer import trim_config_for_display_window
 from abi_sauce.trace_viewer_component import (
     read_call_request,
@@ -97,7 +99,15 @@ _SAMPLE_TRIM_MIN_LENGTH_KEY = "sample_viewer.trim_min_length"
 _SAMPLE_TRIM_QUALITY_ENABLED_KEY = "sample_viewer.trim_quality_enabled"
 _SAMPLE_TRIM_ERROR_CUTOFF_KEY = "sample_viewer.trim_error_probability_cutoff"
 _SAMPLE_SELECTED_RECORD_WIDGET_KEY = "sample_viewer.selected_record_widget"
-_SAMPLE_SELECTBOX_KEY_NAME = "sample_viewer.selected_record_widget_key"
+# The header row (sample picker): a plain sequence's toolbar moves up into it.
+_PAGE_HEADER_KEY = "sample_viewer_header"
+# Holds the feature buttons, hidden: the viewer's Features menu clicks them.
+_FEATURE_TOOLS_KEY = "sample_viewer_feature_tools"
+# Bumped by ‹ and ›: part of the picker's key, so it starts afresh at the
+# sample they chose. (Setting its value through session state instead made
+# Streamlit warn, in the header row, that the widget "was created with a
+# default value but also had its value set via the Session State API".)
+_SAMPLE_PICKER_NONCE_KEY = "sample_viewer.picker_nonce"
 _SAMPLE_TRIM_FORM_SCOPE_KEY = "sample_viewer.trim_form_scope"
 _SAMPLE_TRIM_FORM_RECORD_NAME_KEY = "sample_viewer.trim_form_record_name"
 _SAMPLE_TRIM_FORM_CONFIG_KEY = "sample_viewer.trim_form_config"
@@ -327,9 +337,9 @@ def _step_selected_sample(delta: int) -> None:
         record_names.index(current_name) if current_name in record_names else 0
     )
     next_index = min(max(current_index + delta, 0), len(record_names) - 1)
-    selectbox_key = st.session_state.get(_SAMPLE_SELECTBOX_KEY_NAME)
-    if isinstance(selectbox_key, str):
-        st.session_state[selectbox_key] = record_names[next_index]
+    st.session_state[_SAMPLE_PICKER_NONCE_KEY] = (
+        int(st.session_state.get(_SAMPLE_PICKER_NONCE_KEY, 0)) + 1
+    )
     set_selected_record_name(st.session_state, record_names[next_index])
 
 
@@ -483,9 +493,11 @@ def _render_sequence_record(record_name: str, header: DeltaGenerator) -> None:
         # Left over from a dialog that closed some other way.
         st.session_state[_SAMPLE_FEATURE_SELECTION_KEY] = {**selection, "close": False}
 
+    # The feature tools are in the viewer's toolbar (Features ▾, Undo): their
+    # buttons stay here, hidden (sequence_viewer.css), for it to click.
     with header:
-        st.space("stretch")
-        render_feature_tools(record_name, record)
+        with st.container(key=_FEATURE_TOOLS_KEY, horizontal=True):
+            render_feature_tools(record_name, record)
 
     render_feature_editor(record_name, _SAMPLE_FEATURE_SELECTION_KEY)
     render_sequence_viewer(
@@ -505,6 +517,8 @@ def _render_sequence_record(record_name: str, header: DeltaGenerator) -> None:
             if features_changed_here(record_name, record)
             else None
         ),
+        tools=feature_tools_for_viewer(record_name, record),
+        toolbar_into=_PAGE_HEADER_KEY,
     )
 
 
@@ -549,15 +563,17 @@ sample_selectbox_key = (
         "\n".join(sample_labels.values()).encode("utf-8"),
         digest_size=6,
     ).hexdigest()
+    + f".{int(st.session_state.get(_SAMPLE_PICKER_NONCE_KEY, 0))}"
 )
-st.session_state[_SAMPLE_SELECTBOX_KEY_NAME] = sample_selectbox_key
 
 # Filled once the sample is known: the bar for a read opened from an alignment.
 arrival_slot = st.container()
 
 # One header row: the sample picker and, for a trace, its switches and trimming.
 # The viewer below it fills the rest of the window.
-page_header = st.container(horizontal=True, vertical_alignment="center", gap="small")
+page_header = st.container(
+    horizontal=True, vertical_alignment="center", gap="small", key=_PAGE_HEADER_KEY
+)
 with page_header:
     selected_record_name = cast(
         str,
@@ -572,6 +588,7 @@ with page_header:
         ),
     )
 selected_record_index = record_names.index(selected_record_name)
+set_tab_title("Sequence Viewer", read_subject(selected_record_name))
 with page_header:
     st.button(
         "‹",

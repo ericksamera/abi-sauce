@@ -91,7 +91,7 @@ def test_adding_a_cds_from_the_dialog_then_undoing_it() -> None:
     assert app.selectbox(key="sample_viewer.feature_editor.7.kind").value == (
         "misc_feature"
     )
-    app.text_input(key="sample_viewer.feature_editor.7.name").input("hisD")
+    app.text_input(key="sample_viewer.feature_editor.7.name").input("lacZ")
     app.selectbox(key="sample_viewer.feature_editor.7.kind").select("CDS").run()
     assert not app.exception
     (direction,) = app.get("button_group")
@@ -107,7 +107,7 @@ def test_adding_a_cds_from_the_dialog_then_undoing_it() -> None:
     assert not app.exception
     (feature,) = _record(app, "insert.fasta").features
     assert (feature.name, feature.kind, feature.strand, feature.parts) == (
-        "hisD",
+        "lacZ",
         "CDS",
         1,
         ((5, 371),),
@@ -118,7 +118,7 @@ def test_adding_a_cds_from_the_dialog_then_undoing_it() -> None:
     assert payload["editable"] is True
     features = payload["features"]
     assert isinstance(features, list)
-    assert [item["name"] for item in features] == ["hisD"]
+    assert [item["name"] for item in features] == ["lacZ"]
     # The viewer's status bar says so (nothing follows the viewer on the page).
     assert payload["unsaved"] == (
         "Features changed here: download GenBank to keep them"
@@ -177,7 +177,7 @@ def test_a_search_match_keeps_its_strand_when_the_type_changes() -> None:
         "nonce": 4,
     }
     app.run()
-    app.text_input(key="sample_viewer.feature_editor.4.name").input("hisD-R")
+    app.text_input(key="sample_viewer.feature_editor.4.name").input("lacZ-R")
     # A primer would start forward, but the match was on the other strand.
     app.selectbox(key="sample_viewer.feature_editor.4.kind").select("primer_bind").run()
     assert app.get("button_group")[0].value == "reverse"  # type: ignore[union-attr]
@@ -186,7 +186,7 @@ def test_a_search_match_keeps_its_strand_when_the_type_changes() -> None:
     assert not app.exception
     (feature,) = _record(app, "insert.fasta").features
     assert (feature.name, feature.kind, feature.strand, feature.parts) == (
-        "hisD-R",
+        "lacZ-R",
         "primer_bind",
         -1,
         ((5, 25),),
@@ -388,7 +388,7 @@ def test_edited_features_survive_adding_more_files() -> None:
     batch = get_active_parsed_batch(state)
     assert batch is not None
     record = batch.parsed_records["insert.fasta"]
-    added = SequenceFeature("hisD", "CDS", 1, ((5, 371),))
+    added = SequenceFeature("lacZ", "CDS", 1, ((5, 371),))
     update_active_parsed_record(
         state, source_filename="insert.fasta", record=replace(record, features=(added,))
     )

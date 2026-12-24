@@ -165,7 +165,7 @@ def test_features_are_inserted_in_position_order_and_edited_in_place() -> None:
 
 def test_an_edited_feature_keeps_its_qualifiers_and_drops_a_stale_translation() -> None:
     original = SequenceFeature(
-        "hisD",
+        "lacZ",
         "CDS",
         1,
         ((0, 12),),
@@ -174,7 +174,7 @@ def test_an_edited_feature_keeps_its_qualifiers_and_drops_a_stale_translation() 
     )
     renamed = edited_feature(
         original,
-        name="  hisD  gene ",
+        name="  lacZ  gene ",
         kind="CDS",
         strand=1,
         parts=((0, 12),),
@@ -183,13 +183,13 @@ def test_an_edited_feature_keeps_its_qualifiers_and_drops_a_stale_translation() 
         translation_table=11,
         codon_start=1,
     )
-    assert renamed.name == "hisD gene"
+    assert renamed.name == "lacZ gene"
     assert renamed.note is None
     assert renamed.file_translation == "MAK"
     assert renamed.qualifiers == original.qualifiers
     moved = edited_feature(
         original,
-        name="hisD",
+        name="lacZ",
         kind="CDS",
         strand=1,
         parts=((3, 15),),
@@ -306,7 +306,7 @@ def test_an_orf_across_the_origin_of_a_circular_sequence() -> None:
 def test_an_orf_already_annotated_is_recognised() -> None:
     sequence = _FLANK_LEFT + _ORF + _FLANK_RIGHT
     (orf,) = find_orfs(sequence, min_codons=100)
-    cds = SequenceFeature("hisD", "CDS", 1, orf.parts, translation_table=4)
+    cds = SequenceFeature("lacZ", "CDS", 1, orf.parts, translation_table=4)
     assert matching_feature((cds,), orf) is cds
     assert matching_feature((replace(cds, strand=-1),), orf) is None
     assert record_translation_table(_record(sequence, cds)) == 4
@@ -346,12 +346,12 @@ def _annotated_record(**changes: Any) -> SequenceRecord:
     sequence = _FLANK_LEFT + _ORF + _FLANK_RIGHT
     return _record(
         sequence,
-        SequenceFeature("hisD-F", "primer_bind", 1, ((10, 30),), colour="#f59e0b"),
+        SequenceFeature("lacZ-F", "primer_bind", 1, ((10, 30),), colour="#f59e0b"),
         SequenceFeature(
-            "hisD", "CDS", 1, ((60, 60 + len(_ORF)),), translation_table=11
+            "lacZ", "CDS", 1, ((60, 60 + len(_ORF)),), translation_table=11
         ),
         SequenceFeature(
-            "site", "variation", 0, ((100, 108),), note="hisD3052: -1 in CGCGCGCG"
+            "site", "variation", 0, ((100, 108),), note="frameshift: -1 in CGCGCGCG"
         ),
         SequenceFeature(
             "split",
@@ -372,7 +372,7 @@ def test_genbank_writes_directions_colours_notes_and_qualifiers() -> None:
     assert "     primer_bind     11..30\n" in text
     assert '/ApEinfo_fwdcolor="#f59e0b"' in text
     assert "/transl_table=11" in text
-    assert '/note="hisD3052: -1 in CGCGCGCG"' in text
+    assert '/note="frameshift: -1 in CGCGCGCG"' in text
     assert '/note="no direction"' in text
     assert "complement(join(421..440,451..470))" in text
     assert "/pseudo\n" in text
@@ -423,7 +423,7 @@ def test_a_renamed_feature_keeps_its_file_qualifiers_and_ape_label() -> None:
 
 
 def test_genbank_file_names() -> None:
-    assert genbank_file_name("hisD_region.fasta") == "hisD_region.gb"
+    assert genbank_file_name("lacZ_region.fasta") == "lacZ_region.gb"
     assert genbank_file_name("plasmids.gb › pUC19") == "plasmids_pUC19.gb"
     assert genbank_file_name("odd name") == "odd_name.gb"
 

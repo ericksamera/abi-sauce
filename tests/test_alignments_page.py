@@ -72,8 +72,8 @@ def test_new_alignment_places_reads_on_every_reference_they_fit() -> None:
         )
 
     records = {
-        "F4_EM8_20211013_192006.ab1": _read("EM8", gene_a[50:450]),
-        "H4_EM10_20211013_192008.ab1": _read("EM10", operon[400:750]),
+        "F4_CL8_20211013_192006.ab1": _read("CL8", gene_a[50:450]),
+        "H4_CL10_20211013_192008.ab1": _read("CL10", operon[400:750]),
         "geneA.fasta": fasta("geneA", gene_a),
         "geneB.fasta": fasta("geneB", gene_b),
     }
@@ -102,16 +102,16 @@ def test_new_alignment_places_reads_on_every_reference_they_fit() -> None:
     by_name = {definition.name: definition for definition in definitions.values()}
     assert set(by_name) == {"Run 2021-10-13 · geneA", "Run 2021-10-13 · geneB"}
     gene_a_alignment = by_name["Run 2021-10-13 · geneA"]
-    # EM10's read runs from gene A into the stretch both genes share: it is on both.
+    # CL10's read runs from gene A into the stretch both genes share: it is on both.
     assert gene_a_alignment.source_filenames == (
-        "F4_EM8_20211013_192006.ab1",
-        "H4_EM10_20211013_192008.ab1",
+        "F4_CL8_20211013_192006.ab1",
+        "H4_CL10_20211013_192008.ab1",
     )
     assert gene_a_alignment.engine_kind == "reference_multi"
     assert gene_a_alignment.assembly_config.min_percent_identity == 90.0
     assert gene_a_alignment.assembly_config.min_overlap_length == 50
     gene_b_alignment = by_name["Run 2021-10-13 · geneB"]
-    assert gene_b_alignment.source_filenames == ("H4_EM10_20211013_192008.ab1",)
+    assert gene_b_alignment.source_filenames == ("H4_CL10_20211013_192008.ab1",)
     assert gene_b_alignment.engine_kind == "reference_single"
     # The first is shown, and the dialog opens fresh next time.
     assert (
@@ -163,11 +163,11 @@ def test_alignments_judge_which_differences_are_worth_a_look() -> None:
     changed = list(gene[50:450])
     changed[100] = "ACGT"[("ACGT".index(changed[100]) + 1) % 4]
     records = {
-        # EM8 has one weak (Q12) call that differs from the gene; EM10 doesn't.
-        "F4_EM8_20211013_192006.ab1": _read(
-            "EM8", "".join(changed), low=frozenset({100})
+        # CL8 has one weak (Q12) call that differs from the gene; CL10 doesn't.
+        "F4_CL8_20211013_192006.ab1": _read(
+            "CL8", "".join(changed), low=frozenset({100})
         ),
-        "H4_EM10_20211013_192008.ab1": _read("EM10", gene[60:500]),
+        "H4_CL10_20211013_192008.ab1": _read("CL10", gene[60:500]),
         "gene.fasta": SequenceRecord(
             record_id="gene",
             name="gene",
@@ -228,9 +228,9 @@ def test_without_a_reference_three_reads_or_more_make_a_multiple_alignment(
     amplicon = "".join(rng.choice("ACGT") for _ in range(500))
     changed = amplicon[:250] + ("A" if amplicon[250] != "A" else "C") + amplicon[251:]
     records = {
-        "EM2_F.ab1": _read("EM2", amplicon[10:490]),
-        "EM3_F.ab1": _read("EM3", changed[0:470]),
-        "EM4_F.ab1": _read("EM4", amplicon[20:500]),
+        "CL2_F.ab1": _read("CL2", amplicon[10:490]),
+        "CL3_F.ab1": _read("CL3", changed[0:470]),
+        "CL4_F.ab1": _read("CL4", amplicon[20:500]),
         "junk.ab1": _read("junk", "".join(rng.choice("ACGT") for _ in range(300))),
     }
     batch = parse_uploads(
@@ -274,8 +274,8 @@ def test_without_a_reference_three_reads_or_more_make_a_multiple_alignment(
     ]
     data = json.loads(viewer.proto.json)  # type: ignore[attr-defined]
     assert data["kind"] == "msa" and data["reference"] is None and data["panes"]
-    assert [row["name"] for row in data["rows"]] == ["EM2", "EM3", "EM4"]
-    # EM3's change is the one disagreement; the junk read is in the Reads tab,
+    assert [row["name"] for row in data["rows"]] == ["CL2", "CL3", "CL4"]
+    # CL3's change is the one disagreement; the junk read is in the Reads tab,
     # dimmed, with why it was left out.
     assert [item["start"] for item in data["disagreements"]] == [250]
     (reads,) = data["tables"]
@@ -304,8 +304,8 @@ def test_a_new_alignment_can_make_each_read_its_own_sample(monkeypatch) -> None:
     amplicon = "".join(rng.choice("ACGT") for _ in range(500))
     # One specimen read with two COI primers, and another specimen.
     records = {
-        "HyB-48_LCO.ab1": _read("HyB-48-A-SK_LCO1490", amplicon[10:490]),
-        "HyB-48_HCO.ab1": _read("HyB-48-A-SK_HCO2198", amplicon[0:470]),
+        "SMP-48_LCO.ab1": _read("SMP-48-A-XY_LCO1490", amplicon[10:490]),
+        "SMP-48_HCO.ab1": _read("SMP-48-A-XY_HCO2198", amplicon[0:470]),
         "Ath-02_LCO.ab1": _read("Ath-02-A-BC_LCO1490", amplicon[20:500]),
     }
     batch = parse_uploads(
@@ -323,7 +323,7 @@ def test_a_new_alignment_can_make_each_read_its_own_sample(monkeypatch) -> None:
     app.radio(key="alignments.dialog.new.mode").set_value(False).run()
     plan = " ".join(markdown.value for markdown in app.markdown)
     # The two primers' reads are one sample, as on the Assembly page.
-    assert "3 reads from 2 samples (HyB-48-A-SK, Ath-02-A-BC_LCO1490)" in plan
+    assert "3 reads from 2 samples (SMP-48-A-XY, Ath-02-A-BC_LCO1490)" in plan
     app.radio(key="alignments.dialog.new.group_by_name").set_value(False).run()
     plan = " ".join(markdown.value for markdown in app.markdown)
     assert "3 reads each its own sample" in plan

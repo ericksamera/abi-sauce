@@ -87,7 +87,7 @@ def test_choosing_an_orientation_ends_the_alignments_one_but_keeps_the_way_back(
         OpenReadRequest(source="a.ab1", index=20, strand="reverse_complement"),
         record_orientation="forward",
         alignment_id="aln",
-        alignment_name="hisD",
+        alignment_name="lacZ",
     )
     assert (
         shown_orientation(state, record_name="a.ab1", record_orientation="forward")

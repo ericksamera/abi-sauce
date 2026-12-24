@@ -63,12 +63,19 @@ def render_sequence_viewer(
     panes: bool = False,
     on_orientation: Callable[[], None] | None = None,
     unsaved: str | None = None,
+    tools: Mapping[str, str | None] | None = None,
+    toolbar_into: str | None = None,
 ) -> None:
     """Mount the sequence view for one plain sequence record.
 
     With ``on_edit``, the viewer offers Add feature, Edit and Delete, and
     calls it with the request readable through ``read_edit_request``.
     ``unsaved`` is shown in the status bar (features changed here, say).
+    ``tools`` gives the widget keys of the page's feature buttons (``add``,
+    ``orfs``, ``genbank``, ``undo``) and ``undo_label``: the toolbar's
+    Features menu and Undo click those buttons, which the page can hide.
+    With ``toolbar_into`` (a container's key), the toolbar moves up into that
+    row of the page when it fits there.
     Nothing may follow a viewer with ``panes`` on the page.
     """
     data = {
@@ -80,6 +87,8 @@ def render_sequence_viewer(
         "panes": panes and mode == "viewer",
         "can_orient": on_orientation is not None and mode == "viewer",
         "unsaved": unsaved,
+        "tools": dict(tools) if tools is not None else None,
+        "toolbar_into": toolbar_into if panes and mode == "viewer" else None,
     }
     callbacks: dict[str, Any] = {
         "on_feature_change": on_feature,

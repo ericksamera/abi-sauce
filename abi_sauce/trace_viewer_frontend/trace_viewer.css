@@ -250,20 +250,40 @@
   padding: 2px 8px;
 }
 
+/* The toast sits over the left of the status line, so it covers nothing
+   you are looking at in the trace (and moves nothing). */
 .abi-tv-toast {
   position: absolute;
-  left: 12px;
-  bottom: 34px;
+  top: 3px;
+  bottom: 3px;
+  left: 6px;
   z-index: 2;
   display: flex;
   align-items: center;
-  gap: 12px;
-  padding: 8px 10px 8px 14px;
+  gap: 10px;
+  max-width: calc(100% - 12px);
+  padding: 0 8px 0 10px;
+  overflow: hidden;
   font-size: 13px;
+  white-space: nowrap;
   background: var(--st-secondary-background-color);
   border: 1px solid var(--st-border-color);
-  border-radius: 10px;
-  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.3);
+  border-radius: 6px;
+}
+
+.abi-tv-toasting .abi-tv-flags,
+.abi-tv-toasting .abi-tv-next-flag,
+.abi-tv-toasting .abi-tv-sel {
+  visibility: hidden;
+}
+
+.abi-tv-toast > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.abi-tv-toast[hidden] {
+  display: none;
 }
 
 .abi-tv-toast-undo {
@@ -310,6 +330,7 @@
 }
 
 .abi-tv-status {
+  position: relative;
   margin-top: 8px;
   padding: 7px 12px;
   border: 1px solid var(--st-border-color);
@@ -840,6 +861,8 @@
 .abi-tv-details {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+  /* The file name's own row leaves no gap after the read's name. */
+  grid-auto-flow: row dense;
   gap: 12px 24px;
   margin: 4px 0;
 }
@@ -849,6 +872,10 @@
   flex-direction: column;
   gap: 2px;
   min-width: 0;
+}
+
+.abi-tv-details .abi-tv-details-wide {
+  grid-column: 1 / -1;
 }
 
 .abi-tv-details dt {
@@ -992,4 +1019,168 @@
 .abi-tv-switch:focus-visible {
   outline: 2px solid var(--st-primary-color);
   outline-offset: 2px;
+}
+
+/* ---- Export view (figure_export.js), shared with the alignment viewer ---- */
+
+.abi-fx {
+  position: fixed;
+  inset: 0;
+  z-index: 1000100;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  box-sizing: border-box;
+  background: rgba(0, 0, 0, 0.45);
+  color: var(--st-text-color);
+  font-size: 14px;
+}
+
+.abi-fx-dialog {
+  display: flex;
+  flex-direction: column;
+  width: min(1200px, 100%);
+  height: min(780px, 100%);
+  overflow: hidden;
+  border: 1px solid var(--st-border-color);
+  border-radius: 12px;
+  background: var(--st-background-color, #ffffff);
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.35);
+}
+
+.abi-fx-head {
+  display: flex;
+  align-items: center;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--st-border-color);
+}
+
+.abi-fx-title {
+  flex: 1;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.abi-fx-body {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+}
+
+.abi-fx-options {
+  flex: none;
+  width: 260px;
+  overflow-y: auto;
+  padding: 4px 14px 14px;
+  border-right: 1px solid var(--st-border-color);
+}
+
+.abi-fx-group {
+  margin: 10px 0 0;
+  padding: 0;
+  border: 0;
+}
+
+.abi-fx-group legend {
+  margin-bottom: 3px;
+  padding: 0;
+  font-size: 12px;
+  font-weight: 600;
+  opacity: 0.7;
+}
+
+.abi-fx-choice {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  padding: 2px 0;
+  line-height: 1.35;
+  cursor: pointer;
+}
+
+.abi-fx-choice input {
+  flex: none;
+  margin: 0;
+  accent-color: var(--st-primary-color);
+}
+
+.abi-fx-note {
+  margin-left: 3px;
+  font-size: 12px;
+  opacity: 0.6;
+}
+
+.abi-fx-range {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 4px 0 0 21px;
+  font-size: 13px;
+}
+
+.abi-fx-range input {
+  width: 76px;
+  padding: 2px 6px;
+  border: 1px solid var(--st-border-color);
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+}
+
+.abi-fx-unit {
+  font-size: 12px;
+  opacity: 0.6;
+}
+
+.abi-fx-side {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.abi-fx-preview {
+  flex: 1;
+  min-height: 160px;
+  overflow: auto;
+  padding: 14px;
+  background: color-mix(in srgb, var(--st-text-color) 6%, transparent);
+}
+
+.abi-fx-canvas {
+  display: block;
+  box-shadow: 0 0 0 1px var(--st-border-color);
+}
+
+.abi-fx-error {
+  margin: 12px 4px;
+  opacity: 0.8;
+}
+
+.abi-fx-foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 14px;
+  border-top: 1px solid var(--st-border-color);
+  font-size: 13px;
+}
+
+.abi-fx-file {
+  overflow-wrap: anywhere;
+  opacity: 0.75;
+}
+
+.abi-fx-status {
+  font-size: 12px;
+  opacity: 0.85;
+}
+
+.abi-fx-download:not(:disabled) {
+  border-color: var(--st-primary-color);
+  background: var(--st-primary-color);
+  color: #ffffff;
 }

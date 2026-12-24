@@ -386,7 +386,7 @@ def _is_cut_off_file_name(locus_name: str, file_stem: str) -> bool:
     """Whether a LOCUS name is just the start of the file's own, longer name.
 
     ApE keeps at most 16 characters of the name in the LOCUS line, so files such
-    as "hisD gene.ape" and "hisG gene.ape" from one project can share one LOCUS
+    as "lacZ gene.ape" and "lacY gene.ape" from one project can share one LOCUS
     name. The file name tells them apart.
     """
     stem = re.sub(r"\s+", "_", file_stem.strip())

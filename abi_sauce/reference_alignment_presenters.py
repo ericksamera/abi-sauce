@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from abi_sauce.number_text import percent_text
 from abi_sauce.reference_alignment_types import AlignmentResult
 
 
@@ -95,7 +96,7 @@ def covered_span_summary(result: AlignmentResult) -> str:
         [
             strand,
             f"reference {span_start:,}–{span_end:,}{across}",
-            f"{100 * matches / overlap:.1f}% identity over {overlap:,} bp",
+            f"{percent_text(100 * matches / overlap)} identity over {overlap:,} bp",
             _plural(overlap - matches, "mismatch", "mismatches"),
             _plural(insertions, "insertion"),
             _plural(deletions, "deletion"),

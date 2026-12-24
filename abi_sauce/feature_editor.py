@@ -207,6 +207,26 @@ def undo_feature_change(record_name: str) -> None:
 
 # ---- toolbar ------------------------------------------------------------------------
 
+UNDO_BUTTON_KEY: Final[str] = "sample_viewer.feature_undo_button"
+ADD_BUTTON_KEY: Final[str] = "sample_viewer.add_feature_button"
+ORFS_BUTTON_KEY: Final[str] = "sample_viewer.find_orfs_button"
+GENBANK_BUTTON_KEY: Final[str] = "sample_viewer.genbank_download"
+
+
+def feature_tools_for_viewer(
+    record_name: str, record: SequenceRecord
+) -> dict[str, str | None]:
+    """The keys of the buttons from ``render_feature_tools``, and the undo
+    label, for the viewer's Features menu (which clicks those buttons)."""
+    change = last_feature_change(st.session_state, record, record_name)
+    return {
+        "add": ADD_BUTTON_KEY,
+        "orfs": ORFS_BUTTON_KEY,
+        "genbank": GENBANK_BUTTON_KEY,
+        "undo": UNDO_BUTTON_KEY if change is not None else None,
+        "undo_label": f"Undo: {change.label}" if change is not None else None,
+    }
+
 
 def render_feature_tools(record_name: str, record: SequenceRecord) -> None:
     """Undo, Add feature, Find ORFs and Download GenBank, in a row.
@@ -218,7 +238,7 @@ def render_feature_tools(record_name: str, record: SequenceRecord) -> None:
     if change is not None:
         st.button(
             "Undo",
-            key="sample_viewer.feature_undo_button",
+            key=UNDO_BUTTON_KEY,
             icon=":material/undo:",
             help=f"Undo: {change.label}",
             on_click=undo_feature_change,
@@ -226,7 +246,7 @@ def render_feature_tools(record_name: str, record: SequenceRecord) -> None:
         )
     st.button(
         "Add feature",
-        key="sample_viewer.add_feature_button",
+        key=ADD_BUTTON_KEY,
         icon=":material/add:",
         help=(
             "Select bases in the sequence and use Add feature there to fill in "
@@ -236,7 +256,7 @@ def render_feature_tools(record_name: str, record: SequenceRecord) -> None:
     )
     if st.button(
         "Find ORFs",
-        key="sample_viewer.find_orfs_button",
+        key=ORFS_BUTTON_KEY,
         icon=":material/search:",
     ):
         _orfs_dialog(record_name)
@@ -247,7 +267,7 @@ def render_feature_tools(record_name: str, record: SequenceRecord) -> None:
         data=partial(to_genbank, record),
         file_name=genbank_file_name(record_name),
         mime="text/plain",
-        key="sample_viewer.genbank_download",
+        key=GENBANK_BUTTON_KEY,
         icon=":material/download:",
         help=(
             "Download this sequence and its features as GenBank, for ApE, "
@@ -437,7 +457,7 @@ def _feature_editor_body(
             "Name",
             value=start_name,
             key=keys["name"],
-            placeholder="For example hisD, hisD-F or the hisD3052 site",
+            placeholder="For example lacZ, lacZ-F or a site's name",
         )
     with colour_col:
         colour = st.color_picker(
@@ -540,7 +560,7 @@ def _feature_editor_body(
         value=start_note,
         key=keys["note"],
         placeholder=(
-            "The allele it marks, such as hisD3052: -1 in CGCGCGCG"
+            "The allele it marks, such as a frameshift: -1 in CGCGCGCG"
             if kind == "variation"
             else "Shown with the feature and written to GenBank as /note"
         ),
@@ -776,6 +796,7 @@ __all__ = [
     "open_feature_editor",
     "render_feature_editor",
     "render_feature_tools",
+    "feature_tools_for_viewer",
     "take_feature_editor_request",
     "undo_feature_change",
 ]

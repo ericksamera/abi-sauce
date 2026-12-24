@@ -68,6 +68,7 @@ from abi_sauce.msa_presenters import (
     msa_summary_help,
     uses_mafft,
 )
+from abi_sauce.number_text import percent_text
 from abi_sauce.read_navigation import (
     clear_alignment_focus,
     read_alignment_focus,
@@ -95,7 +96,7 @@ from abi_sauce.reference_library_state import (
     list_stored_references,
     store_reference,
 )
-from abi_sauce.reference_screen import fitting, screen_reads
+from abi_sauce.reference_screen import close_fits, fitting, screen_reads
 from abi_sauce.services.alignment_compute import ComputedAlignment
 from abi_sauce.services.batch_trim import PreparedBatch
 from abi_sauce.streamlit_cache import (
@@ -106,6 +107,7 @@ from abi_sauce.streamlit_cache import (
     compute_saved_alignment_for_definition,
     prepare_batch_for_trim_state,
 )
+from abi_sauce.tab_titles import set_tab_title
 from abi_sauce.trim_choice_ui import (
     apply_trim_choice,
     current_trim_choice,
@@ -135,6 +137,11 @@ _SELECTED_EVENT_WIDGET_KEY = "alignments.selected_event_widget"
 _NEW_PREFIX = "alignments.dialog.new."
 _NEW_SUGGESTION_KEY = "alignments.new_alignment.name_suggestion"
 _NEW_PENDING_PICK_KEY = "alignments.new_alignment.pending_reference"
+# The alignments one Create made, settled on the next run (_settle_created).
+_NEW_CREATED_KEY = "alignments.new_alignment.created"
+# The batch the New alignment dialog last opened by itself for (cleared with
+# the rest of the alignment state, as alignment_state does).
+_AUTO_PROMPTED_SIGNATURE_KEY = "abi_sauce.alignments.auto_prompted_signature"
 
 _EDIT_NAME_WIDGET_KEY_PREFIX = "alignments.dialog.edit.name"
 _EDIT_READS_WIDGET_KEY_PREFIX = "alignments.dialog.edit.reads"
@@ -806,7 +813,7 @@ def _render_pairwise_result(
     result = computed_assembly.result
     summary_parts = [
         f"overlap {result.overlap_length:,} bp",
-        f"{result.percent_identity:.1f}% identity",
+        f"{percent_text(result.percent_identity)} identity",
         _plural(result.conflict_count, "conflict column"),
         f"second read {result.chosen_right_orientation.replace('_', '-')}",
     ]
@@ -1129,7 +1136,7 @@ def _render_reference_single_result(
         with metric_col_2:
             st.metric("Score", f"{alignment_result.score:.1f}")
         with metric_col_3:
-            st.metric("Identity", f"{alignment_result.percent_identity:.1f}%")
+            st.metric("Identity", percent_text(alignment_result.percent_identity))
         with metric_col_4:
             st.metric("Mismatches", alignment_result.mismatch_count)
         with metric_col_5:
@@ -1403,6 +1410,64 @@ def _msa_aligner_caption() -> str:
     return f"MAFFT isn't installed, so {built_in} {MAFFT_INSTALL_HINT}"
 
 
+def _placed_reads(computed: ComputedAlignment) -> int:
+    """How many reads an alignment placed (a lone read on a reference is shown)."""
+    if computed.reference_multi_alignment is not None:
+        return computed.reference_multi_alignment.result.included_member_count
+    return len(computed.definition.source_filenames) if computed.is_ready else 0
+
+
+def _settle_created(
+    prepared_batch: PreparedBatch,
+    definitions_by_id: dict[str, AlignmentDefinition],
+) -> bool:
+    """After a Create that made several alignments, one per reference.
+
+    Opens the one that placed the most reads, and drops those that placed
+    none, as long as another placed some. True when anything changed.
+    """
+    created_ids = st.session_state.pop(_NEW_CREATED_KEY, None)
+    if not isinstance(created_ids, list):
+        return False
+    created = [
+        definitions_by_id[key] for key in created_ids if key in definitions_by_id
+    ]
+    if len(created) < 2:
+        return False
+    with st.spinner("Placing the reads on each reference…"):
+        placed = {
+            definition.alignment_id: _placed_reads(
+                compute_saved_alignment_for_definition(prepared_batch, definition)
+            )
+            for definition in created
+        }
+    # The first made wins a tie: the order the dialog listed them in.
+    best = max(created, key=lambda definition: placed[definition.alignment_id])
+    if not placed[best.alignment_id]:
+        return False
+    empty = [
+        definition for definition in created if not placed[definition.alignment_id]
+    ]
+    for definition in empty:
+        delete_alignment_definition(
+            st.session_state, alignment_id=definition.alignment_id
+        )
+    set_selected_alignment_id(st.session_state, best.alignment_id)
+    if empty:
+        names = [definition.reference_name or definition.name for definition in empty]
+        listed = (
+            names[0] if len(names) == 1 else ", ".join(names[:-1]) + " or " + names[-1]
+        )
+        kept = (
+            "that alignment wasn't" if len(empty) == 1 else "those alignments weren't"
+        )
+        st.toast(
+            f"No read was placed on {listed}, so {kept} kept.",
+            icon=":material/info:",
+        )
+    return True
+
+
 def _clear_new_dialog_state() -> None:
     for key in [key for key in st.session_state if str(key).startswith(_NEW_PREFIX)]:
         del st.session_state[key]
@@ -1474,7 +1539,7 @@ def _grouping_choice(key: str, *, value: bool) -> bool:
                 "A sample's reads are read together in Alleles by sample, Protein "
                 "by sample and the Samples tree. The sample name is the ABI "
                 "sample name, less a primer label when that pairs reads: "
-                "HyB-48-A-SK_LCO1490 and HyB-48-A-SK_HCO2198 are HyB-48-A-SK. "
+                "Sample-48_M13F and Sample-48_M13R are Sample-48. "
                 "If reads are grouped that shouldn't be, make each read its own "
                 "sample; the Samples tab can switch this later too."
             ),
@@ -1609,10 +1674,12 @@ def _create_alignment_dialog(
         pending = st.session_state.pop(_NEW_PENDING_PICK_KEY, None)
         picks_key = f"{_NEW_PREFIX}references"
         if picks_key not in st.session_state:
+            # Ticked to start with: the references some read fits about as well
+            # as its best, not every one it shares a few words with.
             fitted = {
                 key
                 for name in selected_reads
-                for key in fitting(percents.get(name, {}))
+                for key in close_fits(percents.get(name, {}))
             }
             st.session_state[picks_key] = [
                 reference.key for reference in references if reference.key in fitted
@@ -1820,6 +1887,10 @@ def _create_alignment_dialog(
             for planned in plan.alignments
         ]
         set_selected_alignment_id(st.session_state, created[0].alignment_id)
+        if len(created) > 1:
+            st.session_state[_NEW_CREATED_KEY] = [
+                definition.alignment_id for definition in created
+            ]
         _clear_new_dialog_state()
         st.rerun()
 
@@ -2140,8 +2211,21 @@ prepared_batch = prepare_batch_for_trim_state(
     parsed_batch,
     get_batch_trim_state(st.session_state),
 )
+if _settle_created(prepared_batch, alignment_definitions_by_id):
+    alignment_state = sync_alignment_session_state(
+        st.session_state,
+        batch_signature=parsed_batch.signature,
+        parsed_record_names=record_names,
+    )
+    alignment_definitions_by_id = alignment_state.alignments_by_id
 
 if not alignment_definitions_by_id:
+    # The first visit with these files opens New alignment, as Assembly does.
+    if st.session_state.get(_AUTO_PROMPTED_SIGNATURE_KEY) != parsed_batch.signature:
+        st.session_state[_AUTO_PROMPTED_SIGNATURE_KEY] = parsed_batch.signature
+        _create_alignment_dialog(
+            record_names=record_names, prepared_batch=prepared_batch
+        )
     st.info(
         "No alignments yet. Pick reads and the references to place them on, or "
         "reads to align with each other without a reference."
@@ -2201,6 +2285,7 @@ with alignment_header:
 set_selected_alignment_id(st.session_state, selected_alignment_id)
 
 selected_definition = alignment_definitions_by_id[selected_alignment_id]
+set_tab_title("Alignments", selected_definition.name)
 
 with alignment_header:
     new_clicked = st.button("New", icon=":material/add:")
