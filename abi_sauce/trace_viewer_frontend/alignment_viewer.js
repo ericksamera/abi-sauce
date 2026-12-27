@@ -30,6 +30,7 @@ const ROW = Object.freeze({
   consensus: 20,
   identity: 6,
   trace: 44,
+  heading: 24,
   bases: 18,
   gap: 8,
   pad: 8,
@@ -54,6 +55,8 @@ const MIN_FILL_HEIGHT = 560;
 const MIN_MAIN_HEIGHT = 200;
 const MIN_BOTTOM_HEIGHT = 96;
 const DEFAULT_BOTTOM_SHARE = 0.32;
+// How tall a trace gets when there is room to spare.
+const MAX_TRACE_HEIGHT = 240;
 const BOTTOM_TABS = ["proteins", "disagreements", "alleles", "tree"];
 // The ⋯ at the end of a read's name, which opens its menu: this wide.
 const MENU_DOTS = 22;
@@ -580,6 +583,10 @@ class AlignmentViewer {
     this.hoverRow = null;
     this.selectedRow = null;
     this.hoverSample = null;
+    // The disagreement the reads are ordered by (see rowOrder).
+    this.orderItem = null;
+    // The bottom pane opened or closed for this alignment only, or null.
+    this.paneOverride = null;
     // Samples pointed at in the Samples tab (a tip may be several).
     this.hoverSamples = null;
 
@@ -624,6 +631,10 @@ class AlignmentViewer {
       selected: this.selected,
       current: this.current,
       signature: this.signature,
+      ordered: this.orderItem
+        ? (this.positions[this.orderItem.start] ??
+          this.neighbourPosition(this.orderItem.start, -1))
+        : null,
       // Positions survive a recompute (a trim, say) that moves the columns.
       centrePosition:
         this.positions[centre] ?? this.neighbourPosition(centre, -1),
@@ -744,9 +755,18 @@ class AlignmentViewer {
   // The bottom pane's height; the main pane takes the rest. When every read
   // fits with room to spare, the main pane stops at the last read and the
   // bottom pane gets what's left.
+  bottomIsOpen() {
+    return this.paneOverride ?? prefs.bottomOpen;
+  }
+
+  setBottomOpen(open) {
+    if (this.paneOverride !== null) this.paneOverride = open;
+    else prefs.bottomOpen = open;
+  }
+
   layoutPanes() {
     if (!this.panes || !this.data) return;
-    const open = prefs.bottomOpen;
+    const open = this.bottomIsOpen();
     this.root.classList.toggle("abi-tv-closed", !open);
     this.collapseBtn.textContent = open ? "▾" : "▴";
     this.collapseBtn.setAttribute("aria-expanded", String(open));
@@ -793,9 +813,8 @@ class AlignmentViewer {
   // The canvas: as tall as its rows, or (panes) as tall as the main pane,
   // held in view while a spacer under it gives the pane its scroll height.
   sizeCanvas() {
-    const content = this.contentHeight();
     if (!this.panes) {
-      this.canvas.style.height = `${content}px`;
+      this.canvas.style.height = `${this.contentHeight()}px`;
       return;
     }
     const view = this.mainEl.clientHeight;
@@ -803,7 +822,7 @@ class AlignmentViewer {
       this.viewHeight = view;
       this.canvas.style.height = `${view}px`;
     }
-    const extra = Math.max(0, content - view);
+    const extra = Math.max(0, this.contentHeight() - view);
     this.spacerEl.style.height = `${extra}px`;
     if (this.mainEl.scrollTop > extra) this.mainEl.scrollTop = extra;
     this.scrollY = Math.min(this.mainEl.scrollTop, extra);
@@ -933,7 +952,7 @@ class AlignmentViewer {
   showTab(tab) {
     this.tabOverride = null;
     prefs.bottomTab = tab;
-    prefs.bottomOpen = true;
+    this.setBottomOpen(true);
     savePrefs();
     this.applyTab();
     this.layoutPanes();
@@ -941,7 +960,7 @@ class AlignmentViewer {
   }
 
   toggleBottom() {
-    prefs.bottomOpen = !prefs.bottomOpen;
+    this.setBottomOpen(!this.bottomIsOpen());
     savePrefs();
     this.layoutPanes();
     this.requestDraw();
@@ -997,8 +1016,13 @@ class AlignmentViewer {
     const nameCounts = new Map();
     for (const row of this.rows)
       nameCounts.set(row.name, (nameCounts.get(row.name) || 0) + 1);
-    for (const row of this.rows)
-      row.label = nameCounts.get(row.name) > 1 ? row.source : row.name;
+    // The page's short names, "Sample-12 · 27-F", where it gives them.
+    const shortNames = data.read_names || {};
+    for (const row of this.rows) {
+      row.shortName = shortNames[row.source] || null;
+      row.label =
+        row.shortName || (nameCounts.get(row.name) > 1 ? row.source : row.name);
+    }
     this.reference = data.reference ? data.reference.bases : null;
     this.positions = this.computePositions();
     this.features = (data.features || []).map((feature) => ({
@@ -1069,6 +1093,16 @@ class AlignmentViewer {
     );
     if (this.treeId !== data.id) {
       this.treeId = data.id;
+      // An assembly whose reads agree has nothing to list: its table starts
+      // closed, and the traces get the room.
+      this.paneOverride =
+        !this.reference &&
+        !data.row_noun &&
+        !data.open_tab &&
+        this.rows.length === 2 &&
+        !this.allDisagreements.length
+          ? false
+          : null;
       this.treePick = null;
       this.tabOverride = data.open_tab || null;
     } else if (this.treePick) {
@@ -1128,6 +1162,15 @@ class AlignmentViewer {
       this.selected = null;
       this.offset = data.covered ? data.covered[0] : 0;
     }
+    // The reads keep the order they had, by where its disagreement is.
+    this.orderItem = saved
+      ? (this.allDisagreements.find(
+          (entry) =>
+            saved.ordered != null &&
+            (this.positions[entry.start] ??
+              this.neighbourPosition(entry.start, -1)) === saved.ordered,
+        ) ?? null)
+      : (this.disagreements[this.current] ?? null);
     const pickedSource = saved?.selectedSource ?? null;
     const picked =
       pickedSource === null
@@ -1339,8 +1382,78 @@ class AlignmentViewer {
     this.requestDraw();
   }
 
-  layout() {
-    const tops = {};
+  // The reads as they are drawn: in their own order, or, while stepping
+  // through disagreements, the ones that differ there first. With few reads,
+  // or when all or none of the shown ones differ, nothing moves.
+  rowOrder() {
+    const natural = this.rows.map((_row, index) => index);
+    const item = this.orderItem;
+    if (!item || prefs.zoom === "whole") return { order: natural, first: 0 };
+    const differs = new Set(item.rows);
+    const shown = natural.filter((index) => this.isShown(index));
+    const first = shown.filter((index) => differs.has(index));
+    if (shown.length < 3 || !first.length || first.length === shown.length)
+      return { order: natural, first: 0 };
+    return {
+      order: [
+        ...first,
+        ...natural.filter(
+          (index) => !(this.isShown(index) && differs.has(index)),
+        ),
+      ],
+      first: first.length,
+    };
+  }
+
+  // Put the reads that differ at the disagreement stepped to first.
+  orderFor(item) {
+    if (this.orderItem === item) return;
+    const before = this.rowOrder().order.join();
+    this.orderItem = item;
+    if (!this.panes || this.rowOrder().order.join() === before) return;
+    this.mainEl.scrollTop = 0;
+    this.scrollY = 0;
+  }
+
+  // A read's difference where the reads are ordered by it: "T missing at 650".
+  differenceText(row) {
+    const { start, end } = this.orderItem;
+    const against = (this.reference || this.data.consensus)
+      .slice(start, end + 1)
+      .replaceAll("-", "")
+      .trim();
+    const bases = row.bases
+      .slice(start, end + 1)
+      .replaceAll("-", "")
+      .trim();
+    const change = !bases
+      ? `${against} missing`
+      : !against
+        ? `${bases} added`
+        : `${against} → ${bases}`;
+    const where = this.positionText(start, end).replace("consensus ", "");
+    return where.startsWith("between")
+      ? `${change} ${where}`
+      : `${change} at ${where}`;
+  }
+
+  // The traces' height: taller when the bottom pane is closed and the reads
+  // leave room to spare.
+  traceHeight() {
+    if (!this.panes || !this.viewHeight || this.bottomIsOpen())
+      return ROW.trace;
+    const shown = this.shownCount();
+    if (!shown) return ROW.trace;
+    const spare = this.viewHeight - this.layout(ROW.trace).content;
+    return clamp(
+      Math.floor(ROW.trace + spare / shown),
+      ROW.trace,
+      MAX_TRACE_HEIGHT,
+    );
+  }
+
+  layout(trace = this.traceHeight()) {
+    const tops = { trace };
     let y = ROW.pad;
     tops.ruler = y;
     y += ROW.ruler;
@@ -1366,16 +1479,27 @@ class AlignmentViewer {
     // drawn: scrollY higher up than in the whole canvas.
     tops.rowsTop = y;
     const shift = this.panes ? this.scrollY : 0;
-    tops.rows = this.rows.map((_row, index) => {
-      const top = y - shift;
-      if (this.hiddenRows.has(index)) return top;
-      y +=
-        ROW.gap +
-        tops.strip +
-        (this.showTraceFor() ? ROW.trace : 0) +
-        ROW.bases;
-      return top;
+    const { order, first } = this.rowOrder();
+    tops.order = order;
+    // By read, wherever it is drawn: its top, and where the next thing starts.
+    tops.rows = [];
+    tops.ends = [];
+    // The headings over the reads that differ and over the rest.
+    tops.headings = [];
+    const heading = (kind, count) => {
+      tops.headings.push({ kind, count, top: y - shift });
+      y += ROW.heading;
+    };
+    order.forEach((index, place) => {
+      if (first && place === 0) heading("differ", first);
+      if (first && place === first) heading("match", this.shownCount() - first);
+      tops.rows[index] = y - shift;
+      if (!this.hiddenRows.has(index))
+        y +=
+          ROW.gap + tops.strip + (this.showTraceFor() ? trace : 0) + ROW.bases;
+      tops.ends[index] = y - shift;
     });
+    tops.last = order.findLast((index) => this.isShown(index));
     tops.end = y - shift;
     tops.content = y + ROW.pad;
     tops.height =
@@ -1427,6 +1551,10 @@ class AlignmentViewer {
       if (!this.hiddenRows.has(index)) y += WHOLE.read;
       return top;
     });
+    tops.ends = tops.rows.map((top, index) =>
+      this.hiddenRows.has(index) ? top : top + WHOLE.read,
+    );
+    tops.last = tops.rows.findLastIndex((_top, index) => this.isShown(index));
     tops.end = y - shift;
     tops.content = y + WHOLE.pad;
     tops.height =
@@ -1642,15 +1770,17 @@ class AlignmentViewer {
             );
         top += tops.strip;
       }
-      if (traceOn) this.drawTrace(ctx, row, top, first, last);
+      if (traceOn) this.drawTrace(ctx, row, top, first, last, tops.trace);
       this.drawBases(
         ctx,
         row,
-        top + (traceOn ? ROW.trace : 0),
+        top + (traceOn ? tops.trace : 0),
         first,
         last,
         codeSize,
       );
+      if (gutter)
+        this.drawOutOfView(ctx, row, tops.rows[index], tops.ends[index], width);
     });
     ctx.restore();
     this.drawTrimmedEnds(ctx, tops.consensus, tops.height, first, last);
@@ -1658,7 +1788,62 @@ class AlignmentViewer {
     ctx.restore();
 
     if (gutter) this.drawGutter(ctx, tops);
+    this.drawHeadings(ctx, tops, width);
     this.drawRowsEdge(ctx, tops, width);
+  }
+
+  // A read with no base in view: which way it is, and where it starts or ends.
+  drawOutOfView(ctx, row, top, bottom, width) {
+    if (!this.panes || !row.span) return;
+    const [first, last] = row.span;
+    const right = this.x(first) > width;
+    const left = this.x(last + 1) < GUTTER;
+    if (!right && !left) return;
+    const p = this.palette;
+    const at = this.positionText(
+      right ? first : last,
+      right ? first : last,
+    ).replace("consensus ", "");
+    ctx.font = `12px ${p.font}`;
+    ctx.fillStyle = p.muted;
+    ctx.textBaseline = "middle";
+    ctx.textAlign = right ? "right" : "left";
+    ctx.fillText(
+      right ? `Starts at ${at} →` : `← Ends at ${at}`,
+      right ? width - 12 : GUTTER + 12,
+      (top + bottom + ROW.gap) / 2,
+    );
+  }
+
+  // "Differs at 650 · 1 read" and "No difference there · 9 reads", over their reads.
+  drawHeadings(ctx, tops, width) {
+    if (!tops.headings.length) return;
+    const p = this.palette;
+    const { start, end } = this.orderItem;
+    const where = this.positionText(start, end).replace("consensus ", "");
+    this.clipRows(ctx, tops, 0, width, () => {
+      ctx.textAlign = "left";
+      ctx.textBaseline = "middle";
+      for (const { kind, count, top } of tops.headings) {
+        ctx.fillStyle = p.background;
+        ctx.fillRect(0, top, width, ROW.heading);
+        ctx.fillStyle = p.hoverBand;
+        ctx.fillRect(0, top, width, ROW.heading);
+        ctx.font = `600 12px ${p.font}`;
+        ctx.fillStyle = p.text;
+        const title =
+          kind === "differ"
+            ? where.startsWith("between")
+              ? `Differs ${where}`
+              : `Differs at ${where}`
+            : "No difference there";
+        ctx.fillText(
+          `${title} · ${fmt(count)} ${this.rowNoun(count)}`,
+          12,
+          top + ROW.heading / 2,
+        );
+      }
+    });
   }
 
   // ---- panes: reads under the fixed rows --------------------------------------
@@ -1799,7 +1984,7 @@ class AlignmentViewer {
       tops.rows[index] +
       ROW.gap +
       tops.strip +
-      (this.showTraceFor() ? ROW.trace : 0);
+      (this.showTraceFor() ? tops.trace : 0);
     const cw = this.colWidth();
     ctx.strokeStyle = this.palette.accent;
     ctx.lineWidth = 2;
@@ -1832,6 +2017,12 @@ class AlignmentViewer {
     // A read's name is a button: it picks the read (its ⋯ opens the menu).
     this.canvas.style.cursor =
       row !== null && clientX - box.left < GUTTER ? "pointer" : "";
+    // The whole file name on hover, where the short one is shown.
+    const title =
+      row !== null && clientX - box.left < GUTTER && this.rows[row].shortName
+        ? this.rows[row].source
+        : "";
+    if (this.canvas.title !== title) this.canvas.title = title;
     if (row === this.hoverRow) return;
     this.hoverRow = row;
     this.requestDraw();
@@ -1846,9 +2037,7 @@ class AlignmentViewer {
 
   // Up and down: the previous or next shown read.
   stepRow(direction) {
-    const shown = this.rows
-      .map((_row, index) => index)
-      .filter((index) => this.isShown(index));
+    const shown = this.rowOrder().order.filter((index) => this.isShown(index));
     if (!shown.length) return;
     const at = shown.indexOf(this.selectedRow);
     const next =
@@ -2266,12 +2455,12 @@ class AlignmentViewer {
     ctx.restore();
   }
 
-  drawTrace(ctx, row, top, first, last) {
+  drawTrace(ctx, row, top, first, last, height) {
     const trace = row.traceData;
     if (!trace) return;
     const p = this.palette;
     const cw = this.colWidth();
-    const h = ROW.trace - 4;
+    const h = height - 4;
     const { samples, values } = trace;
     const from = Math.max(first, trace.first);
     const to = Math.min(last, trace.first + trace.count - 1);
@@ -2466,21 +2655,31 @@ class AlignmentViewer {
       );
     label("Consensus", tops.consensus + ROW.consensus / 2);
     const traceOn = this.showTraceFor();
+    const differing = new Set(
+      tops.headings.length ? tops.order.slice(0, tops.headings[0].count) : [],
+    );
     ctx.save();
     this.clipToRows(ctx, tops, 0, GUTTER);
     this.rows.forEach((row, index) => {
       if (this.hiddenRows.has(index) || !this.rowInView(tops, index)) return;
       const top = tops.rows[index] + ROW.gap;
-      const height = tops.strip + (traceOn ? ROW.trace : 0) + ROW.bases;
+      const height = tops.strip + (traceOn ? tops.trace : 0) + ROW.bases;
       const arrow = row.strand === "forward" ? "→" : "←";
       const middle = top + height / 2;
       // The picked read's name in bold; room left for its ⋯.
       const weight = index === this.selectedRow ? "700 " : "";
       const room = GUTTER - 12 - MENU_DOTS - 4;
-      if (traceOn) {
-        label(`${arrow} ${row.name}`, middle - 7, 12, p.text, weight, room);
-        if (row.source !== row.name)
-          label(row.source, middle + 8, 11, p.muted, "", room);
+      // Under the name: the read's difference where the reads are ordered by
+      // one, or the file name where there's no short name for both.
+      const under = differing.has(index)
+        ? this.differenceText(row)
+        : !row.shortName && row.source !== row.name
+          ? row.source
+          : "";
+      if (traceOn && under) {
+        const name = row.shortName || row.name;
+        label(`${arrow} ${name}`, middle - 7, 12, p.text, weight, room);
+        label(under, middle + 8, 11, p.muted, "", room);
       } else {
         label(`${arrow} ${row.label}`, middle, 12, p.text, weight, room);
       }
@@ -2945,9 +3144,10 @@ class AlignmentViewer {
     for (const item of this.skipped)
       for (let column = item.start; column <= item.end; column += 1)
         this.skippedColumns.add(column);
-    this.stepGroup.hidden = !this.canStep;
+    const listed = all.filter((item) => !SKIPPED.has(item.kind)).length;
+    // One count when both would say the same.
+    this.stepGroup.hidden = !this.canStep || listed === all.length;
     if (this.canStep) {
-      const listed = all.filter((item) => !SKIPPED.has(item.kind)).length;
       const [look, every] = this.stepBtns;
       look.textContent = `Worth a look · ${fmt(listed)}`;
       every.textContent = `Everything · ${fmt(all.length)}`;
@@ -3012,12 +3212,10 @@ class AlignmentViewer {
 
   updateCounter() {
     const count = this.disagreements.length;
-    const looking = this.canStep && !prefs.stepAll;
+    const looking = !this.stepGroup.hidden && !prefs.stepAll;
     this.counterEl.textContent = count
       ? this.current >= 0
-        ? looking
-          ? `Worth a look ${this.current + 1} of ${count}`
-          : `Disagreement ${this.current + 1} of ${count}`
+        ? `Disagreement ${this.current + 1} of ${count}`
         : looking
           ? `${count} worth a look`
           : `${count} disagreement${count === 1 ? "" : "s"}`
@@ -3068,6 +3266,22 @@ class AlignmentViewer {
     });
   }
 
+  // What to say when there is nothing to step through.
+  agreeText() {
+    if (this.data.row_noun) return "No disagreements";
+    if (this.skipped.length)
+      return this.reference
+        ? "Nothing worth a look: every difference here is a weak call, outvoted, or only N and mixed-base calls."
+        : "Nothing worth a look: every disagreement here is outvoted or only N and mixed-base calls.";
+    if (this.reference)
+      return "The reads agree with the reference everywhere they cover it.";
+    if (this.kept || this.trimmedDisagreements)
+      return "The reads agree everywhere in the kept consensus.";
+    return this.rows.length === 2
+      ? "The two reads agree everywhere they overlap."
+      : "The reads agree everywhere they overlap.";
+  }
+
   updateStatus() {
     const data = this.data;
     this.badgeEl.replaceChildren();
@@ -3104,7 +3318,11 @@ class AlignmentViewer {
           ? this.pickedText(this.selectedRow, null, null)
           : parts.length
             ? parts.join(" · ")
-            : "No disagreements";
+            : this.agreeText();
+      if (!parts.length && !this.skipped.length && this.rows.length > 1)
+        this.badgeEl.appendChild(
+          el("span", "abi-tv-badge abi-tv-badge-ok", "✓"),
+        );
       this.renderAlleles(null, null);
       return;
     }
@@ -3289,21 +3507,7 @@ class AlignmentViewer {
     });
     if (!rows.length) {
       const tr = el("tr");
-      const td = el(
-        "td",
-        "abi-av-empty",
-        this.reference
-          ? "The reads agree with the reference everywhere they cover it."
-          : this.skipped.length
-            ? this.reference
-              ? "Nothing worth a look: every difference here is a weak call, outvoted, or only N and mixed-base calls."
-              : "Nothing worth a look: every disagreement here is outvoted or only N and mixed-base calls."
-            : this.kept || this.trimmedDisagreements
-              ? "The reads agree everywhere in the kept consensus."
-              : this.rows.length === 2
-                ? "The two reads agree everywhere they overlap."
-                : "The reads agree everywhere they overlap.",
-      );
+      const td = el("td", "abi-av-empty", this.agreeText());
       td.colSpan = 7;
       tr.appendChild(td);
       rows.push(tr);
@@ -4346,6 +4550,7 @@ class AlignmentViewer {
       hiddenRows: this.hiddenRows,
       selected: this.selected,
       current: this.current,
+      orderItem: this.orderItem,
       selectedRow: this.selectedRow,
       hoverRow: this.hoverRow,
       hoverSample: this.hoverSample,
@@ -4364,6 +4569,7 @@ class AlignmentViewer {
       this.hiddenRows = state.hiddenRows;
       this.selected = state.selected;
       this.current = -1;
+      this.orderItem = null;
       this.selectedRow = null;
       this.hoverRow = null;
       this.hoverSample = null;
@@ -4382,6 +4588,7 @@ class AlignmentViewer {
       this.hiddenRows = saved.hiddenRows;
       this.selected = saved.selected;
       this.current = saved.current;
+      this.orderItem = saved.orderItem;
       this.selectedRow = saved.selectedRow;
       this.hoverRow = saved.hoverRow;
       this.hoverSample = saved.hoverSample;
@@ -5833,11 +6040,9 @@ class AlignmentViewer {
     return { kind: "column", column };
   }
 
-  // The top of the next shown row after row i, if any.
+  // Where row i ends, when another shown row is drawn under it.
   nextTop(tops, i) {
-    for (let next = i + 1; next < this.rows.length; next += 1)
-      if (this.isShown(next)) return tops.rows[next];
-    return null;
+    return i === tops.last ? null : tops.ends[i];
   }
 
   // Shift+F10, the menu key or the ⋯ button: the menu for the selected column
@@ -5880,7 +6085,7 @@ class AlignmentViewer {
         box.top +
         (rowIndex === undefined
           ? (tops.reference ?? tops.consensus) + ROW.reference
-          : (tops.rows[rowIndex + 1] ?? tops.end + ROW.pad));
+          : (this.nextTop(tops, rowIndex) ?? tops.end + ROW.pad));
     }
     this.openMenu(
       rowIndex === undefined
@@ -5918,6 +6123,7 @@ class AlignmentViewer {
     this.current = ((index % count) + count) % count;
     this.selected = null;
     const item = this.disagreements[this.current];
+    this.orderFor(item);
     if (prefs.zoom === "whole") {
       prefs.zoom = "bases";
       savePrefs();
@@ -6455,7 +6661,7 @@ class AlignmentViewer {
     });
     this.listen(this.dividerEl, "mousedown", (event) => event.preventDefault());
     this.listen(this.dividerEl, "pointerdown", (event) => {
-      if (!prefs.bottomOpen) return;
+      if (!this.bottomIsOpen()) return;
       this.dividerDrag = {
         y: event.clientY,
         height: this.bottomEl.offsetHeight,
@@ -6481,7 +6687,7 @@ class AlignmentViewer {
     this.listen(this.dividerEl, "keydown", (event) => {
       if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
       event.preventDefault();
-      prefs.bottomOpen = true;
+      this.setBottomOpen(true);
       const step = event.key === "ArrowUp" ? 24 : -24;
       prefs.bottom = this.bottomEl.offsetHeight + step;
       this.layoutPanes();

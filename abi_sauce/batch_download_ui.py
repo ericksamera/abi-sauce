@@ -6,8 +6,13 @@ import streamlit as st
 
 from abi_sauce.batch import ExportFormat
 from abi_sauce.exceptions import ExportError
+from abi_sauce.read_list_text import left_out_text
 from abi_sauce.services.batch_export import prepare_batch_download
 from abi_sauce.services.batch_trim import PreparedBatch
+
+
+def _reads(count: int) -> str:
+    return f"{count:,} read{'' if count == 1 else 's'}"
 
 
 def render_batch_download_controls(
@@ -15,34 +20,37 @@ def render_batch_download_controls(
     prepared_batch: PreparedBatch,
     key_prefix: str,
     default_filename_stem: str = "",
-    button_label: str = "Download trimmed batch",
-    compact: bool = False,
+    button_label: str | None = None,
 ) -> None:
-    """Render reusable batch-download controls for the active trimmed batch."""
+    """The controls for downloading the trimmed reads.
+
+    ``button_label`` is "Download 18 reads" when left out.
+    """
     export_format = cast(
         ExportFormat,
         st.selectbox(
             "Format",
             options=["fasta", "fastq"],
+            format_func=str.upper,
             key=f"{key_prefix}.export_format",
         ),
     )
 
     concatenate_batch = st.checkbox(
-        "Concatenate entries into a single file",
+        "All reads in one file",
         value=True,
         key=f"{key_prefix}.concatenate_batch",
     )
     if not concatenate_batch:
-        st.caption("Individual records will be bundled into a ZIP archive.")
+        st.caption("One file per read, in a .zip.")
 
     filename_stem = st.text_input(
-        "Output filename stem",
+        "File name",
         value=default_filename_stem,
         key=f"{key_prefix}.filename_stem",
     )
     exclude_failed_min_length = st.checkbox(
-        "Exclude sequences failing minimum length",
+        "Leave out reads that are too short",
         key=f"{key_prefix}.exclude_failed_min_length",
         value=True,
     )
@@ -59,35 +67,28 @@ def render_batch_download_controls(
         st.warning(str(exc))
         return
 
-    if compact:
-        st.caption(
-            f"{len(download_artifact.eligible_records)} exportable record(s) · "
-            f"{len(download_artifact.ineligible_reasons)} excluded"
+    count = len(download_artifact.eligible_records)
+    left_out = download_artifact.ineligible_reasons
+    reasons_by_name = {
+        filename: (
+            "nothing kept"
+            if not prepared_batch.trim_results[filename].trimmed_length
+            else ", ".join(reasons)
         )
-    else:
-        st.write(
-            {
-                "exportable_records": len(download_artifact.eligible_records),
-                "excluded_records": len(download_artifact.ineligible_reasons),
-            }
-        )
-
-    if export_format == "fastq" and download_artifact.ineligible_reasons:
-        st.info("FASTQ export will include only FASTQ-eligible records.")
-
-    if download_artifact.ineligible_reasons:
-        with st.expander("Excluded from current export"):
-            for filename, reasons in download_artifact.ineligible_reasons:
-                st.warning(f"{filename}: {', '.join(reasons)}")
+        for filename, reasons in left_out
+    }
+    summary = left_out_text(reasons_by_name)
+    st.caption(f"{_reads(count)} · {summary}" if summary else _reads(count))
 
     if not download_artifact.is_downloadable:
-        st.warning("No trimmed records are eligible for this export selection.")
+        st.warning("No read can be exported with these choices.")
         return
 
     @st.fragment
     def _download_fragment() -> None:
         st.download_button(
-            label=button_label,
+            label=button_label or f"Download {_reads(count)}",
+            type="primary",
             data=download_artifact.data,
             file_name=download_artifact.filename,
             mime=download_artifact.mime,

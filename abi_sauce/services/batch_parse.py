@@ -7,6 +7,7 @@ from typing import Protocol
 
 from abi_sauce.exceptions import ParseError
 from abi_sauce.models import SequenceRecord, SequenceUpload
+from abi_sauce.natural_order import natural_name_key
 from abi_sauce.parsers.abi import parse_ab1_upload
 from abi_sauce.parsers.sequence_files import (
     SEQUENCE_FILE_SUFFIXES,
@@ -47,7 +48,9 @@ def normalize_uploaded_files(
             filename=uploaded_file.name,
             content=uploaded_file.getvalue(),
         )
-        for uploaded_file in sorted(uploaded_files, key=lambda file: file.name)
+        for uploaded_file in sorted(
+            uploaded_files, key=lambda file: natural_name_key(file.name)
+        )
     )
 
 

@@ -18,9 +18,18 @@ from abi_sauce.upload_state import (
     get_active_parsed_batch,
 )
 from abi_sauce.viewer_state import clear_viewer_session_state
-from abi_sauce.assembly_state import clear_assembly_session_state
-from abi_sauce.alignment_state import clear_alignment_session_state
-from abi_sauce.reference_library_state import clear_reference_library_state
+from abi_sauce.assembly_state import (
+    clear_assembly_session_state,
+    read_assembly_session_state,
+)
+from abi_sauce.alignment_state import (
+    clear_alignment_session_state,
+    read_alignment_session_state,
+)
+from abi_sauce.reference_library_state import (
+    clear_reference_library_state,
+    list_stored_references,
+)
 from abi_sauce.home_samples import clear_status_marks
 
 _UPLOADER_NONCE_SESSION_KEY = "abi_sauce.uploader_nonce"
@@ -29,16 +38,6 @@ _UPLOADER_KEY_PREFIX = "abi_sauce.active_batch_uploads"
 
 # The 🍎 is the logo's too. Each page names its tab after what it shows.
 st.set_page_config(page_title="ABI Sauce", page_icon="🍎", layout="wide")
-st.markdown(
-    """
-<style>
-section.stMain .block-container {
-    padding-top: 2.5rem;
-    z-index: 1;
-}
-</style>""",
-    unsafe_allow_html=True,
-)
 
 
 def _active_uploader_key() -> str:
@@ -62,29 +61,66 @@ def _clear_active_batch_and_uploader() -> None:
     _bump_uploader_nonce()
 
 
+def _count(count: int, noun: str) -> str:
+    plural = {"assembly": "assemblies"}.get(noun, f"{noun}s")
+    return f"{count:,} {noun if count == 1 else plural}"
+
+
+def _session_contents() -> list[str]:
+    """What clearing the session takes away, one line each."""
+    batch = get_active_parsed_batch(st.session_state)
+    records = () if batch is None else tuple(batch.parsed_records.values())
+    sequences = [record.name for record in records if is_sequence_only(record)]
+    reads = len(records) - len(sequences)
+    # Loaded sequences are in the library too, once Alignments has been open.
+    references = len(sequences) + sum(
+        reference.name not in sequences
+        for reference in list_stored_references(st.session_state)
+    )
+    alignments = len(read_alignment_session_state(st.session_state).alignments_by_id)
+    assemblies = len(read_assembly_session_state(st.session_state).assemblies_by_id)
+    loaded = [
+        _count(number, noun)
+        for number, noun in ((reads, "read"), (references, "reference"))
+        if number
+    ]
+    jobs = [
+        _count(number, noun)
+        for number, noun in ((alignments, "alignment"), (assemblies, "assembly"))
+        if number
+    ]
+    return [
+        *([" and ".join(loaded)] if loaded else []),
+        *([" and ".join(jobs)] if jobs else []),
+        "your trims, edited calls, feature changes and sample marks",
+    ]
+
+
 @st.dialog(
-    "Restart session",
+    "Clear session",
     width="small",
     on_dismiss="rerun",
 )
-def _restart_session_dialog() -> None:
-    st.error(
-        "This will clear the active batch, selected sample, and shared trim/viewer state."
+def _clear_session_dialog() -> None:
+    st.markdown(
+        "This removes everything in this session:\n"
+        + "\n".join(f"- {line}" for line in _session_contents())
     )
+    st.caption("It can't be undone. Your own files aren't touched.")
 
     confirm_col, cancel_col = st.columns(2)
 
     with confirm_col:
         confirm_clicked = st.button(
-            "Confirm restart",
+            "Clear session",
             type="primary",
-            use_container_width=True,
+            width="stretch",
+            key="confirm_clear_session",
         )
 
     with cancel_col:
         cancel_clicked = st.button(
-            "Cancel",
-            use_container_width=True,
+            "Cancel", width="stretch", key="cancel_clear_session"
         )
 
     if cancel_clicked:
@@ -103,19 +139,18 @@ def _activate_uploaded_files(uploaded_files: Sequence[UploadedFileLike]) -> None
 
 
 @st.dialog(
-    "Load trace and sequence files",
+    "Add files",
     width="small",
     on_dismiss="rerun",
 )
 def _upload_batch_dialog() -> None:
     st.caption(
-        "Load ABI traces (.ab1) and reference sequences (FASTA, GenBank or ApE), "
-        "a folder of them or a .zip. Anything else in a folder or .zip is "
-        "skipped and listed. New filenames are appended; reloading the same "
-        "filename replaces that entry."
+        "Traces (.ab1) and sequences (FASTA, GenBank, ApE). Anything else in a "
+        "folder or .zip is skipped and listed. A file with the name of one "
+        "already here replaces it."
     )
     picked_files = st.file_uploader(
-        "Choose trace or sequence files, or a .zip",
+        "Drop files or a .zip",
         type=list(UPLOADER_SUFFIXES),
         accept_multiple_files=True,
         key=_active_uploader_key(),
@@ -206,16 +241,13 @@ def _export_dialog() -> None:
     )
     if sequences:
         st.caption(
-            f"The trimmed reads. The {sequences:,} loaded "
-            f"sequence{'' if sequences == 1 else 's'} (references, plasmids) "
-            "download from the Sequence Viewer."
+            "The trimmed reads. References and plasmids download from the "
+            "Sequence Viewer."
         )
     render_batch_download_controls(
         prepared_batch=prepared_batch,
         key_prefix="abi_sauce.sidebar_download",
         default_filename_stem="abi-sauce-trim",
-        button_label="Export reads",
-        compact=True,
     )
 
 
@@ -267,19 +299,26 @@ st.logo("🍎", size="large")
 # match, and the sides and top with it; 8 px on the left puts the rail's icons
 # under the logo. These are Streamlit's own test ids, not a public API: check
 # this still applies after a Streamlit upgrade.
-st.html(
-    "<style>[data-testid='stMainBlockContainer']"
-    "{padding: 68px 24px 12px 8px}</style>"
-)
+st.html("""
+<style>
+[data-testid='stMainBlockContainer'] {padding: 68px 24px 12px 8px}
+/* The rail: each tool's name under its icon. */
+.st-key-session_rail :is(button, a) {width: 52px; min-height: 46px; padding: 4px 0}
+.st-key-session_rail :is(button, a) > div,
+.st-key-session_rail :is(button, a) > div > span
+  {display: flex; flex-direction: column; align-items: center; gap: 1px}
+.st-key-session_rail p {font-size: 12px}
+</style>
+""")
 
 rail_and_page = st.container(horizontal=True, gap="small")
 with rail_and_page:
-    # The session tools: an icon rail beside every page, with tooltips.
+    # The session tools: a rail of named icons beside every page.
     with st.container(
-        width=44, gap="xsmall", horizontal_alignment="center", key="session_rail"
+        width=52, gap="xsmall", horizontal_alignment="center", key="session_rail"
     ):
         if st.button(
-            "",
+            "Add",
             icon=":material/add:",
             help="Add files",
             type="tertiary",
@@ -290,7 +329,7 @@ with rail_and_page:
         # Assembly page's ⋯ menu.
         if has_loaded_files:
             if st.button(
-                "",
+                "Export",
                 icon=":material/download:",
                 help="Export reads",
                 type="tertiary",
@@ -300,21 +339,21 @@ with rail_and_page:
             blast_url = _build_blast_url()
             if blast_url is not None and len(blast_url) <= 60_000:
                 st.link_button(
-                    "",
+                    "BLAST",
                     blast_url,
                     icon=":material/travel_explore:",
                     help="BLAST the trimmed reads",
                     type="tertiary",
                 )
         if st.button(
-            "",
+            "Clear",
             type="tertiary",
             key="clear_batch",
             icon=":material/delete_sweep:",
-            help="Clear session…",
+            help="Clear the session…",
             disabled=active_parsed_batch is None,
         ):
-            _restart_session_dialog()
+            _clear_session_dialog()
     page_area = st.container()
 
 with page_area:

@@ -25,6 +25,7 @@ from typing import Any, Final
 
 import streamlit as st
 
+from abi_sauce.assembly_planning import short_read_names
 from abi_sauce.read_navigation import (
     OpenReadRequest,
     TrimReadRequest,
@@ -87,6 +88,12 @@ def render_alignment_viewer(
     the read, and clicking it picks the read.
     """
     data = dict(payload)
+    if "row_noun" not in data:
+        # Reads: "Sample-12 · 27-F" in place of their file names. (Compared
+        # assemblies are named already.)
+        data["read_names"] = short_read_names(
+            row["source"] for row in data.get("rows", ())
+        )
     if panes:
         data["panes"] = True
         if tables:

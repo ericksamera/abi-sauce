@@ -6,9 +6,15 @@ import plotly.graph_objects as go
 import streamlit as st
 from plotly.subplots import make_subplots
 
-from abi_sauce.alignment_state import read_alignment_session_state
+from abi_sauce.alignment_state import (
+    read_alignment_session_state,
+    set_selected_alignment_id,
+)
 from abi_sauce.assembly_planning import split_filename
-from abi_sauce.assembly_state import read_assembly_session_state
+from abi_sauce.assembly_state import (
+    read_assembly_session_state,
+    set_selected_assembly_id,
+)
 from abi_sauce.demo_batch import can_load_demo_sample, load_demo_sample
 from abi_sauce.file_drop import UPLOADER_SUFFIXES, add_dropped_files
 from abi_sauce.home_samples import (
@@ -19,12 +25,14 @@ from abi_sauce.home_samples import (
     SampleStatus,
     StatusFilter,
     filter_rows,
+    found_texts,
     mark_samples,
     next_step,
     read_status_marks,
     result_text,
     sample_statuses,
     status_counts,
+    with_job_findings,
 )
 from abi_sauce.models import SequenceRecord, is_sequence_only
 from abi_sauce.paste_sequence import file_stem, genbank_file, read_pasted
@@ -361,6 +369,37 @@ def _open_read(filename: str) -> None:
     st.switch_page("pages/01_sequence_viewer.py")
 
 
+def _select_job(step: NextStep) -> None:
+    """Show the assembly or alignment the step's finding came from."""
+    if step.finding is None or step.sample is None:
+        return
+
+    def holds_sample(filenames: Sequence[str]) -> bool:
+        return any(split_filename(name).sample == step.sample for name in filenames)
+
+    if step.action == "assembly":
+        for assembly in read_assembly_session_state(
+            st.session_state
+        ).assemblies_by_id.values():
+            named = step.finding.startswith(f"{assembly.name}: ")
+            if (named or assembly.name == step.sample) and holds_sample(
+                assembly.source_filenames
+            ):
+                set_selected_assembly_id(st.session_state, assembly.assembly_id)
+                return
+    else:
+        for alignment in read_alignment_session_state(
+            st.session_state
+        ).alignments_by_id.values():
+            reference = alignment.reference_name or ""
+            named = step.finding.startswith(f"{reference}: ") or (
+                step.finding == f"Not placed on {reference}"
+            )
+            if reference and named and holds_sample(alignment.source_filenames):
+                set_selected_alignment_id(st.session_state, alignment.alignment_id)
+                return
+
+
 def _render_next(step: NextStep) -> None:
     with st.container(
         border=True,
@@ -379,22 +418,24 @@ def _render_next(step: NextStep) -> None:
                 help="Open its read in the Sequence Viewer.",
             ):
                 _open_read(step.read)
-            if step.sample is not None:
-                for status, label, icon in _MARK_BUTTONS[1:]:
-                    st.button(
-                        label,
-                        icon=icon,
-                        key=f"home_next_{status}",
-                        on_click=_mark,
-                        args=((step.sample,), status),
-                        help=f"Mark {_md(step.sample)} {STATUS_LABELS[status]}.",
-                    )
         elif step.action == "assembly":
             if st.button(step.button_label, type="primary", key="home_next_go"):
+                _select_job(step)
                 st.switch_page("pages/03_assembly.py")
         elif step.action == "alignments":
             if st.button(step.button_label, type="primary", key="home_next_go"):
+                _select_job(step)
                 st.switch_page("pages/04_alignments.py")
+        if step.sample is not None:
+            for status, label, icon in _MARK_BUTTONS[1:]:
+                st.button(
+                    label,
+                    icon=icon,
+                    key=f"home_next_{status}",
+                    on_click=_mark,
+                    args=((step.sample,), status),
+                    help=f"Mark {_md(step.sample)} {STATUS_LABELS[status]}.",
+                )
 
 
 def _names_caption(rows: Sequence[SampleRow]) -> str:
@@ -431,7 +472,13 @@ def _samples_frame(
             "status": [STATUS_LABELS[statuses[row.sample]] for row in rows],
             "reads": [[read.summary for read in row.reads] for row in rows],
             "kept": [[read.kept_length for read in row.reads] for row in rows],
-            "result": [result_text(row, findings.get(row.sample, ())) for row in rows],
+            "result": [row.result for row in rows],
+            # Only once some job has found something.
+            **(
+                {"found": [found_texts(findings.get(row.sample, ())) for row in rows]}
+                if findings
+                else {}
+            ),
         }
     )
 
@@ -572,8 +619,13 @@ def _render_samples(
             ),
             "result": st.column_config.TextColumn(
                 "Result",
-                help="The reads' problems, then what this sample's assemblies "
-                "and alignments on a reference found.",
+                help="The reads' problems, or which reads there are.",
+                width="medium",
+            ),
+            "found": st.column_config.ListColumn(
+                "Found",
+                help="What this sample's assemblies and alignments on a reference "
+                "found. ⚠ is worth a look.",
                 width="large",
             ),
         },
@@ -693,7 +745,6 @@ def _name_example(filename: str) -> str:
 
 def _render_splash() -> None:
     st.title("ABI Sauce")
-    st.markdown("**Sanger reads, from trace to answer**")
     st.caption(
         "Look at traces and trim them, check reads against a reference, "
         "assemble each sample's reads, and annotate sequences for GenBank."
@@ -737,7 +788,7 @@ def _render_splash() -> None:
         st.rerun()
 
     st.caption(
-        "Reloading the page clears the session. Once files are in, + on the "
+        "Reloading the page clears the session. Once files are in, Add on the "
         "left adds more, and the Sequence Viewer, Alignments and Assembly "
         "appear at the top."
     )
@@ -794,6 +845,9 @@ sequence_records = {
     if is_sequence_only(record)
 }
 sample_rows = sample_rows_for_batch(prepared_batch) if read_records else ()
+# What the jobs found decides the statuses too, so it is read first.
+findings = _job_findings(parsed_batch, prepared_batch) if sample_rows else {}
+sample_rows = with_job_findings(sample_rows, findings)
 statuses = sample_statuses(sample_rows, read_status_marks(st.session_state))
 
 st.subheader("This session")
@@ -811,7 +865,7 @@ if step is not None:
     _render_next(step)
 
 if sample_rows:
-    _render_samples(sample_rows, statuses, _job_findings(parsed_batch, prepared_batch))
+    _render_samples(sample_rows, statuses, findings)
 
 if sequence_records:
     st.subheader("Sequences")
@@ -878,7 +932,16 @@ if read_records:
             record_rows,
             hide_index=True,
             width="stretch",
+            column_order=(
+                "filename",
+                "name",
+                "sequence_length",
+                "orientation",
+                *(key for key, _ in _QC_METRICS),
+            ),
             column_config={
+                "filename": st.column_config.TextColumn("File"),
+                "name": st.column_config.TextColumn("ABI sample name"),
                 "orientation": st.column_config.TextColumn("Orientation"),
                 "trace_score": st.column_config.NumberColumn(
                     "Trace score",

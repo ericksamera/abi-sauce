@@ -631,7 +631,7 @@ const TEMPLATE = `
   <div class="abi-tv-status">
     <div class="abi-tv-toast" role="status" hidden></div>
     <span class="abi-tv-flags"></span>
-    <button type="button" class="abi-tv-btn abi-tv-next-flag" title="Jump to the next flagged base (F)" hidden></button>
+    <button type="button" class="abi-tv-btn abi-tv-next-flag" title="Jump to the next flagged base (F)" hidden>Next flag</button>
     <span class="abi-tv-sel"></span>
     <span class="abi-tv-spacer"></span>
     <span class="abi-tv-keep"></span>
@@ -2740,7 +2740,7 @@ class Viewer {
         ),
       );
     }
-    if (!badges.length) badges.push(this.badge("No flags", "ok"));
+    if (!badges.length) badges.push(this.badge("Read OK", "ok"));
     if (read.edits.count) {
       const count = read.edits.count;
       const edited = this.badge(
@@ -2756,9 +2756,14 @@ class Viewer {
       open.appendChild(edited);
       badges.push(open);
     }
+    const flagged = this.flagCols.length;
+    if (flagged) {
+      const count = document.createElement("span");
+      count.textContent = `${flagged} flagged base${flagged === 1 ? "" : "s"}`;
+      badges.push(count);
+    }
     this.flagsEl.replaceChildren(...badges);
-    this.nextFlagBtn.hidden = this.flagCols.length === 0;
-    this.nextFlagBtn.textContent = `Next flag · ${this.flagCols.length}`;
+    this.nextFlagBtn.hidden = !flagged;
 
     if (this.sel) {
       const [a, b] = this.sel;

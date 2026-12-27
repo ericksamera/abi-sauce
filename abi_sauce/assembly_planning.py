@@ -28,12 +28,13 @@ from __future__ import annotations
 
 import re
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import PurePath
 from typing import Final
 
 from abi_sauce.assembly_state import AssemblyEngineKind
+from abi_sauce.natural_order import natural_key
 from abi_sauce.reference_screen import SCREEN_WORD, reference_words, shared_word_count
 
 # Two reads "overlap" when they share as many 15-base words (either strand) as a
@@ -106,7 +107,6 @@ _UNDERSCORE_PRIMER: Final[re.Pattern[str]] = re.compile(
 # a hyphenated direction (27-F, 1100-R, lacZ-F). Words like KitA or Water are
 # never taken for a primer.
 _DATE_TIME: Final[re.Pattern[str]] = re.compile(r"\d{6}|\d{8}|\d{12}|\d{14}")
-_DIGITS: Final[re.Pattern[str]] = re.compile(r"(\d+)")
 _WELL: Final[re.Pattern[str]] = re.compile(
     r"[a-p](?:0?[1-9]|1\d|2[0-4])", re.IGNORECASE
 )
@@ -228,6 +228,37 @@ def file_read_label(filename: str) -> str:
     return "_".join(tokens) or PurePath(filename).stem
 
 
+def short_read_names(filenames: Iterable[str]) -> dict[str, str]:
+    """A short name for each read, by file name: ``Sample-12 · 27-F``.
+
+    The sample and the primer, where the file name has both. Without a primer,
+    or where two reads would share a name, the file's name without its run
+    date and plate well; the whole file name if that says nothing less or is
+    shared too.
+    """
+    names = list(dict.fromkeys(filenames))
+
+    def trimmed(name: str) -> str:
+        label = file_read_label(name)
+        return label if label != PurePath(name).stem else name
+
+    short: dict[str, str] = {}
+    for name in names:
+        parts = split_filename(name)
+        short[name] = (
+            f"{parts.sample} · {parts.primer}"
+            if parts.primer is not None
+            else trimmed(name)
+        )
+    for longer in (trimmed, str):
+        counts = Counter(short.values())
+        short = {
+            name: longer(name) if counts[text] > 1 else text
+            for name, text in short.items()
+        }
+    return short
+
+
 @dataclass(frozen=True, slots=True)
 class FileNameParts:
     """A read's sample and primer, as its file name gives them."""
@@ -330,16 +361,6 @@ def reads_apart(
         name
         for name in reads
         if name != anchor and shared_word_count(kept[name], words) < needed
-    )
-
-
-def natural_key(text: str) -> tuple[tuple[int, int | str], ...]:
-    """Sort key with numbers in number order: SMP-9 before SMP-10, 27-F before
-    1492-R, T7 before T7term."""
-    return tuple(
-        (0, int(part)) if part.isdigit() else (1, part)
-        for part in _DIGITS.split(text.casefold())
-        if part
     )
 
 
@@ -450,6 +471,7 @@ __all__ = [
     "guess_samples",
     "guess_samples_from_files",
     "natural_key",
+    "short_read_names",
     "overlap_words",
     "plan_assemblies",
     "primer_stem",

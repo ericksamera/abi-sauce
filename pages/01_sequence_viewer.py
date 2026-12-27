@@ -7,6 +7,7 @@ sequence, with its features (and, for a circular record, its map) in a dialog.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import replace
 from functools import partial
 import hashlib
@@ -16,6 +17,7 @@ import streamlit as st
 from streamlit.delta_generator import DeltaGenerator
 
 from abi_sauce.alignment_state import set_selected_alignment_id
+from abi_sauce.assembly_planning import short_read_names
 from abi_sauce.assembly_state import set_selected_assembly_id
 from abi_sauce.call_edit_actions import apply_call_request, restore_call_edits
 from abi_sauce.call_editing import CallEditError
@@ -80,6 +82,7 @@ from abi_sauce.trim_history import (
     redo_change,
     undo_change,
 )
+from abi_sauce.trim_choice_ui import error_rate_text
 from abi_sauce.trimming import TrimConfig, trim_sequence_record
 from abi_sauce.upload_state import (
     get_active_parsed_batch,
@@ -326,12 +329,17 @@ def _apply_trace_viewer_call() -> None:
     )
 
 
+def _names_in_order(records: Mapping[str, SequenceRecord]) -> list[str]:
+    """The picker's order: the reads, then the sequences without a trace."""
+    return sorted(records, key=lambda name: is_sequence_only(records[name]))
+
+
 def _step_selected_sample(delta: int) -> None:
     """Select the previous (-1) or next (+1) sample."""
     parsed_batch = get_active_parsed_batch(st.session_state)
     if parsed_batch is None or not parsed_batch.parsed_records:
         return
-    record_names = list(parsed_batch.parsed_records)
+    record_names = _names_in_order(parsed_batch.parsed_records)
     current_name = get_selected_record_name(st.session_state)
     current_index = (
         record_names.index(current_name) if current_name in record_names else 0
@@ -429,13 +437,34 @@ def _render_trim_popover(*, orientation: SequenceOrientation) -> None:
     ):
         if orientation == "reverse_complement":
             st.caption(
-                "Trim inputs are interpreted relative to the displayed reverse-complement view."
+                "The read is shown reverse-complemented: start and end are as "
+                "you see them."
             )
+
+        quality_trim_enabled = st.checkbox(
+            "Trim weak ends by quality",
+            key=_SAMPLE_TRIM_QUALITY_ENABLED_KEY,
+            on_change=_apply_trim_form,
+            help="Mott's method: keeps the stretch with the best quality.",
+        )
+        cutoff = st.number_input(
+            "Allowed error rate",
+            min_value=0.0,
+            max_value=1.0,
+            step=0.0001,
+            format="%.4f",
+            key=_SAMPLE_TRIM_ERROR_CUTOFF_KEY,
+            disabled=not quality_trim_enabled,
+            help="Lower trims more: 0.01 is Q20, 0.001 is Q30, 0.0001 is Q40.",
+            on_change=_apply_trim_form,
+        )
+        if quality_trim_enabled and (text := error_rate_text(cutoff)):
+            st.caption(text)
 
         trim_left_col, trim_right_col, trim_min_length_col = st.columns(3)
         with trim_left_col:
             st.number_input(
-                "Left trim",
+                "Also cut from the start",
                 min_value=0,
                 step=1,
                 key=_SAMPLE_TRIM_LEFT_KEY,
@@ -443,7 +472,7 @@ def _render_trim_popover(*, orientation: SequenceOrientation) -> None:
             )
         with trim_right_col:
             st.number_input(
-                "Right trim",
+                "And from the end",
                 min_value=0,
                 step=1,
                 key=_SAMPLE_TRIM_RIGHT_KEY,
@@ -451,32 +480,12 @@ def _render_trim_popover(*, orientation: SequenceOrientation) -> None:
             )
         with trim_min_length_col:
             st.number_input(
-                "Minimum length",
+                "Shortest read to keep",
                 min_value=0,
                 step=1,
                 key=_SAMPLE_TRIM_MIN_LENGTH_KEY,
                 on_change=_apply_trim_form,
             )
-
-        quality_trim_enabled = st.checkbox(
-            "Enable Mott quality trimming",
-            key=_SAMPLE_TRIM_QUALITY_ENABLED_KEY,
-            on_change=_apply_trim_form,
-        )
-        st.number_input(
-            "Mott max acceptable error probability",
-            min_value=0.0,
-            max_value=1.0,
-            step=0.0001,
-            format="%.4f",
-            key=_SAMPLE_TRIM_ERROR_CUTOFF_KEY,
-            disabled=not quality_trim_enabled,
-            help=(
-                "Lower values trim more aggressively. Examples: "
-                "Q20 = 0.01, Q30 = 0.001, Q40 = 0.0001."
-            ),
-            on_change=_apply_trim_form,
-        )
 
 
 def _render_sequence_record(record_name: str, header: DeltaGenerator) -> None:
@@ -526,13 +535,13 @@ parsed_batch = _loaded_batch
 parsed_records = parsed_batch.parsed_records
 parse_errors = parsed_batch.parse_errors
 
+record_names = _names_in_order(parsed_records)
 viewer_state = sync_viewer_session_state(
     st.session_state,
     batch_signature=parsed_batch.signature,
-    parsed_record_names=tuple(parsed_records),
+    parsed_record_names=tuple(record_names),
 )
 trim_state = viewer_state.trim_state
-record_names = list(parsed_records.keys())
 selected_record_name = viewer_state.selected_record_name or record_names[0]
 
 record_annotations = build_record_annotations(
@@ -543,12 +552,20 @@ prepared_batch = prepare_batch_for_trim_state(parsed_batch, trim_state)
 # Flags and kept lengths for every sample, so problem reads show in the list.
 qc_by_record = read_qc_by_record(prepared_batch)
 
+# "Sample-12 · 27-F" rather than the file name, which is cut off in the picker;
+# with a star, as before, after a read with a trim of its own.
+short_names = short_read_names(
+    name for name in record_names if not is_sequence_only(parsed_records[name])
+)
 sample_labels = {
     filename: (
         format_sequence_label(filename, parsed_records[filename])
         if is_sequence_only(parsed_records[filename])
         else format_sample_label(
-            record_annotations.display_labels_by_record[filename],
+            short_names[filename]
+            + record_annotations.display_labels_by_record[filename].removeprefix(
+                filename
+            ),
             qc_by_record[filename],
         )
     )
@@ -584,7 +601,7 @@ with page_header:
             format_func=sample_labels.__getitem__,
             key=sample_selectbox_key,
             label_visibility="collapsed",
-            width=380,
+            width=400,
         ),
     )
 selected_record_index = record_names.index(selected_record_name)
@@ -606,7 +623,12 @@ with page_header:
         args=(1,),
         disabled=selected_record_index >= len(record_names) - 1,
     )
-    st.caption(f"{selected_record_index + 1} of {len(record_names)}", width="content")
+    # The whole file name on hover: the picker shows the short one.
+    st.caption(
+        f"{selected_record_index + 1} of {len(record_names)}",
+        width="content",
+        help=_markdown_text(selected_record_name),
+    )
 set_selected_record_name(st.session_state, selected_record_name)
 record = parsed_records[selected_record_name]
 

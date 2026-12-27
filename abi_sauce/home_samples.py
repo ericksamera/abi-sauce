@@ -16,6 +16,10 @@ Before any job, a sample's problems are said in read terms:
   longest read, the screen the New assembly dialog runs
   (``assembly_planning.reads_apart``).
 
+Once there are jobs, what they found counts too: a sample whose assembly or
+alignment has disagreements, that didn't assemble, or that was placed on no
+reference (``with_job_findings``).
+
 A sample with a problem starts as To check, any other as OK. The person can
 mark any sample To check, OK or Excluded; those marks are kept in the session
 by sample name and win over the starting status.
@@ -23,9 +27,10 @@ by sample name and win over the starting status.
 
 from __future__ import annotations
 
+import re
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import PurePath
 from typing import Any, Final, Literal, TypeAlias, cast
 
@@ -101,16 +106,28 @@ class SampleRead:
 
 
 @dataclass(frozen=True, slots=True)
+class JobProblem:
+    """Something an assembly or alignment found that is worth a look."""
+
+    text: str
+    page: Literal["assembly", "alignments"]
+    # The finding it was read from (``home_results``), which names the job.
+    finding: str
+
+
+@dataclass(frozen=True, slots=True)
 class SampleRow:
     """One sample: its reads, what is wrong with them, its starting status."""
 
     sample: str
     reads: tuple[SampleRead, ...]
     problems: tuple[str, ...]
+    # What its assemblies and alignments found that is worth a look.
+    job_problems: tuple[JobProblem, ...] = ()
 
     @property
     def default_status(self) -> SampleStatus:
-        return "to_check" if self.problems else "ok"
+        return "to_check" if self.problems or self.job_problems else "ok"
 
     @property
     def result(self) -> str:
@@ -166,6 +183,94 @@ def result_text(row: SampleRow, findings: Sequence[str] = ()) -> str:
         return row.result
     found = " · ".join(findings)
     return f"{'; '.join(row.problems)} · {found}" if row.problems else found
+
+
+_ASSEMBLED: Final[re.Pattern[str]] = re.compile(
+    r"^(?:(?P<job>.+): )?Assembled(?P<reads>[^:]*): (?P<length>[\d,]+ bp), "
+    r"(?P<rest>.+)$"
+)
+_ON_REFERENCE: Final[re.Pattern[str]] = re.compile(
+    r"^(?P<reference>.+): (?P<rest>no disagreements|\d+ disagreements?)$"
+)
+_NONE: Final[str] = "no disagreements"
+
+
+def found_texts(findings: Sequence[str]) -> list[str]:
+    """Home's Found column: each finding of ``home_results``, kept short.
+
+    "Assembled: 1,440 bp", "ref_16S: matches", or, with a warning sign,
+    "⚠ ref_16S: 2 disagreements" and "⚠ Not assembled".
+    """
+    texts: list[str] = []
+    unplaced = {problem.finding for problem in job_problems(findings)}
+    for finding in findings:
+        if match := _ASSEMBLED.match(finding):
+            job = f"{match['job']}: " if match["job"] else ""
+            text = f"{job}Assembled{match['reads']}: {match['length']}"
+            if match["rest"] != _NONE:
+                text = f"⚠ {text} · {match['rest']}"
+            texts.append(text)
+        elif match := _ON_REFERENCE.match(finding):
+            texts.append(
+                f"{match['reference']}: matches"
+                if match["rest"] == _NONE
+                else f"⚠ {finding}"
+            )
+        elif "Not assembled" in finding:
+            # The reason is under the table, once the sample is selected.
+            job = finding[: finding.index("Not assembled")]
+            texts.append(f"⚠ {job}Not assembled")
+        elif finding.startswith("Not placed on "):
+            text = f"Not on {finding.removeprefix('Not placed on ')}"
+            texts.append(f"⚠ {text}" if finding in unplaced else text)
+        else:
+            texts.append(finding)
+    return texts
+
+
+def job_problems(findings: Sequence[str]) -> tuple[JobProblem, ...]:
+    """What in a sample's findings makes it To check."""
+    problems: list[JobProblem] = []
+    unplaced: list[str] = []
+    placed = False
+    for finding in findings:
+        if match := _ASSEMBLED.match(finding):
+            if match["rest"] != _NONE:
+                problems.append(
+                    JobProblem(f"{match['rest']} in its assembly", "assembly", finding)
+                )
+        elif match := _ON_REFERENCE.match(finding):
+            placed = True
+            if match["rest"] != _NONE:
+                problems.append(
+                    JobProblem(
+                        f"{match['rest']} with {match['reference']}",
+                        "alignments",
+                        finding,
+                    )
+                )
+        elif "Not assembled" in finding:
+            problems.append(JobProblem("not assembled", "assembly", finding))
+        elif finding.startswith("Not placed on "):
+            unplaced.append(finding)
+    if unplaced and not placed:
+        # Placed on one reference is enough: the others were for other samples.
+        problems.append(
+            JobProblem(
+                unplaced[0][0].lower() + unplaced[0][1:], "alignments", unplaced[0]
+            )
+        )
+    return tuple(problems)
+
+
+def with_job_findings(
+    rows: Iterable[SampleRow], findings: Mapping[str, Sequence[str]]
+) -> tuple[SampleRow, ...]:
+    """The rows, with what their jobs found that is worth a look."""
+    return tuple(
+        replace(row, job_problems=job_problems(findings.get(row.sample, ())))
+        for row in rows
+    )
 
 
 def _join_words(labels: Sequence[str]) -> str:
@@ -351,6 +456,8 @@ class NextStep:
     # The sample to check and the read to open, for "open_read".
     sample: str | None = None
     read: str | None = None
+    # The finding to look at, for a sample its jobs made To check.
+    finding: str | None = None
 
 
 def next_step(
@@ -365,6 +472,16 @@ def next_step(
         first = to_check[0]
         count = len(to_check)
         lead = f"{count} sample{'' if count == 1 else 's'} to check."
+        if not first.problems and first.job_problems:
+            problem = first.job_problems[0]
+            page = "assembly" if problem.page == "assembly" else "alignment"
+            return NextStep(
+                text=f"{lead} Start with {first.sample}: {problem.text}.",
+                action=problem.page,
+                button_label=f"Open its {page}",
+                sample=first.sample,
+                finding=problem.finding,
+            )
         # A problem can start with a primer (R kept nothing): keep its case.
         why = f": {first.problems[0]}" if first.problems else ""
         end = "" if why.endswith(("?", ".")) else "."
@@ -407,6 +524,7 @@ __all__ = [
     "JOIN_MIN_OVERLAP",
     "STATUSES",
     "STATUS_LABELS",
+    "JobProblem",
     "NextAction",
     "NextStep",
     "SampleRead",
@@ -416,6 +534,8 @@ __all__ = [
     "build_sample_rows",
     "clear_status_marks",
     "filter_rows",
+    "found_texts",
+    "job_problems",
     "mark_samples",
     "natural_key",
     "next_step",
@@ -423,4 +543,5 @@ __all__ = [
     "result_text",
     "sample_statuses",
     "status_counts",
+    "with_job_findings",
 ]

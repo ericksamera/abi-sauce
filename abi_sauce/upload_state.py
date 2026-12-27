@@ -6,6 +6,7 @@ from typing import Any, Final, TypeAlias
 
 from abi_sauce.call_editing import apply_call_edits, base_calls_of, can_edit_calls
 from abi_sauce.models import SequenceRecord, SequenceUpload
+from abi_sauce.natural_order import natural_name_key
 from abi_sauce.services.batch_parse import (
     BatchSignature,
     ParsedBatch,
@@ -136,7 +137,8 @@ def merge_uploads(
         uploads_by_filename[upload.filename] = upload
 
     return tuple(
-        uploads_by_filename[filename] for filename in sorted(uploads_by_filename)
+        uploads_by_filename[filename]
+        for filename in sorted(uploads_by_filename, key=natural_name_key)
     )
 
 

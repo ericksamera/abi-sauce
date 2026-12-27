@@ -71,6 +71,7 @@ from abi_sauce.exceptions import ExportError
 from abi_sauce.export import to_fasta, to_fastq
 from abi_sauce.models import SequenceRecord, is_sequence_only
 from abi_sauce.number_text import percent_text
+from abi_sauce.read_list_text import new_dialog_footer, reads_summary
 from abi_sauce.read_navigation import clear_alignment_focus, read_alignment_focus
 from abi_sauce.services.assembly_compute import ComputedAssembly
 from abi_sauce.services.assembly_export import prepare_assembly_download
@@ -982,7 +983,7 @@ def _export_dialog(
     """Every accepted assembly's consensus: one FASTA, or a ZIP of files."""
     st.caption("Exports all accepted saved assemblies from the current batch.")
     concatenate_batch = st.checkbox(
-        "Concatenate entries into a single FASTA",
+        "All in one FASTA file",
         value=True,
         key=_ASSEMBLY_SIDEBAR_EXPORT_CONCATENATE_WIDGET_KEY,
     )
@@ -995,7 +996,7 @@ def _export_dialog(
         disabled=concatenate_batch,
     )
     filename_stem = st.text_input(
-        "Output filename stem",
+        "File name",
         value="abi-sauce-assemblies",
         key=_ASSEMBLY_SIDEBAR_EXPORT_FILENAME_STEM_WIDGET_KEY,
     )
@@ -1384,35 +1385,39 @@ def _create_assembly_dialog(
             ],
         }
     )
-    edited = st.data_editor(
-        rows,
-        key=f"{_NEW_PREFIX}reads",
-        hide_index=True,
-        width="stretch",
-        disabled=["file", "kept", "quality"],
-        column_config={
-            "use": st.column_config.CheckboxColumn(
-                "Use",
-                width="small",
-                help="Reads shorter than the minimum length after trimming "
-                "start unticked.",
-            ),
-            "sample": st.column_config.TextColumn(
-                "Sample",
-                help=(
-                    "Reads with the same sample name are one template and are "
-                    "joined together. From file names: what comes before the "
-                    "primer (27-F, 1100-R, F, M13F…), without a plate well. "
-                    "From ABI sample names: the name without its primer when "
-                    "that pairs reads (Sample-56_1100-R is Sample-56). Edit it to "
-                    "regroup."
+    # Every usable read starts ticked, so the table is folded away under a line
+    # that says so, and Create stays in view.
+    reads_line = st.empty()
+    with st.expander("Choose reads", icon=":material/checklist:"):
+        edited = st.data_editor(
+            rows,
+            key=f"{_NEW_PREFIX}reads",
+            hide_index=True,
+            width="stretch",
+            disabled=["file", "kept", "quality"],
+            column_config={
+                "use": st.column_config.CheckboxColumn(
+                    "Use",
+                    width="small",
+                    help="Reads shorter than the minimum length after trimming "
+                    "start unticked.",
                 ),
-            ),
-            "file": st.column_config.TextColumn("File"),
-            "kept": st.column_config.NumberColumn("Kept", format="%d bp"),
-            "quality": st.column_config.TextColumn("Mean Q"),
-        },
-    )
+                "sample": st.column_config.TextColumn(
+                    "Sample",
+                    help=(
+                        "Reads with the same sample name are one template and are "
+                        "joined together. From file names: what comes before the "
+                        "primer (27-F, 1100-R, F, M13F…), without a plate well. "
+                        "From ABI sample names: the name without its primer when "
+                        "that pairs reads (Sample-56_1100-R is Sample-56). Edit it to "
+                        "regroup."
+                    ),
+                ),
+                "file": st.column_config.TextColumn("File"),
+                "kept": st.column_config.NumberColumn("Kept", format="%d bp"),
+                "quality": st.column_config.TextColumn("Mean Q"),
+            },
+        )
     selected_reads = [
         str(name)
         for name, use in zip(edited["file"], edited["use"], strict=True)
@@ -1422,6 +1427,7 @@ def _create_assembly_dialog(
         str(name): (str(sample).strip() if isinstance(sample, str) else "") or name
         for name, sample in zip(edited["file"], edited["sample"], strict=True)
     }
+    reads_line.markdown(reads_summary(record_names, selected_reads, kept=kept))
     trim_choice = render_trim_choice(_NEW_PREFIX, ticked=selected_reads)
     if bool(st.session_state.get(f"{_NEW_PREFIX}trim_ends", True)):
         st.caption(_TRIM_TIP)
@@ -1498,7 +1504,8 @@ def _create_assembly_dialog(
         )
 
     count = len(plan.assemblies)
-    save_col, cancel_col = st.columns(2)
+    footer = new_dialog_footer()
+    save_col, cancel_col = footer.columns(2)
     with save_col:
         save_clicked = st.button(
             "Create assembly" if count <= 1 else f"Create {count} assemblies",

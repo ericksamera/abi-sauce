@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from math import log10
 from typing import cast
 
 import streamlit as st
@@ -23,6 +24,13 @@ _MODES: dict[str, str] = {
     "retrim": "Re-trim them all",
     "none": "No trimming",
 }
+
+
+def error_rate_text(rate: float) -> str:
+    """``0.01`` in words: ``1 error in 100 bases, about Q20``."""
+    if not 0 < rate < 1:
+        return ""
+    return f"1 error in {round(1 / rate):,} bases, about Q{round(-10 * log10(rate))}"
 
 
 def current_trim_choice(prefix: str) -> TrimChoice:
@@ -58,7 +66,7 @@ def render_trim_choice(prefix: str, *, ticked: Sequence[str]) -> TrimChoice:
         if mode == "retrim":
             cutoff = float(
                 st.number_input(
-                    "Mott error limit",
+                    "Allowed error rate",
                     min_value=0.0001,
                     max_value=0.5,
                     value=RETRIM_ERROR_CUTOFF,
@@ -108,4 +116,9 @@ def apply_trim_choice(choice: TrimChoice, names: Sequence[str]) -> str | None:
     return choice_notice(choice, count=len(names), replaced=len(replaced))
 
 
-__all__ = ["apply_trim_choice", "current_trim_choice", "render_trim_choice"]
+__all__ = [
+    "apply_trim_choice",
+    "current_trim_choice",
+    "error_rate_text",
+    "render_trim_choice",
+]

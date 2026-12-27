@@ -69,6 +69,7 @@ from abi_sauce.msa_presenters import (
     uses_mafft,
 )
 from abi_sauce.number_text import percent_text
+from abi_sauce.read_list_text import new_dialog_footer, reads_summary
 from abi_sauce.read_navigation import (
     clear_alignment_focus,
     read_alignment_focus,
@@ -1192,8 +1193,9 @@ def _render_reference_multi_result(
         f"reference {len(result.reference_sequence):,} bp"
         + (", circular" if result.circular else ""),
         f"consensus {len(result.consensus_sequence):,} bp",
-        f"{result.ambiguous_column_count:,} ambiguous",
     ]
+    if result.ambiguous_column_count:
+        summary_parts.append(f"{result.ambiguous_column_count:,} ambiguous")
     if result.circular and result.origin_offset:
         summary_parts.append(f"shown from {result.origin_offset + 1:,}")
     if result.split_member_indices:
@@ -1494,7 +1496,7 @@ def _add_reference_form() -> None:
     )
     st.caption(
         "GenBank and ApE files keep their features (and the protein effects that "
-        "come with them) when loaded through Upload Files in the sidebar instead."
+        "come with them) when added with Add on the left instead."
     )
     if not st.button("Add reference", key=f"{_NEW_PREFIX}add.button"):
         return
@@ -1619,37 +1621,42 @@ def _create_alignment_dialog(
             ],
         }
     )
-    edited = st.data_editor(
-        rows,
-        key=f"{_NEW_PREFIX}reads",
-        hide_index=True,
-        width="stretch",
-        disabled=["sample", "file", "kept", "quality", "fits"],
-        column_config={
-            "use": st.column_config.CheckboxColumn(
-                "Use",
-                width="small",
-                help="Reads shorter than the minimum length after trimming "
-                "start unticked.",
-            ),
-            "sample": st.column_config.TextColumn("Sample"),
-            "file": st.column_config.TextColumn("File"),
-            "kept": st.column_config.NumberColumn("Kept", format="%d bp"),
-            "quality": st.column_config.TextColumn("Mean Q"),
-            "fits": st.column_config.TextColumn(
-                "Fits",
-                help=(
-                    "References that share at least 10% of the read's 15-base "
-                    "words, either strand. A read can fit more than one."
+    # Every usable read starts ticked, so the table is folded away under a line
+    # that says so, and Create stays in view.
+    reads_line = st.empty()
+    with st.expander("Choose reads", icon=":material/checklist:"):
+        edited = st.data_editor(
+            rows,
+            key=f"{_NEW_PREFIX}reads",
+            hide_index=True,
+            width="stretch",
+            disabled=["sample", "file", "kept", "quality", "fits"],
+            column_config={
+                "use": st.column_config.CheckboxColumn(
+                    "Use",
+                    width="small",
+                    help="Reads shorter than the minimum length after trimming "
+                    "start unticked.",
                 ),
-            ),
-        },
-    )
+                "sample": st.column_config.TextColumn("Sample"),
+                "file": st.column_config.TextColumn("File"),
+                "kept": st.column_config.NumberColumn("Kept", format="%d bp"),
+                "quality": st.column_config.TextColumn("Mean Q"),
+                "fits": st.column_config.TextColumn(
+                    "Fits",
+                    help=(
+                        "References that share at least 10% of the read's 15-base "
+                        "words, either strand. A read can fit more than one."
+                    ),
+                ),
+            },
+        )
     selected_reads = [
         str(name)
         for name, use in zip(edited["file"], edited["use"], strict=True)
         if bool(use)
     ]
+    reads_line.markdown(reads_summary(record_names, selected_reads, kept=kept))
     trim_choice = render_trim_choice(_NEW_PREFIX, ticked=selected_reads)
     group_by_name = _grouping_choice(f"{_NEW_PREFIX}group_by_name", value=True)
 
@@ -1837,7 +1844,8 @@ def _create_alignment_dialog(
         )
 
     count = len(plan.alignments)
-    save_col, cancel_col = st.columns(2)
+    footer = new_dialog_footer()
+    save_col, cancel_col = footer.columns(2)
     with save_col:
         save_clicked = st.button(
             "Create alignment" if count <= 1 else f"Create {count} alignments",

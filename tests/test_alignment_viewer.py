@@ -417,7 +417,7 @@ def test_alignments_header_is_one_row_with_a_summary_and_a_menu() -> None:
     ]
     assert len(summaries) == 1
     assert re.fullmatch(
-        rf"2 reads · reference {len(reference):,} bp · consensus [\d,]+ bp · 0 ambiguous",
+        rf"2 reads · reference {len(reference):,} bp · consensus [\d,]+ bp",
         summaries[0],
     ), summaries
     downloads = [element.proto.label for element in app.get("download_button")]  # type: ignore[attr-defined]

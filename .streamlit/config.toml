@@ -1,0 +1,11 @@
+# ABI Sauce's red, a little darker so that white button text stays readable.
+# Two sections, so that the app still follows the computer's light or dark setting.
+[theme.light]
+primaryColor = "#d63636"
+
+[theme.dark]
+primaryColor = "#d63636"
+
+# Hides the Deploy button and developer menu.
+[client]
+toolbarMode = "minimal"
