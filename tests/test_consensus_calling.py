@@ -78,7 +78,7 @@ def test_reads_without_qualities_count_as_q20() -> None:
 def test_a_base_and_a_gap_that_tie_give_n() -> None:
     # Two reads of equal quality, one with a base the other lacks: which
     # character sorts first doesn't decide it.
-    rows = [
+    rows: list[list[tuple[str, int | None]]] = [
         [("A", 40), ("C", 40), ("G", 40)],
         [("A", 40), ("-", None), ("G", 40)],
     ]

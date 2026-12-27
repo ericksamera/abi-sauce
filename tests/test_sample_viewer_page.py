@@ -91,7 +91,12 @@ def test_sample_viewer_lists_kept_length_in_sample_labels() -> None:
     ]
     (component,) = _elements_of_type(app, "bidi_component")
     payload = json.loads(component.proto.json)  # type: ignore[attr-defined]
-    assert payload["ui"] == {"can_undo": False, "can_redo": False, "can_orient": True}
+    assert payload["ui"] == {
+        "can_undo": False,
+        "can_redo": False,
+        "can_orient": True,
+        "can_edit_calls": True,
+    }
     assert payload["qc"]["flags"] == []
     assert len(payload["second_base"]) == 60
 

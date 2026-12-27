@@ -72,8 +72,9 @@ def render_sequence_viewer(
     calls it with the request readable through ``read_edit_request``.
     ``unsaved`` is shown in the status bar (features changed here, say).
     ``tools`` gives the widget keys of the page's feature buttons (``add``,
-    ``orfs``, ``genbank``, ``undo``) and ``undo_label``: the toolbar's
-    Features menu and Undo click those buttons, which the page can hide.
+    ``orfs``, ``genbank``, ``undo``, ``redo``), ``undo_label`` and
+    ``redo_label``: the toolbar's Features menu, Undo and Redo, and Ctrl+Z and
+    Ctrl+Shift+Z, click those buttons, which the page can hide.
     With ``toolbar_into`` (a container's key), the toolbar moves up into that
     row of the page when it fits there.
     Nothing may follow a viewer with ``panes`` on the page.

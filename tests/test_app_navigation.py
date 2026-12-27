@@ -48,10 +48,7 @@ def test_with_nothing_loaded_the_sequence_viewer_is_hidden() -> None:
 
     assert pages == {"Home": "visible", "Sequence Viewer": "hidden"}
     assert not app.exception
-    assert any(
-        "appear at the top once files are loaded" in caption.value
-        for caption in app.caption
-    )
+    assert any("Once files are in" in caption.value for caption in app.caption)
 
 
 def test_a_reload_on_the_hidden_viewer_goes_home() -> None:
@@ -61,10 +58,7 @@ def test_a_reload_on_the_hidden_viewer_goes_home() -> None:
 
     assert not app.exception
     assert [title.value for title in app.title] == ["ABI Sauce"]
-    assert any(
-        "appear at the top once files are loaded" in caption.value
-        for caption in app.caption
-    )
+    assert any("Once files are in" in caption.value for caption in app.caption)
 
 
 def test_with_files_loaded_every_page_is_listed() -> None:

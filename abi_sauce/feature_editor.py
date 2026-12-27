@@ -1,7 +1,7 @@
 """The Sequence Viewer's feature editor, for plain sequence records.
 
 Add feature (from the selected bases, an ORF, or a typed location), Edit,
-Delete and Undo, Find ORFs, and Download GenBank. Changes replace the record
+Delete, Undo and Redo, Find ORFs, and Download GenBank. Changes replace the record
 in the active parsed batch, so the Alignments page sees them too; they last
 for the session, and the GenBank download keeps them.
 
@@ -36,10 +36,12 @@ from abi_sauce.feature_editing import (
     has_feature_changes,
     insert_feature,
     last_feature_change,
+    last_undone_feature_change,
     matching_feature,
     orf_feature,
     parse_location,
     pop_feature_change,
+    pop_undone_feature_change,
     record_feature_change,
     record_translation_table,
     remove_feature,
@@ -189,10 +191,20 @@ def delete_features(record_name: str, indexes: list[int]) -> None:
 
 def undo_feature_change(record_name: str) -> None:
     """Take back the last feature change on this record."""
+    _step_feature_history(record_name, redo=False)
+
+
+def redo_feature_change(record_name: str) -> None:
+    """Make the last undone feature change on this record again."""
+    _step_feature_history(record_name, redo=True)
+
+
+def _step_feature_history(record_name: str, *, redo: bool) -> None:
     record = _current_record(record_name)
     if record is None:
         return
-    change = pop_feature_change(st.session_state, record, record_name)
+    step = pop_undone_feature_change if redo else pop_feature_change
+    change = step(st.session_state, record, record_name)
     if change is None:
         return
     update_active_parsed_record(
@@ -201,13 +213,15 @@ def undo_feature_change(record_name: str) -> None:
         record=replace(record, features=change.features),
     )
     st.session_state[_NOTICE_KEY] = (
-        f"Undone: {change.label[0].lower()}{change.label[1:]}."
+        f"{'Redone' if redo else 'Undone'}: "
+        f"{change.label[0].lower()}{change.label[1:]}."
     )
 
 
 # ---- toolbar ------------------------------------------------------------------------
 
 UNDO_BUTTON_KEY: Final[str] = "sample_viewer.feature_undo_button"
+REDO_BUTTON_KEY: Final[str] = "sample_viewer.feature_redo_button"
 ADD_BUTTON_KEY: Final[str] = "sample_viewer.add_feature_button"
 ORFS_BUTTON_KEY: Final[str] = "sample_viewer.find_orfs_button"
 GENBANK_BUTTON_KEY: Final[str] = "sample_viewer.genbank_download"
@@ -216,20 +230,23 @@ GENBANK_BUTTON_KEY: Final[str] = "sample_viewer.genbank_download"
 def feature_tools_for_viewer(
     record_name: str, record: SequenceRecord
 ) -> dict[str, str | None]:
-    """The keys of the buttons from ``render_feature_tools``, and the undo
-    label, for the viewer's Features menu (which clicks those buttons)."""
+    """The keys of the buttons from ``render_feature_tools``, and the undo and
+    redo labels, for the viewer's toolbar and keys (which click those buttons)."""
     change = last_feature_change(st.session_state, record, record_name)
+    undone = last_undone_feature_change(st.session_state, record, record_name)
     return {
         "add": ADD_BUTTON_KEY,
         "orfs": ORFS_BUTTON_KEY,
         "genbank": GENBANK_BUTTON_KEY,
         "undo": UNDO_BUTTON_KEY if change is not None else None,
         "undo_label": f"Undo: {change.label}" if change is not None else None,
+        "redo": REDO_BUTTON_KEY if undone is not None else None,
+        "redo_label": f"Redo: {undone.label}" if undone is not None else None,
     }
 
 
 def render_feature_tools(record_name: str, record: SequenceRecord) -> None:
-    """Undo, Add feature, Find ORFs and Download GenBank, in a row.
+    """Undo, Redo, Add feature, Find ORFs and Download GenBank, in a row.
 
     Call inside a horizontal container: the page adds its Features button
     after these.
@@ -242,6 +259,16 @@ def render_feature_tools(record_name: str, record: SequenceRecord) -> None:
             icon=":material/undo:",
             help=f"Undo: {change.label}",
             on_click=undo_feature_change,
+            args=(record_name,),
+        )
+    undone = last_undone_feature_change(st.session_state, record, record_name)
+    if undone is not None:
+        st.button(
+            "Redo",
+            key=REDO_BUTTON_KEY,
+            icon=":material/redo:",
+            help=f"Redo: {undone.label}",
+            on_click=redo_feature_change,
             args=(record_name,),
         )
     st.button(
@@ -794,6 +821,7 @@ __all__ = [
     "features_changed_here",
     "handle_edit_trigger",
     "open_feature_editor",
+    "redo_feature_change",
     "render_feature_editor",
     "render_feature_tools",
     "feature_tools_for_viewer",

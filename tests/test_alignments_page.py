@@ -73,7 +73,7 @@ def test_new_alignment_places_reads_on_every_reference_they_fit() -> None:
 
     records = {
         "F4_CL8_20211013_192006.ab1": _read("CL8", gene_a[50:450]),
-        "H4_CL10_20211013_192008.ab1": _read("CL10", operon[400:750]),
+        "H4_CL10_20211013_192008.ab1": _read("CL10", operon[450:800]),
         "geneA.fasta": fasta("geneA", gene_a),
         "geneB.fasta": fasta("geneB", gene_b),
     }

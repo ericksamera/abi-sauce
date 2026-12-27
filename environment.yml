@@ -4,5 +4,6 @@ channels:
 dependencies:
   - biopython
   - plotly
+  - pytest
   - pip:
-      - streamlit
+      - streamlit>=1.68

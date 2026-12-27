@@ -39,14 +39,14 @@ def test_resample_signal_window_matches_reference_bit_for_bit() -> None:
     rng = random.Random(11)
     for case in range(2000):
         length = rng.choice([0, 1, 2, 3, 50, 400])
-        signal = [rng.randint(-50, 3000) for _ in range(length)]
+        signal: list[float] = [rng.randint(-50, 3000) for _ in range(length)]
         if case % 5 == 0:
             signal = [value / 7.0 for value in signal]
         raw_left = rng.uniform(-20.0, max(length, 1) + 5.0)
         raw_right = raw_left + rng.uniform(0.01, 40.0)
         cell_left = float(rng.randint(0, 900))
         cell_right = cell_left + rng.choice([1.0, 0.5, 2.0])
-        kwargs = {
+        kwargs: dict = {
             "raw_left": raw_left,
             "raw_right": raw_right,
             "cell_left": cell_left,

@@ -407,7 +407,7 @@ def test_identical_samples_fan_out_from_one_node_without_support() -> None:
     each = tree.each
     # Every sample, each identical set together, led by the merged tree's tip.
     assert each.tips == (0, 1, 2, 3, 4, 5, 6)
-    fans = {}
+    fans: dict[int, set[int]] = {}
     for a_node, b_node, length_, support in each.edges:
         if b_node < len(each.tips) and length_ == 0 and support is None:
             fans.setdefault(a_node, set()).add(each.tips[b_node])

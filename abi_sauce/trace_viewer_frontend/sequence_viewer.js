@@ -333,6 +333,7 @@ const TEMPLATE = `
           <div class="abi-tv-menu abi-sv-pop" role="menu" hidden></div>
         </span>
         <button type="button" class="abi-tv-btn abi-sv-undo" hidden>↶ Undo</button>
+        <button type="button" class="abi-tv-btn abi-sv-redo" hidden>↷ Redo</button>
         <span class="abi-sv-drop" data-drop="copy">
           <button type="button" class="abi-tv-btn abi-sv-drop-btn abi-sv-copy" aria-haspopup="menu" aria-expanded="false">Copy ▾</button>
           <div class="abi-tv-menu abi-sv-pop" role="menu" hidden></div>
@@ -352,8 +353,8 @@ const TEMPLATE = `
         <button type="button" class="abi-tv-btn abi-sv-add" hidden>Add feature</button>
         <button type="button" class="abi-tv-btn abi-sv-copy-dna" hidden>Copy DNA</button>
         <button type="button" class="abi-tv-btn abi-sv-copy-protein" hidden>Copy protein</button>
-        <button type="button" class="abi-tv-btn abi-sv-edit" hidden>Edit</button>
-        <button type="button" class="abi-tv-btn abi-sv-delete" hidden>Delete</button>
+        <button type="button" class="abi-tv-btn abi-sv-edit" title="Edit this feature (Enter, or double-click it)" hidden>Edit</button>
+        <button type="button" class="abi-tv-btn abi-sv-delete" title="Delete this feature (Delete); its bases stay" hidden>Delete</button>
       </div>
     </div>
     <div class="abi-tv-divider abi-sv-divider" role="separator" aria-orientation="horizontal" tabindex="0" aria-label="Resize the bottom pane" title="Drag to resize the bottom pane. Double-click to hide or show it." hidden><i></i></div>
@@ -404,6 +405,7 @@ class SequenceViewer {
     this.selEl = $(".abi-tv-sel");
     this.copyBtn = $(".abi-sv-copy");
     this.undoBtn = $(".abi-sv-undo");
+    this.redoBtn = $(".abi-sv-redo");
     this.saveBtn = $(".abi-sv-save");
     this.drops = Object.fromEntries(
       [...this.root.querySelectorAll(".abi-sv-drop")].map((drop) => [
@@ -473,15 +475,24 @@ class SequenceViewer {
     this.menuOpen = false;
     this.setTrigger = null;
     this.selectNonce = null;
+    // The picked feature, and the coding sequence whose translation is shown:
+    // the last one picked, so that a click on a base doesn't move the lines.
     this.selected = null;
+    this.translated = null;
     this.hits = [];
     this.hitIndex = -1;
     this.featureHits = [];
-    // Selected bases [first, last] (1-based, shown strand), where the
-    // selection started (Shift extends from there) and its moving end.
+    // Selected bases [first, last] (1-based, shown strand), and the edges
+    // they run between: an edge is the number of bases before it. The
+    // selection started at edgeAnchor (Shift extends from there) and
+    // edgeFocus is its moving end; with both the same it is a caret between
+    // two bases. A picked feature keeps its own ends there, for Shift.
     this.selRange = null;
-    this.selAnchor = null;
-    this.selFocus = null;
+    this.edgeAnchor = null;
+    this.edgeFocus = null;
+    // An edge between two lines is the end of one and the start of the next:
+    // whether the caret shows at the end.
+    this.caretAtLineEnd = false;
     this.selDrag = null;
     this.paintedSel = null;
     this.suppressClick = false;
@@ -825,8 +836,16 @@ class SequenceViewer {
     if (tools.undo_label) {
       items.push(el("div", "abi-tv-menu-rule"));
       items.push(
-        this.dropItem(tools.undo_label, "", () =>
+        this.dropItem(tools.undo_label, "Ctrl+Z", () =>
           this.clickPageButton(tools.undo),
+        ),
+      );
+    }
+    if (tools.redo_label) {
+      if (!tools.undo_label) items.push(el("div", "abi-tv-menu-rule"));
+      items.push(
+        this.dropItem(tools.redo_label, "Ctrl+Shift+Z", () =>
+          this.clickPageButton(tools.redo),
         ),
       );
     }
@@ -837,22 +856,41 @@ class SequenceViewer {
     const data = this.data;
     if (!data) return;
     const sel = this.selRange;
-    const bases = sel ? this.selectedBases() : data.sequence;
+    const picked = sel ? null : this.selected;
+    const bases = this.copyTarget() ?? data.sequence;
     const size = `${fmt(bases.length)} bp`;
-    const name = sel ? `${data.name}:${sel[0]}-${sel[1]}` : data.name;
-    pop.replaceChildren(
-      this.dropItem(sel ? "Copy selection" : "Copy sequence", size, () =>
-        this.copy(bases, this.copyBtn),
+    const name = sel
+      ? `${data.name}:${sel[0]}-${sel[1]}`
+      : picked
+        ? `${picked.name} ${data.name}`
+        : data.name;
+    const items = [
+      this.dropItem(
+        sel
+          ? "Copy selection"
+          : picked
+            ? `Copy ${picked.name}`
+            : "Copy sequence",
+        size,
+        () => this.copy(bases, this.copyBtn),
       ),
       this.dropItem("Copy reverse complement", size, () =>
         this.copy(reverseComplement(bases), this.copyBtn),
       ),
       this.dropItem(
         "Copy FASTA",
-        sel ? "the selection" : "the whole sequence",
+        sel ? "the selection" : picked ? picked.name : "the whole sequence",
         () => this.copy(`>${name}\n${bases}\n`, this.copyBtn),
       ),
-    );
+    ];
+    if (picked)
+      items.push(
+        el("div", "abi-tv-menu-rule"),
+        this.dropItem("Copy whole sequence", `${fmt(data.length)} bp`, () =>
+          this.copy(data.sequence, this.copyBtn),
+        ),
+      );
+    pop.replaceChildren(...items);
   }
 
   // ---- the circular map, popped out ------------------------------------------
@@ -915,6 +953,7 @@ class SequenceViewer {
   }
 
   load(data) {
+    const place = this.keptPlace(data);
     this.data = data;
     this.root.classList.toggle("abi-sv-mode-viewer", this.mode === "viewer");
     this.root.classList.toggle(
@@ -927,13 +966,21 @@ class SequenceViewer {
       textColour: this.readableOn(feature.colour),
     }));
     this.assignLanes();
-    this.selected = null;
-    this.selRange = null;
-    this.selAnchor = null;
-    this.selFocus = null;
+    const own = (feature) =>
+      (feature && this.features.find((item) => item.id === feature.id)) || null;
+    this.selected = own(place?.selected);
+    this.translated = own(place?.translated);
+    this.edgeAnchor = place?.anchor ?? null;
+    this.edgeFocus = place?.focus ?? null;
+    this.caretAtLineEnd = false;
+    this.selRange = this.selected ? null : this.rangeBetweenEdges();
     this.selDrag = null;
     this.paintedSel = null;
     this.perLine = 0;
+    if (!place) {
+      this.lineTops = [];
+      this.viewRange = null;
+    }
     this.layout.classList.toggle(
       "abi-sv-circular",
       data.topology === "circular",
@@ -942,11 +989,68 @@ class SequenceViewer {
     this.layout.classList.toggle("abi-sv-plain", this.features.length === 0);
     this.renderTable();
     this.applyTab();
-    this.renderSequence(true);
+    this.renderSequence(true, place?.hold ?? null);
     this.renderMap();
-    this.runFind();
+    this.runFind(place?.hitIndex ?? -1);
     this.updateStatus();
     this.fitToWindow();
+  }
+
+  // What to keep when the same record comes back from a rerun: where the pane
+  // is scrolled to, the caret or selected bases, and the picked feature. Shown
+  // the other way round, all of it is mirrored. Null for another record.
+  keptPlace(data) {
+    const old = this.data;
+    if (
+      !old ||
+      this.mode !== "viewer" ||
+      old.record !== data.record ||
+      old.length !== data.length
+    )
+      return null;
+    const flipped = old.orientation !== data.orientation;
+    if (!flipped && old.sequence !== data.sequence) return null;
+    const length = data.length;
+    if (flipped && this.shownLength !== length) return null;
+    // The middle of the view stays in the middle when it is turned round.
+    const [from, to, wrapped] = this.viewRange || [1, 1];
+    const hold = this.capturePlace(
+      flipped && !wrapped ? Math.floor((from + to) / 2) : null,
+    );
+    if (hold && flipped) hold.position = length + 1 - hold.position;
+    const edge = (value) =>
+      value === null || !flipped ? value : length - value;
+    const keyOf = (feature, turn) =>
+      JSON.stringify([
+        feature.name,
+        feature.type,
+        turn && feature.strand ? -feature.strand : feature.strand,
+        feature.parts.map(([a, b]) =>
+          turn ? [length + 1 - b, length + 1 - a] : [a, b],
+        ),
+      ]);
+    // Ids are places in the list, which a change can move: go by what the
+    // feature is, then (its name was changed, say) by its place.
+    const again = (feature) => {
+      if (!feature) return null;
+      const key = keyOf(feature, flipped);
+      return (
+        data.features.find((item) => keyOf(item, false) === key) ||
+        (old.features.length === data.features.length
+          ? data.features.find((item) => item.id === feature.id)
+          : null) ||
+        null
+      );
+    };
+    const translated = again(this.translated);
+    return {
+      hold,
+      anchor: edge(this.edgeAnchor),
+      focus: edge(this.edgeFocus),
+      selected: again(this.selected),
+      translated: translated?.translation ? translated : null,
+      hitIndex: flipped ? -1 : this.hitIndex,
+    };
   }
 
   // A feature picked in the dialog (viewer mode) or the one to highlight in
@@ -964,7 +1068,13 @@ class SequenceViewer {
     if (!request || !Number.isInteger(request.id)) return;
     if (request.nonce === this.selectNonce) return;
     this.selectNonce = request.nonce;
-    this.selectFeature(request.id, true, true);
+    this.selectFeature(request.id, false);
+    // Just added or changed: scroll only if none of it is in view.
+    if (this.selected && !this.featureInView(this.selected))
+      this.scrollToPosition(this.featureScrollStart(this.selected));
+    // The dialog has gone and left the focus nowhere: the keys work on.
+    if (document.activeElement === document.body)
+      this.seqEl.focus({ preventScroll: true });
   }
 
   // Dark or light label text, whichever reads better on a feature's colour.
@@ -1056,7 +1166,8 @@ class SequenceViewer {
     return width || 8;
   }
 
-  renderSequence(force) {
+  // hold (see capturePlace) is what stays put on screen as the lines change.
+  renderSequence(force, hold = this.capturePlace()) {
     const data = this.data;
     if (!data || this.mode !== "viewer") return;
     const charW = this.charWidth();
@@ -1071,13 +1182,10 @@ class SequenceViewer {
     );
     if (!force && perLine === this.perLine) return;
     this.perLine = perLine;
-    const anchor = this.viewRange?.[0];
 
-    const selected = this.selected;
+    const translated = this.translated;
     const coding =
-      selected && selected.translation && prefs.translation
-        ? this.codonsByLine(selected)
-        : null;
+      translated && prefs.translation ? this.codonsByLine(translated) : null;
     const lineCount = Math.ceil(this.shownLength / perLine);
     const segmentsByLine = Array.from({ length: lineCount }, () => []);
     if (prefs.features) {
@@ -1132,10 +1240,51 @@ class SequenceViewer {
     this.lap = fragment;
     this.looping = false;
     this.seqEl.replaceChildren(fragment);
-    this.setupLoop(anchor ?? null, true);
+    this.setupLoop(hold, true);
     // The selected bases survive a redraw (a feature picked, a search).
     this.paintedSel = null;
     this.paintSelection();
+    this.paintCaret();
+  }
+
+  // The line of a position (default: the first line in view) and how far down
+  // the pane it is, to put it back there after the lines are drawn again.
+  capturePlace(position = null) {
+    if (!this.lineTops.length || !this.perLine || !this.viewRange) return null;
+    const at = position ?? this.viewRange[0];
+    const line = clamp(
+      Math.floor((at - 1) / this.perLine),
+      0,
+      this.lineTops.length - 1,
+    );
+    let offset = this.lineTops[line] - this.seqEl.scrollTop;
+    // With the loop, the copy of the line nearest the top of the view.
+    if (this.looping && this.lapHeight > 0) {
+      const lap = this.lapHeight;
+      offset = [offset - lap, offset, offset + lap].reduce((best, option) =>
+        Math.abs(option) < Math.abs(best) ? option : best,
+      );
+    }
+    return { position: at, offset };
+  }
+
+  restorePlace({ position, offset }) {
+    const line = clamp(
+      Math.floor((position - 1) / this.perLine),
+      0,
+      this.lineTops.length - 1,
+    );
+    this.seqEl.scrollTop = this.lineTops[line] - offset;
+    this.wrapScroll();
+  }
+
+  // Whether a line in view holds any of a feature's bases.
+  featureInView(feature) {
+    if (!this.viewRange) return false;
+    const [from, to, wrapped] = this.viewRange;
+    const overlaps = (a, b) =>
+      wrapped ? b >= from || a <= to : a <= to && b >= from;
+    return feature.parts.some(([a, b]) => overlaps(a, b));
   }
 
   // ---- the circular loop ----------------------------------------------------
@@ -1153,7 +1302,7 @@ class SequenceViewer {
     );
   }
 
-  setupLoop(anchor = this.viewRange?.[0] ?? null, rendered = false) {
+  setupLoop(hold = this.capturePlace(), rendered = false) {
     if (!this.lap || !this.lap.isConnected) return;
     const want =
       this.canLoop() && this.lap.offsetHeight > this.seqEl.clientHeight;
@@ -1182,7 +1331,7 @@ class SequenceViewer {
       (node) => node.offsetTop,
     );
     if (rendered) {
-      if (anchor) this.scrollToPosition(anchor, false);
+      if (hold) this.restorePlace(hold);
       // Opening a looping record: its start, with the origin just above.
       else if (this.looping && this.originTop !== null)
         this.seqEl.scrollTop = this.originTop - this.lapHeight - 4;
@@ -1859,19 +2008,58 @@ class SequenceViewer {
 
   // ---- selection and status -------------------------------------------------
 
-  // Clicking the selected feature again clears the selection, unless force.
-  selectFeature(id, scroll = true, force = false) {
+  // Pick a feature: its bases are shaded, and copied as its sequence. A
+  // picked coding sequence shows its translation.
+  selectFeature(id, scroll = true) {
     const feature = this.features.find((item) => item.id === id) || null;
-    const previous = this.selected;
-    this.selected =
-      !force && previous && feature && previous.id === feature.id
-        ? null
-        : feature;
-    this.renderSequence(true);
+    this.selected = feature;
+    this.selRange = null;
+    // Shift extends from the feature's ends, except across the origin.
+    const spans = feature !== null && !this.crossesOrigin(feature);
+    this.edgeAnchor = spans ? feature.start - 1 : null;
+    this.edgeFocus = spans ? Math.min(feature.end, this.shownLength) : null;
+    this.caretAtLineEnd = false;
+    if (feature?.translation && this.translated !== feature) {
+      this.translated = feature;
+      // Its translation makes lines taller: the feature stays where it was.
+      if (prefs.translation)
+        this.renderSequence(true, this.capturePlace(this.inViewStart(feature)));
+    }
+    this.paintSelection();
+    this.paintCaret();
     this.markSelection();
     this.updateStatus();
-    if (this.selected && scroll)
-      this.scrollToPosition(this.featureScrollStart(this.selected));
+    if (feature && scroll)
+      this.scrollToPosition(this.featureScrollStart(feature));
+  }
+
+  // Let go of the picked feature. The translation shown stays.
+  unpick() {
+    if (!this.selected) return;
+    this.selected = null;
+    this.markSelection();
+  }
+
+  // The first position in view that a feature covers, or null.
+  inViewStart(feature) {
+    if (!this.viewRange) return null;
+    const [from, to, wrapped] = this.viewRange;
+    if (wrapped) return null;
+    const starts = feature.parts
+      .filter(([a, b]) => a <= to && b >= from)
+      .map(([a]) => Math.max(a, from));
+    return starts.length ? Math.min(...starts) : null;
+  }
+
+  // Whether a feature of a circular record runs across the origin.
+  crossesOrigin(feature) {
+    if (this.data?.topology !== "circular") return false;
+    const sorted = [...feature.parts].sort((a, b) => a[0] - b[0]);
+    return sorted.some(
+      (part, k) =>
+        k + 1 < sorted.length &&
+        sorted[k + 1][0] - part[1] > this.data.length / 2,
+    );
   }
 
   // Where to show a feature from: its start, or for one across the origin of
@@ -1896,6 +2084,11 @@ class SequenceViewer {
         id !== null && node.dataset.feature === id,
       );
     }
+    for (const bar of this.seqEl.querySelectorAll(".abi-sv-feat"))
+      bar.classList.toggle(
+        "abi-sv-feat-selected",
+        id !== null && bar.dataset.feature === id,
+      );
     const row = this.tableBody.querySelector(".abi-sv-selected");
     if (row) row.scrollIntoView({ block: "nearest" });
   }
@@ -1937,7 +2130,7 @@ class SequenceViewer {
       if (this.looping) summary.push("scrolls round past the origin");
       if (data.orientation === "reverse_complement")
         summary.push("shown reverse-complemented");
-      if (this.features.length)
+      if (this.features.length && this.edgeFocus === null)
         summary.push("click a feature to see its details and translation");
       this.detailEl.textContent = summary.join(" · ");
       if (data.unsaved)
@@ -1947,7 +2140,7 @@ class SequenceViewer {
     }
     this.copyDnaBtn.hidden = !feature;
     this.copyProteinBtn.hidden = !feature?.translation;
-    const hit = this.selRange ? null : this.hits[this.hitIndex];
+    const hit = this.selRange || feature ? null : this.hits[this.hitIndex];
     this.addBtn.hidden = !(this.editable && (this.selRange || hit));
     this.editBtn.hidden = !(this.editable && feature);
     this.deleteBtn.hidden = !(this.editable && feature);
@@ -1955,12 +2148,16 @@ class SequenceViewer {
       ? this.selRange[0] === this.selRange[1]
         ? `Base ${fmt(this.selRange[0])} · ${data.sequence[this.selRange[0] - 1]}`
         : `Selected ${fmt(this.selRange[0])}–${fmt(this.selRange[1])} · ${fmt(this.selRange[1] - this.selRange[0] + 1)} bp`
-      : hit
-        ? `Match ${fmt(hit[0])}–${fmt(hit[1])} · ${directionArrow(hit[2])} ${matchStrandText(hit[2])}`
-        : "";
+      : feature
+        ? ""
+        : hit
+          ? `Match ${fmt(hit[0])}–${fmt(hit[1])} · ${directionArrow(hit[2])} ${matchStrandText(hit[2])}`
+          : this.caretText();
     this.copyBtn.title = this.selRange
       ? "Copy the selected bases (Ctrl/Cmd + C), or as FASTA"
-      : "Copy the sequence, or as FASTA";
+      : feature
+        ? `Copy ${feature.name} (Ctrl/Cmd + C), or the whole sequence`
+        : "Copy the sequence, or as FASTA";
     const tools = data.tools || {};
     this.saveBtn.hidden = !(data.unsaved && tools.genbank);
     this.drops.tools.el.hidden = !(
@@ -1968,12 +2165,26 @@ class SequenceViewer {
       (tools.add || tools.orfs || tools.genbank)
     );
     this.undoBtn.hidden = !tools.undo_label;
-    this.undoBtn.title = tools.undo_label || "";
+    this.undoBtn.title = tools.undo_label ? `${tools.undo_label} (Ctrl+Z)` : "";
+    this.redoBtn.hidden = !tools.redo_label;
+    this.redoBtn.title = tools.redo_label
+      ? `${tools.redo_label} (Ctrl+Shift+Z)`
+      : "";
+  }
+
+  // Where the caret is, by the bases on either side of it.
+  caretText() {
+    const edge = this.edgeFocus;
+    if (edge === null) return "";
+    if (edge === 0) return "Caret before base 1";
+    if (edge === this.shownLength) return `Caret after base ${fmt(edge)}`;
+    return `Caret between ${fmt(edge)} and ${fmt(edge + 1)}`;
   }
 
   // ---- selecting bases -------------------------------------------------------
 
-  // The base nearest a point in the pane, and which copy of the lines it is
+  // The base nearest a point in the pane, the edge between bases nearest it
+  // (and whether that is the line's end), and which copy of the lines it is
   // in (-1, 0 or 1 with the circular loop, else 0). Every row of a line
   // counts (ruler, bases, other strand, translation, features), and so do the
   // line numbers and the space beside the bases: left of the bases is the
@@ -1989,7 +2200,7 @@ class SequenceViewer {
       lap = clamp(Math.floor((y - this.lapTop) / this.lapHeight), -1, 1);
       y -= lap * this.lapHeight;
     }
-    if (y < tops[0]) return { position: 1, lap };
+    if (y < tops[0]) return { position: 1, edge: 0, atLineEnd: false, lap };
     let lo = 0;
     let hi = tops.length - 1;
     while (lo < hi) {
@@ -2001,34 +2212,157 @@ class SequenceViewer {
     const lapEl = (this.looping ? laps[lap + 1] : null) || this.lap;
     const row = lapEl.children[lo];
     if (lo === tops.length - 1 && row && y >= tops[lo] + row.offsetHeight)
-      return { position: this.shownLength, lap };
+      return {
+        position: this.shownLength,
+        edge: this.shownLength,
+        atLineEnd: true,
+        lap,
+      };
     const start = lo * this.perLine + 1;
     const end = Math.min(this.shownLength, start + this.perLine - 1);
     const bases = row?.querySelector(".abi-sv-bases");
     const left = bases ? bases.getBoundingClientRect().left : box.left;
-    const column = Math.floor((clientX - left) / (this.charW || 8));
-    return { position: clamp(start + column, start, end), lap };
+    const column = (clientX - left) / (this.charW || 8);
+    const edge = clamp(start - 1 + Math.round(column), start - 1, end);
+    return {
+      position: clamp(start + Math.floor(column), start, end),
+      edge,
+      atLineEnd: edge === end,
+      lap,
+    };
   }
 
   // Select bases from anchor to focus (1-based, either order). With anchor
-  // null, nothing is selected.
+  // null, nothing is selected: the caret stays at the moving end.
   setSelection(anchor, focus = anchor) {
-    const range =
-      anchor === null
-        ? null
-        : [Math.min(anchor, focus), Math.max(anchor, focus)];
-    this.selAnchor = anchor;
-    this.selFocus = anchor === null ? null : focus;
-    const same =
-      range === null
-        ? this.selRange === null
-        : this.selRange !== null &&
-          range[0] === this.selRange[0] &&
-          range[1] === this.selRange[1];
-    if (same) return;
-    this.selRange = range;
+    if (anchor === null) {
+      if (this.edgeFocus !== null) this.setEdges(this.edgeFocus);
+      return;
+    }
+    if (anchor <= focus) this.setEdges(anchor - 1, focus);
+    else this.setEdges(anchor, focus - 1);
+  }
+
+  // Select the bases between two edges, or put the caret at one. Either lets
+  // go of a picked feature.
+  setEdges(anchor, focus = anchor, atLineEnd = false) {
+    if (
+      !this.selected &&
+      anchor === this.edgeAnchor &&
+      focus === this.edgeFocus &&
+      atLineEnd === this.caretAtLineEnd
+    )
+      return;
+    this.unpick();
+    this.edgeAnchor = anchor;
+    this.edgeFocus = focus;
+    this.caretAtLineEnd = atLineEnd;
+    this.selRange = this.rangeBetweenEdges();
     this.paintSelection();
+    this.paintCaret();
     this.updateStatus();
+  }
+
+  rangeBetweenEdges() {
+    const { edgeAnchor: a, edgeFocus: b } = this;
+    if (a === null || b === null || a === b) return null;
+    return [Math.min(a, b) + 1, Math.max(a, b)];
+  }
+
+  // The line an edge is shown on.
+  lineOfEdge(edge, atLineEnd = this.caretAtLineEnd) {
+    const ends =
+      edge > 0 &&
+      edge % this.perLine === 0 &&
+      (atLineEnd || edge === this.shownLength);
+    return Math.floor(edge / this.perLine) - (ends ? 1 : 0);
+  }
+
+  revealEdge(edge) {
+    this.revealPosition(this.lineOfEdge(edge) * this.perLine + 1);
+  }
+
+  // The caret, in every copy of the lines. Selected bases or a picked feature
+  // take its place.
+  paintCaret() {
+    for (const node of this.seqEl.querySelectorAll(".abi-sv-caret"))
+      node.remove();
+    const edge = this.edgeFocus;
+    if (edge === null || this.selRange || this.selected || !this.perLine)
+      return;
+    const line = this.lineOfEdge(edge);
+    const rows = prefs.bothStrands ? 2 : 1;
+    for (const lapEl of this.seqEl.querySelectorAll(":scope > .abi-sv-lap")) {
+      const row = lapEl.children[line];
+      if (!row?.classList.contains("abi-sv-line")) continue;
+      const caret = el("span", "abi-sv-caret");
+      caret.style.cssText = `top:${ROW.ruler}px;left:calc(var(--abi-sv-ch) * ${edge - line * this.perLine});height:${ROW.bases * rows + 4}px`;
+      row.lastElementChild.appendChild(caret);
+    }
+  }
+
+  // Move the caret, or with extend the selection's moving end, by a key.
+  // Returns whether the key was one that moves it.
+  moveCaret(event) {
+    const { key, shiftKey: extend } = event;
+    const command = IS_MAC && event.metaKey && !event.altKey;
+    const jump = IS_MAC
+      ? event.altKey && !event.metaKey
+      : event.ctrlKey && !event.altKey;
+    if ((event.ctrlKey || event.metaKey || event.altKey) && !command && !jump)
+      return false;
+    const last = this.shownLength;
+    const perLine = this.perLine;
+    const placed = this.edgeFocus !== null;
+    // Nowhere yet: start from the first base in view.
+    const from = placed ? this.edgeFocus : (this.viewRange?.[0] ?? 1) - 1;
+    const line = this.lineOfEdge(from);
+    const spanned = placed && (this.selRange || this.selected);
+    const ends = spanned
+      ? [
+          Math.min(this.edgeAnchor, this.edgeFocus),
+          Math.max(this.edgeAnchor, this.edgeFocus),
+        ]
+      : null;
+    const page = Math.max(
+      1,
+      Math.floor(
+        (this.seqEl.clientHeight * this.lineTops.length) /
+          Math.max(1, this.lap?.offsetHeight ?? 1),
+      ) - 1,
+    );
+    const step = jump ? 10 : 1;
+    let to;
+    let atLineEnd = false;
+    const lineStart = line * perLine;
+    const lineEnd = Math.min(last, (line + 1) * perLine);
+    if (key === "ArrowLeft" || key === "ArrowRight") {
+      const right = key === "ArrowRight";
+      if (command) {
+        to = right ? lineEnd : lineStart;
+        atLineEnd = right;
+      } else if (ends && !extend && !jump) to = ends[right ? 1 : 0];
+      else to = from + (right ? step : -step);
+    } else if (key === "ArrowUp" || key === "ArrowDown") {
+      const down = key === "ArrowDown";
+      if (command) to = down ? last : 0;
+      else {
+        to = from + (down ? step : -step) * perLine;
+        atLineEnd = this.caretAtLineEnd;
+      }
+    } else if (key === "PageUp" || key === "PageDown") {
+      if (jump) return false;
+      to = from + (key === "PageDown" ? page : -page) * perLine;
+      atLineEnd = this.caretAtLineEnd;
+    } else if (key === "Home") to = jump || command ? 0 : lineStart;
+    else if (key === "End") {
+      to = jump || command ? last : lineEnd;
+      atLineEnd = true;
+    } else return false;
+    to = clamp(to, 0, last);
+    this.setEdges(extend ? (this.edgeAnchor ?? from) : to, to, atLineEnd);
+    this.revealEdge(to);
+    return true;
   }
 
   // Redraw the selection marks on the lines it covers now or covered before,
@@ -2036,15 +2370,15 @@ class SequenceViewer {
   paintSelection() {
     const perLine = this.perLine;
     if (!perLine || !this.lap) return;
-    const linesOf = (range) =>
-      range
-        ? [
-            Math.floor((range[0] - 1) / perLine),
-            Math.floor((range[1] - 1) / perLine),
-          ]
-        : null;
+    // Selected bases, or else those of the picked feature.
+    const ranges = this.shadedRanges();
     const was = this.paintedSel;
-    const now = linesOf(this.selRange);
+    const now = ranges.length
+      ? [
+          Math.floor((Math.min(...ranges.map(([a]) => a)) - 1) / perLine),
+          Math.floor((Math.max(...ranges.map(([, b]) => b)) - 1) / perLine),
+        ]
+      : null;
     this.paintedSel = now;
     const lo = Math.min(was ? was[0] : Infinity, now ? now[0] : Infinity);
     const hi = Math.max(was ? was[1] : -Infinity, now ? now[1] : -Infinity);
@@ -2053,33 +2387,39 @@ class SequenceViewer {
       for (let line = lo; line <= hi; line += 1) {
         const row = lapEl.children[line];
         if (row?.classList.contains("abi-sv-line"))
-          this.paintLineSelection(row, line);
+          this.paintLineSelection(row, line, ranges);
       }
   }
 
-  paintLineSelection(row, line) {
+  shadedRanges() {
+    if (this.selRange) return [this.selRange];
+    if (!this.selected) return [];
+    return this.selected.parts
+      .filter(([a]) => a <= this.shownLength)
+      .map(([a, b]) => [a, Math.min(b, this.shownLength)]);
+  }
+
+  paintLineSelection(row, line, ranges) {
     const body = row.lastElementChild;
     if (!body) return;
     const start = line * this.perLine + 1;
     const end = Math.min(this.shownLength, start + this.perLine - 1);
-    const range = this.selRange;
-    const from = range ? Math.max(range[0], start) : 1;
-    const to = range ? Math.min(range[1], end) : 0;
-    let mark = body.querySelector(":scope > .abi-sv-sel");
-    if (from > to) {
-      mark?.remove();
-      return;
-    }
-    if (!mark) {
-      mark = el("span", "abi-sv-sel");
+    for (const mark of body.querySelectorAll(":scope > .abi-sv-sel"))
+      mark.remove();
+    const rows = prefs.bothStrands ? 2 : 1;
+    for (const range of ranges) {
+      const from = Math.max(range[0], start);
+      const to = Math.min(range[1], end);
+      if (from > to) continue;
+      const mark = el("span", "abi-sv-sel");
+      mark.style.cssText = `top:${ROW.ruler + 2}px;left:calc(var(--abi-sv-ch) * ${from - start});width:calc(var(--abi-sv-ch) * ${to - from + 1});height:${ROW.bases * rows}px`;
+      mark.classList.toggle("abi-sv-sel-soft", !this.selRange);
+      mark.classList.toggle("abi-sv-sel-first", from === range[0]);
+      mark.classList.toggle("abi-sv-sel-last", to === range[1]);
+      // One base would be a faint letter: it gets an outline.
+      mark.classList.toggle("abi-sv-sel-one", range[0] === range[1]);
       body.insertBefore(mark, body.querySelector(":scope > .abi-sv-bases"));
     }
-    const rows = prefs.bothStrands ? 2 : 1;
-    mark.style.cssText = `top:${ROW.ruler + 2}px;left:calc(var(--abi-sv-ch) * ${from - start});width:calc(var(--abi-sv-ch) * ${to - from + 1});height:${ROW.bases * rows}px`;
-    mark.classList.toggle("abi-sv-sel-first", from === range[0]);
-    mark.classList.toggle("abi-sv-sel-last", to === range[1]);
-    // One base would be a faint letter: it gets an outline.
-    mark.classList.toggle("abi-sv-sel-one", range[0] === range[1]);
   }
 
   // The drag's moving end, from the pointer. The pointer counts as inside
@@ -2093,10 +2433,10 @@ class SequenceViewer {
     const y = clamp(clientY, top + 1, top + this.seqEl.clientHeight - 1);
     const point = this.pointAt(clientX, y);
     if (!point) return;
-    let focus = point.position;
-    if (point.lap < drag.lap) focus = 1;
+    let focus = point.edge;
+    if (point.lap < drag.lap) focus = 0;
     else if (point.lap > drag.lap) focus = this.shownLength;
-    this.setSelection(drag.anchor, focus);
+    this.setEdges(drag.anchor, focus, point.atLineEnd);
   }
 
   // While a drag is at or past the pane's top or bottom edge, scroll it,
@@ -2159,9 +2499,17 @@ class SequenceViewer {
     return reverse ? reverseComplement(bases) : bases;
   }
 
+  // What Copy takes: the selected bases, or the picked feature's sequence (in
+  // its own direction, its parts joined). Null with neither.
+  copyTarget() {
+    if (this.selRange) return this.selectedBases();
+    return this.selected ? this.featureDna(this.selected) : null;
+  }
+
   // ---- find ---------------------------------------------------------------
 
-  runFind() {
+  // current: the match to stay on, when the same search runs again.
+  runFind(current = -1) {
     if (!this.data) return;
     const query = this.findInput.value.trim();
     // A position or a range: Enter goes there (see goTo).
@@ -2190,9 +2538,11 @@ class SequenceViewer {
     this.hits = this.featureHits.length
       ? []
       : findMatches(this.data.sequence.slice(0, this.shownLength), query);
-    this.hitIndex = -1;
+    this.hitIndex = this.hits[current] ? current : -1;
     this.featureHitIndex = -1;
     if (!query) this.findCount.textContent = "";
+    else if (this.hitIndex >= 0)
+      this.findCount.textContent = `${this.hitIndex + 1} of ${fmt(this.hits.length)} · both strands`;
     else if (this.hits.length)
       this.findCount.textContent = `${fmt(this.hits.length)} match${this.hits.length === 1 ? "" : "es"} · both strands`;
     else if (this.featureHits.length)
@@ -2247,8 +2597,7 @@ class SequenceViewer {
       const count = this.featureHits.length;
       this.featureHitIndex = (this.featureHitIndex + direction + count) % count;
       const feature = this.featureHits[this.featureHitIndex];
-      if (this.selected?.id !== feature.id) this.selectFeature(feature.id);
-      else this.scrollToPosition(this.featureScrollStart(feature));
+      this.selectFeature(feature.id);
       this.findCount.textContent = `${this.featureHitIndex + 1} of ${count} feature${count === 1 ? "" : "s"}`;
     }
   }
@@ -2258,6 +2607,29 @@ class SequenceViewer {
   sendEdit(request) {
     if (!this.editable || !this.setTrigger) return;
     this.setTrigger("edit_feature", { ...request, nonce: Date.now() });
+  }
+
+  editPicked() {
+    if (this.selected) this.sendEdit({ action: "edit", id: this.selected.id });
+  }
+
+  // Ids are places in the list, so nothing stays picked until the page
+  // answers: a second Delete would take the next feature.
+  deleteFeatures(ids) {
+    if (!this.editable) return;
+    this.sendEdit(
+      ids.length === 1
+        ? { action: "delete", id: ids[0] }
+        : { action: "delete", ids },
+    );
+    if (this.selected && ids.includes(this.selected.id)) {
+      if (this.edgeFocus !== null) this.setEdges(this.edgeFocus);
+      else {
+        this.unpick();
+        this.paintSelection();
+        this.updateStatus();
+      }
+    }
   }
 
   requestAdd() {
@@ -2353,15 +2725,7 @@ class SequenceViewer {
         );
       // Its bases as one selection: a feature in parts selects their whole
       // span; one across the origin of a circular record can't be selected.
-      const sorted = [...feature.parts].sort((a, b) => a[0] - b[0]);
-      const across =
-        data.topology === "circular" &&
-        sorted.some(
-          (part, k) =>
-            k + 1 < sorted.length &&
-            sorted[k + 1][0] - part[1] > data.length / 2,
-        );
-      if (!across)
+      if (!this.crossesOrigin(feature))
         add(
           feature.parts.length > 1 ? "Select its span" : "Select its bases",
           `${fmt(feature.start)}–${fmt(feature.end)}`,
@@ -2386,7 +2750,7 @@ class SequenceViewer {
         add(
           "Delete",
           "Undo puts it back",
-          () => this.sendEdit({ action: "delete", id: feature.id }),
+          () => this.deleteFeatures([feature.id]),
           "abi-sv-danger",
         );
       }
@@ -2454,18 +2818,14 @@ class SequenceViewer {
         add(
           `Delete ${item.name}`,
           `${item.type.replaceAll("_", " ")} · ${locationText(item)}`,
-          () => this.sendEdit({ action: "delete", id: item.id }),
+          () => this.deleteFeatures([item.id]),
           "abi-sv-danger",
         );
       if (under.length > 1)
         add(
           `Delete all ${under.length} here`,
           "Undo puts them back",
-          () =>
-            this.sendEdit({
-              action: "delete",
-              ids: under.map((item) => item.id),
-            }),
+          () => this.deleteFeatures(under.map((item) => item.id)),
           "abi-sv-danger",
         );
       rule();
@@ -2659,8 +3019,34 @@ class SequenceViewer {
     });
     // A click picks a feature; a press that moved selected bases instead.
     this.listen(this.seqEl, "click", (event) => {
-      if (!this.suppressClick) featureClick(event);
+      if (!this.suppressClick && !featureClick(event)) {
+        // A tap: pressing with a mouse has put the caret there already.
+        const point =
+          event.pointerType === "touch" && this.mode === "viewer" && this.data
+            ? this.pointAt(event.clientX, event.clientY)
+            : null;
+        if (point) this.setEdges(point.edge, point.edge, point.atLineEnd);
+      }
       this.suppressClick = false;
+    });
+    // A double-click edits a feature, wherever it is drawn, or selects a base.
+    const featureDoubleClick = (event) => {
+      if (this.mode !== "viewer" || !this.data) return false;
+      const holder = event.target.closest?.("[data-feature]");
+      if (!holder) return false;
+      const id = Number(holder.dataset.feature);
+      if (this.selected?.id !== id) this.selectFeature(id, false);
+      this.editPicked();
+      return true;
+    };
+    for (const place of [this.mapEl, this.circEl, this.tableBody])
+      this.listen(place, "dblclick", featureDoubleClick);
+    this.listen(this.seqEl, "dblclick", (event) => {
+      if (featureDoubleClick(event) || !this.data || this.mode !== "viewer")
+        return;
+      if (event.shiftKey || this.onScrollbar(event)) return;
+      const point = this.pointAt(event.clientX, event.clientY);
+      if (point) this.setSelection(point.position);
     });
 
     // Selecting bases (see pointAt): press and drag anywhere on the lines.
@@ -2674,10 +3060,11 @@ class SequenceViewer {
       this.closeMenu();
       const point = this.pointAt(event.clientX, event.clientY);
       if (!point) return;
-      const extend = event.shiftKey && this.selAnchor !== null;
+      const extend = event.shiftKey && this.edgeAnchor !== null;
+      const onFeature = Boolean(event.target.closest?.("[data-feature]"));
       this.selDrag = {
         pointerId: event.pointerId,
-        anchor: extend ? this.selAnchor : point.position,
+        anchor: extend ? this.edgeAnchor : point.edge,
         lap: point.lap,
         startX: event.clientX,
         startY: event.clientY,
@@ -2685,7 +3072,11 @@ class SequenceViewer {
         y: event.clientY,
         moved: extend,
       };
-      if (extend) this.setSelection(this.selDrag.anchor, point.position);
+      if (extend)
+        this.setEdges(this.selDrag.anchor, point.edge, point.atLineEnd);
+      // A feature waits for the click, which picks it.
+      else if (!onFeature)
+        this.setEdges(point.edge, point.edge, point.atLineEnd);
     });
     this.listen(document, "pointermove", (event) => {
       const drag = this.selDrag;
@@ -2711,13 +3102,7 @@ class SequenceViewer {
       this.selDrag = null;
       cancelAnimationFrame(this.scrollFrame);
       this.scrollFrame = 0;
-      if (drag.moved) {
-        this.suppressClick = true;
-      } else if (event.type === "pointerup") {
-        // A click clears the selection; Shift-click extends from here.
-        this.setSelection(null);
-        this.selAnchor = drag.anchor;
-      }
+      if (drag.moved) this.suppressClick = true;
       if (this.looping) {
         this.wrapScroll();
         this.updateViewRange();
@@ -2800,13 +3185,14 @@ class SequenceViewer {
     });
     this.listen(this.addBtn, "click", () => this.requestAdd());
     this.listen(this.editBtn, "click", () => {
-      if (this.selected)
-        this.sendEdit({ action: "edit", id: this.selected.id });
+      this.editPicked();
     });
     this.listen(this.deleteBtn, "click", () => {
-      if (this.selected)
-        this.sendEdit({ action: "delete", id: this.selected.id });
+      if (this.selected) this.deleteFeatures([this.selected.id]);
     });
+    this.listen(this.redoBtn, "click", () =>
+      this.clickPageButton(this.data?.tools?.redo),
+    );
 
     // Right-click: a feature's menu, a search match's, the selected bases',
     // or the base's under the pointer. In the sequence and the maps it is
@@ -2864,7 +3250,10 @@ class SequenceViewer {
           })
         )
           event.preventDefault();
-      } else if (event.key === "/" && !modifier && !event.altKey) {
+      } else if (
+        (event.key === "/" && !modifier && !event.altKey) ||
+        (key === "f" && modifier && !event.altKey && !event.shiftKey)
+      ) {
         event.preventDefault();
         this.findInput.focus();
         this.findInput.select();
@@ -2872,31 +3261,56 @@ class SequenceViewer {
         event.preventDefault();
         this.setSelection(1, this.shownLength);
       } else if (modifier && !event.altKey && key === "c") {
-        if (!this.selRange) return;
+        const bases = this.copyTarget();
+        if (!bases) return;
         event.preventDefault();
-        this.copy(this.selectedBases(), this.copyBtn);
-      } else if (event.key === "Escape" && this.selRange) {
+        this.copy(bases, this.copyBtn);
+      } else if (event.key === "Escape") {
+        // One thing at a time: selected bases or a picked feature, then the
+        // translation shown.
+        if (this.selRange || this.selected) {
+          event.preventDefault();
+          if (this.edgeFocus !== null) this.setSelection(null);
+          else {
+            this.unpick();
+            this.paintSelection();
+            this.updateStatus();
+          }
+        } else if (this.translated) {
+          event.preventDefault();
+          this.translated = null;
+          this.renderSequence(true);
+        }
+      } else if (event.key === "Enter" && !modifier && !event.altKey) {
+        if (!this.selected || !this.editable) return;
         event.preventDefault();
-        this.setSelection(null);
-      } else if (
-        event.shiftKey &&
-        !modifier &&
-        !event.altKey &&
-        this.selRange &&
-        this.selFocus !== null
-      ) {
-        const step = {
-          ArrowLeft: -1,
-          ArrowRight: 1,
-          ArrowUp: -this.perLine,
-          ArrowDown: this.perLine,
-        }[event.key];
-        if (!step) return;
+        this.editPicked();
+      } else if (event.key === "Delete" || event.key === "Backspace") {
+        if (!this.selected || !this.editable || modifier) return;
         event.preventDefault();
-        const focus = clamp(this.selFocus + step, 1, this.shownLength);
-        this.setSelection(this.selAnchor, focus);
-        this.revealPosition(focus);
-      }
+        if (!event.repeat) this.deleteFeatures([this.selected.id]);
+      } else if (this.moveCaret(event)) event.preventDefault();
+    });
+    // Undo and redo work from anywhere on the page but a field or a dialog.
+    this.listen(document, "keydown", (event) => {
+      const key = event.key.toLowerCase();
+      if (!(event.ctrlKey || event.metaKey) || event.altKey) return;
+      if (key !== "z" && key !== "y") return;
+      if (this.mode !== "viewer" || !this.editable || !this.root.isConnected)
+        return;
+      const target = event.target;
+      if (
+        target instanceof HTMLElement &&
+        (target.isContentEditable ||
+          target.closest(
+            'input, textarea, select, [role="dialog"], [data-baseweb="popover"]',
+          ))
+      )
+        return;
+      event.preventDefault();
+      const tools = this.data?.tools || {};
+      const redo = key === "y" || event.shiftKey;
+      this.clickPageButton(redo ? tools.redo : tools.undo);
     });
     this.listen(this.menu, "keydown", (event) => {
       const buttons = [...this.menu.querySelectorAll("button:not(:disabled)")];
@@ -2917,9 +3331,10 @@ class SequenceViewer {
 
     // Copy from the browser's menu bar while the sequence has the focus.
     this.listen(document, "copy", (event) => {
-      if (!this.data || !this.selRange || document.activeElement !== this.seqEl)
-        return;
-      event.clipboardData.setData("text/plain", this.selectedBases());
+      if (!this.data || document.activeElement !== this.seqEl) return;
+      const bases = this.copyTarget();
+      if (!bases) return;
+      event.clipboardData.setData("text/plain", bases);
       event.preventDefault();
     });
 

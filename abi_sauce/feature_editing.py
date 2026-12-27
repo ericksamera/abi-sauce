@@ -7,7 +7,7 @@ coordinates (0-based half-open parts in biological order, see
 ``SequenceFeature``) only when a feature is saved.
 
 Also here: finding open reading frames, the checks shown for a coding
-sequence, and the per-record undo history of feature changes.
+sequence, and the per-record undo and redo history of feature changes.
 """
 
 from __future__ import annotations
@@ -71,6 +71,7 @@ ORF_STARTS: Final[dict[str, tuple[str, ...]]] = {
 }
 
 _HISTORY_KEY: Final[str] = "sample_viewer.feature_history"
+_REDO_KEY: Final[str] = "sample_viewer.feature_redo"
 _HISTORY_LIMIT: Final[int] = 50
 _RANGE_PATTERN: Final[re.Pattern[str]] = re.compile(
     r"^[<>]?(\d+)(?:\s*(?:\.\.|-|–|—|to)\s*[<>]?(\d+))?$"
@@ -515,7 +516,8 @@ def record_translation_table(record: SequenceRecord) -> int:
 
 @dataclass(frozen=True, slots=True)
 class FeatureChange:
-    """A record's features as they were before one change, to undo it."""
+    """A record's features on the other side of one change: as they were before
+    it, to undo it, or as they were after it, to redo it."""
 
     record_name: str
     label: str
@@ -528,9 +530,62 @@ def sequence_digest(record: SequenceRecord) -> str:
     return hashlib.blake2b(record.sequence.encode("utf-8"), digest_size=8).hexdigest()
 
 
-def _history(session_state: SessionState) -> dict[str, list[FeatureChange]]:
-    history = session_state.get(_HISTORY_KEY)
-    return history if isinstance(history, dict) else {}
+def _stacks(session_state: SessionState, key: str) -> dict[str, list[FeatureChange]]:
+    stacks = session_state.get(key)
+    return stacks if isinstance(stacks, dict) else {}
+
+
+def _push(
+    session_state: SessionState, key: str, change: FeatureChange, record: SequenceRecord
+) -> None:
+    """Add a change to a record's stack, dropping any left over from other bases."""
+    stacks = dict(_stacks(session_state, key))
+    digest = sequence_digest(record)
+    kept = [
+        earlier
+        for earlier in stacks.get(change.record_name, [])
+        if earlier.sequence_digest == digest
+    ]
+    stacks[change.record_name] = [*kept, change][-_HISTORY_LIMIT:]
+    session_state[key] = stacks
+
+
+def _last(
+    session_state: SessionState, key: str, record: SequenceRecord, record_name: str
+) -> FeatureChange | None:
+    changes = _stacks(session_state, key).get(record_name, [])
+    if changes and changes[-1].sequence_digest == sequence_digest(record):
+        return changes[-1]
+    return None
+
+
+def _pop(
+    session_state: SessionState, key: str, record: SequenceRecord, record_name: str
+) -> FeatureChange | None:
+    change = _last(session_state, key, record, record_name)
+    stacks = dict(_stacks(session_state, key))
+    if record_name in stacks:
+        if change is None:
+            stacks.pop(record_name)  # left over from other bases
+        else:
+            stacks[record_name] = stacks[record_name][:-1]
+        session_state[key] = stacks
+    return change
+
+
+def _step(
+    session_state: SessionState,
+    record: SequenceRecord,
+    record_name: str,
+    *,
+    source: str,
+    target: str,
+) -> FeatureChange | None:
+    """Take the last change off one stack and put its other side on the other."""
+    change = _pop(session_state, source, record, record_name)
+    if change is not None:
+        _push(session_state, target, replace(change, features=record.features), record)
+    return change
 
 
 def record_feature_change(
@@ -540,50 +595,62 @@ def record_feature_change(
     label: str,
     before: SequenceRecord,
 ) -> None:
-    """Remember a record's features before a change, for Undo."""
-    history = dict(_history(session_state))
-    changes = [
-        change
-        for change in history.get(record_name, [])
-        if change.sequence_digest == sequence_digest(before)
-    ]
-    changes.append(
+    """Remember a record's features before a change, for Undo.
+
+    A new change ends what could be redone.
+    """
+    _push(
+        session_state,
+        _HISTORY_KEY,
         FeatureChange(
             record_name=record_name,
             label=label,
             features=before.features,
             sequence_digest=sequence_digest(before),
-        )
+        ),
+        before,
     )
-    history[record_name] = changes[-_HISTORY_LIMIT:]
-    session_state[_HISTORY_KEY] = history
+    redo = dict(_stacks(session_state, _REDO_KEY))
+    if redo.pop(record_name, None) is not None:
+        session_state[_REDO_KEY] = redo
 
 
 def last_feature_change(
     session_state: SessionState, record: SequenceRecord, record_name: str
 ) -> FeatureChange | None:
     """The change Undo would take back for this record, if any."""
-    changes = _history(session_state).get(record_name, [])
-    if changes and changes[-1].sequence_digest == sequence_digest(record):
-        return changes[-1]
-    return None
+    return _last(session_state, _HISTORY_KEY, record, record_name)
+
+
+def last_undone_feature_change(
+    session_state: SessionState, record: SequenceRecord, record_name: str
+) -> FeatureChange | None:
+    """The undone change Redo would make again for this record, if any."""
+    return _last(session_state, _REDO_KEY, record, record_name)
 
 
 def pop_feature_change(
     session_state: SessionState, record: SequenceRecord, record_name: str
 ) -> FeatureChange | None:
-    """Take the last change off the history and return it, if it is for this record."""
-    change = last_feature_change(session_state, record, record_name)
-    history = dict(_history(session_state))
-    if record_name in history:
-        changes = list(history[record_name])
-        if change is None:
-            history.pop(record_name)  # left over from other bases
-        else:
-            changes.pop()
-            history[record_name] = changes
-        session_state[_HISTORY_KEY] = history
-    return change
+    """Undo: the last change, whose features the record goes back to.
+
+    It is kept for Redo, with the features the record has now.
+    """
+    return _step(
+        session_state, record, record_name, source=_HISTORY_KEY, target=_REDO_KEY
+    )
+
+
+def pop_undone_feature_change(
+    session_state: SessionState, record: SequenceRecord, record_name: str
+) -> FeatureChange | None:
+    """Redo: the change last undone, whose features the record takes again.
+
+    It can then be undone again.
+    """
+    return _step(
+        session_state, record, record_name, source=_REDO_KEY, target=_HISTORY_KEY
+    )
 
 
 def has_feature_changes(
@@ -617,10 +684,12 @@ __all__ = [
     "has_feature_changes",
     "insert_feature",
     "last_feature_change",
+    "last_undone_feature_change",
     "matching_feature",
     "orf_feature",
     "parse_location",
     "pop_feature_change",
+    "pop_undone_feature_change",
     "record_feature_change",
     "record_translation_table",
     "remove_feature",

@@ -254,6 +254,7 @@ def test_alignment_events_flanks_and_context_match_column_scan() -> None:
     assert any(event.event_type == "deletion" for event in result.events)
     assert any(event.event_type == "insertion" for event in result.events)
     for event in result.events:
+        assert event.column_index is not None
         column = event.column_index - 1
         assert (event.flank_q_left, event.flank_q_right) == _scan_flanking_qualities(
             qualities, query_indices, column
