@@ -4,10 +4,11 @@ from collections.abc import Iterable
 from datetime import date, datetime
 from io import BytesIO, StringIO
 import re
+import warnings
 from typing import Literal
 import zipfile
 
-from Bio import SeqIO
+from Bio import BiopythonWarning, SeqIO
 from Bio.Seq import Seq
 from Bio.SeqFeature import CompoundLocation, Reference, SeqFeature, SimpleLocation
 from Bio.SeqRecord import SeqRecord as BioSeqRecord
@@ -20,6 +21,14 @@ from abi_sauce.parsers.sequence_files import (
     feature_name_from_qualifiers,
 )
 from abi_sauce.sequence_viewer import feature_colour
+
+# Said on every GenBank file with a name over 16 letters or ApE's qualifiers.
+# Both are written in full and read back the same.
+for _message in (
+    "Increasing length of locus line to allow long name",
+    "Feature qualifier key '.*' is longer than maximum length",
+):
+    warnings.filterwarnings("ignore", message=_message, category=BiopythonWarning)
 
 
 def to_fasta(record: SequenceRecord, *, line_width: int | None = 80) -> str:
