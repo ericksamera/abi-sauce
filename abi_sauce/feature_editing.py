@@ -19,7 +19,12 @@ from typing import Any, Final, Literal, TypeAlias
 
 from Bio.Data.CodonTable import unambiguous_dna_by_id
 
-from abi_sauce.models import SequenceFeature, SequenceRecord
+from abi_sauce.models import (
+    BaseEdits,
+    GenBankDetails,
+    SequenceFeature,
+    SequenceRecord,
+)
 from abi_sauce.orientation import reverse_complement_sequence
 
 Direction: TypeAlias = Literal["forward", "reverse", "none"]
@@ -515,6 +520,19 @@ def record_translation_table(record: SequenceRecord) -> int:
 
 
 @dataclass(frozen=True, slots=True)
+class BasesState:
+    """What a change to the bases changes on a record, besides its features."""
+
+    sequence: str
+    genbank: GenBankDetails | None
+    edits: BaseEdits | None
+
+
+def _bases_state(record: SequenceRecord) -> BasesState:
+    return BasesState(record.sequence, record.genbank, record.base_edits)
+
+
+@dataclass(frozen=True, slots=True)
 class FeatureChange:
     """A record's features on the other side of one change: as they were before
     it, to undo it, or as they were after it, to redo it."""
@@ -522,7 +540,24 @@ class FeatureChange:
     record_name: str
     label: str
     features: tuple[SequenceFeature, ...]
+    # The bases the change can be taken back (or made again) on.
     sequence_digest: str
+    # For a change to the bases: them too, on its other side.
+    bases: BasesState | None = None
+    # Edits typed in one place are one change: which run of typing this is.
+    group: str | None = None
+
+    def applied_to(self, record: SequenceRecord) -> SequenceRecord:
+        """The record as it is on the change's other side."""
+        if self.bases is None:
+            return replace(record, features=self.features)
+        return replace(
+            record,
+            features=self.features,
+            sequence=self.bases.sequence,
+            genbank=self.bases.genbank,
+            base_edits=self.bases.edits,
+        )
 
 
 def sequence_digest(record: SequenceRecord) -> str:
@@ -536,16 +571,18 @@ def _stacks(session_state: SessionState, key: str) -> dict[str, list[FeatureChan
 
 
 def _push(
-    session_state: SessionState, key: str, change: FeatureChange, record: SequenceRecord
+    session_state: SessionState, key: str, change: FeatureChange, digest: str
 ) -> None:
-    """Add a change to a record's stack, dropping any left over from other bases."""
+    """Add a change to a record's stack.
+
+    ``digest`` is of the bases before it. The changes under it are kept only
+    if the last of them led to those bases: they were made on other bases
+    otherwise (the file was loaded again, say).
+    """
     stacks = dict(_stacks(session_state, key))
-    digest = sequence_digest(record)
-    kept = [
-        earlier
-        for earlier in stacks.get(change.record_name, [])
-        if earlier.sequence_digest == digest
-    ]
+    kept = stacks.get(change.record_name, [])
+    if kept and kept[-1].sequence_digest != digest:
+        kept = []
     stacks[change.record_name] = [*kept, change][-_HISTORY_LIMIT:]
     session_state[key] = stacks
 
@@ -584,7 +621,15 @@ def _step(
     """Take the last change off one stack and put its other side on the other."""
     change = _pop(session_state, source, record, record_name)
     if change is not None:
-        _push(session_state, target, replace(change, features=record.features), record)
+        digest = sequence_digest(record)
+        other_side = replace(
+            change,
+            features=record.features,
+            bases=None if change.bases is None else _bases_state(record),
+            sequence_digest=sequence_digest(change.applied_to(record)),
+            group=None,
+        )
+        _push(session_state, target, other_side, digest)
     return change
 
 
@@ -608,11 +653,51 @@ def record_feature_change(
             features=before.features,
             sequence_digest=sequence_digest(before),
         ),
-        before,
+        sequence_digest(before),
     )
+    _end_redo(session_state, record_name)
+
+
+def _end_redo(session_state: SessionState, record_name: str) -> None:
     redo = dict(_stacks(session_state, _REDO_KEY))
     if redo.pop(record_name, None) is not None:
         session_state[_REDO_KEY] = redo
+
+
+def record_base_change(
+    session_state: SessionState,
+    *,
+    record_name: str,
+    label: str,
+    before: SequenceRecord,
+    after: SequenceRecord,
+    group: str,
+) -> None:
+    """Remember a record before a change to its bases, for Undo.
+
+    A change with the last one's ``group`` joins it, as one step to undo.
+    """
+    last = _last(session_state, _HISTORY_KEY, before, record_name)
+    if last is not None and last.group == group and last.bases is not None:
+        stacks = dict(_stacks(session_state, _HISTORY_KEY))
+        joined = replace(last, label=label, sequence_digest=sequence_digest(after))
+        stacks[record_name] = [*stacks[record_name][:-1], joined]
+        session_state[_HISTORY_KEY] = stacks
+    else:
+        _push(
+            session_state,
+            _HISTORY_KEY,
+            FeatureChange(
+                record_name=record_name,
+                label=label,
+                features=before.features,
+                sequence_digest=sequence_digest(after),
+                bases=_bases_state(before),
+                group=group,
+            ),
+            sequence_digest(before),
+        )
+    _end_redo(session_state, record_name)
 
 
 def last_feature_change(
@@ -670,6 +755,7 @@ __all__ = [
     "ORF_STARTS",
     "TRANSLATION_TABLES",
     "UNDIRECTED_TYPES",
+    "BasesState",
     "CodingCheck",
     "Direction",
     "FeatureChange",
@@ -690,6 +776,7 @@ __all__ = [
     "parse_location",
     "pop_feature_change",
     "pop_undone_feature_change",
+    "record_base_change",
     "record_feature_change",
     "record_translation_table",
     "remove_feature",

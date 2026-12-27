@@ -1852,7 +1852,8 @@ if len(parsed_records) < 2:
 viewer_state = sync_viewer_session_state(
     st.session_state,
     batch_signature=parsed_batch.signature,
-    parsed_record_names=tuple(parsed_records),
+    # Sequences too, so that one picked in the Sequence Viewer stays picked.
+    parsed_record_names=tuple(parsed_batch.parsed_records),
 )
 trim_state = viewer_state.trim_state
 record_names = tuple(parsed_records.keys())

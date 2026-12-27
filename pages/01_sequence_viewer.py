@@ -19,12 +19,17 @@ from streamlit.delta_generator import DeltaGenerator
 from abi_sauce.alignment_state import set_selected_alignment_id
 from abi_sauce.assembly_planning import short_read_names
 from abi_sauce.assembly_state import set_selected_assembly_id
+from abi_sauce.base_editor import (
+    base_editing_for_viewer,
+    handle_base_edits,
+    handle_sequence_trigger,
+    render_base_editor,
+)
 from abi_sauce.call_edit_actions import apply_call_request, restore_call_edits
 from abi_sauce.call_editing import CallEditError
 from abi_sauce.feature_editor import (
     feature_tools_for_viewer,
     features_changed_here,
-    handle_edit_trigger,
     render_feature_editor,
     render_feature_tools,
 )
@@ -509,22 +514,29 @@ def _render_sequence_record(record_name: str, header: DeltaGenerator) -> None:
             render_feature_tools(record_name, record)
 
     render_feature_editor(record_name, _SAMPLE_FEATURE_SELECTION_KEY)
+    render_base_editor(record_name)
     render_sequence_viewer(
         payload,
         key=_SAMPLE_SEQUENCE_VIEWER_KEY,
         select=feature_selection_for(selection, record_name),
         on_edit=partial(
-            handle_edit_trigger,
+            handle_sequence_trigger,
             record_name,
             _SAMPLE_SEQUENCE_VIEWER_KEY,
             _SAMPLE_FEATURE_SELECTION_KEY,
         ),
+        bases=base_editing_for_viewer(record_name, record),
+        on_bases=partial(handle_base_edits, record_name, _SAMPLE_SEQUENCE_VIEWER_KEY),
         panes=True,
         on_orientation=_apply_sequence_viewer_orientation,
         unsaved=(
-            "Features changed here: download GenBank to keep them"
-            if features_changed_here(record_name, record)
-            else None
+            "Bases changed here: download GenBank to keep them"
+            if record.base_edits is not None
+            else (
+                "Features changed here: download GenBank to keep them"
+                if features_changed_here(record_name, record)
+                else None
+            )
         ),
         tools=feature_tools_for_viewer(record_name, record),
         toolbar_into=_PAGE_HEADER_KEY,

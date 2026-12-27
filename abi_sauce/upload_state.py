@@ -156,7 +156,7 @@ def _carry_over(
     previous: SequenceRecord | None,
 ) -> SequenceRecord:
     """Freshly parsed ``record`` with what was chosen for it before, if it is
-    the same read: its orientation, its edited features and its edited calls."""
+    the same read: its orientation, its edited features, calls and bases."""
     if previous is None:
         return record
     if previous.call_edits is not None:
@@ -164,6 +164,17 @@ def _carry_over(
         if base is None or not can_edit_calls(record) or base_calls_of(record) != base:
             return record
         record = apply_call_edits(record, previous.call_edits)
+    elif previous.base_edits is not None:
+        if previous.base_edits.loaded != record.sequence:
+            return record
+        return replace(
+            record,
+            sequence=previous.sequence,
+            orientation=previous.orientation,
+            features=previous.features,
+            genbank=previous.genbank,
+            base_edits=previous.base_edits,
+        )
     elif previous.sequence != record.sequence:
         return record
     if (

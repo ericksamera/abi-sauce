@@ -13,6 +13,7 @@ import hashlib
 from collections.abc import Mapping
 from typing import Any, Final
 
+from Bio.Data.CodonTable import unambiguous_dna_by_id
 from Bio.Seq import Seq
 
 from abi_sauce.models import SequenceFeature, SequenceRecord
@@ -147,6 +148,43 @@ def translate_feature(
     }
 
 
+def codon_letters(table: int) -> str | None:
+    """A translation table as 64 letters, for TTT, TTC, TTA… (bases in the
+    order TCAG)."""
+    codon_table = unambiguous_dna_by_id.get(table)
+    if codon_table is None:
+        return None
+    return "".join(
+        codon_table.forward_table.get(a + b + c, "*")
+        for a in "TCAG"
+        for b in "TCAG"
+        for c in "TCAG"
+    )
+
+
+def _shown_typed(record: SequenceRecord) -> list[list[int]]:
+    """Ranges typed here, 1-based inclusive on the shown strand."""
+    if record.base_edits is None:
+        return []
+    length = len(record.sequence)
+    if record.orientation == "reverse_complement":
+        return [
+            [length - end + 1, length - start]
+            for start, end in reversed(record.base_edits.typed)
+        ]
+    return [[start + 1, end] for start, end in record.base_edits.typed]
+
+
+def _shown_cuts(record: SequenceRecord) -> list[int]:
+    """Edges where bases were deleted here, on the shown strand."""
+    if record.base_edits is None:
+        return []
+    if record.orientation == "reverse_complement":
+        length = len(record.sequence)
+        return [length - cut for cut in reversed(record.base_edits.cuts)]
+    return list(record.base_edits.cuts)
+
+
 def build_sequence_viewer_payload(
     record: SequenceRecord,
     *,
@@ -180,6 +218,8 @@ def build_sequence_viewer_payload(
                 "colour": feature_colour(feature),
                 "note": feature.note,
                 "translation": translate_feature(record, feature),
+                "table": feature.translation_table,
+                "codon_start": feature.codon_start,
             }
         )
 
@@ -194,6 +234,19 @@ def build_sequence_viewer_payload(
         "length": length,
         "sequence": sequence,
         "features": features,
+        # The codes the coding features use, for a translation drawn as the
+        # bases are typed.
+        "codes": {
+            str(table): letters
+            for table in sorted({item.translation_table for item in record.features})
+            if (letters := codon_letters(table)) is not None
+        },
+        # What was edited here: ranges typed, and edges where bases were cut.
+        "typed": _shown_typed(record),
+        "cuts": _shown_cuts(record),
+        "sequence_key": hashlib.blake2b(
+            f"{record.base_edits is not None}{sequence}".encode(), digest_size=8
+        ).hexdigest(),
         # Changes whenever a feature does, so the view redraws after an edit.
         "features_key": hashlib.blake2b(
             repr(record.features).encode("utf-8"), digest_size=8
@@ -275,6 +328,7 @@ __all__ = [
     "SOURCE_FORMAT_LABELS",
     "SEQUENCE_VIEWER_PAYLOAD_VERSION",
     "build_sequence_viewer_payload",
+    "codon_letters",
     "feature_colour",
     "feature_dna",
     "feature_selection_for",

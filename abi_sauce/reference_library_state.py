@@ -125,6 +125,24 @@ def store_reference(
     return stored_reference
 
 
+def forget_reference(
+    session_state: SessionStateWriter, *, name: str, reference_text: str
+) -> None:
+    """Drop a stored reference that is out of date. Alignments made with it
+    keep their own copy of its text."""
+    references_by_id = read_reference_library_state(session_state).references_by_id
+    kept = {
+        reference_id: reference
+        for reference_id, reference in references_by_id.items()
+        if (reference.name, reference.reference_text)
+        != (name.strip(), reference_text.strip())
+    }
+    if len(kept) != len(references_by_id):
+        write_reference_library_state(
+            session_state, ReferenceLibraryState(references_by_id=kept)
+        )
+
+
 def clear_reference_library_state(session_state: SessionStateWriter) -> None:
     """Remove the reusable reference library from session storage."""
     session_state.pop(_REFERENCES_BY_ID_SESSION_KEY, None)

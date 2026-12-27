@@ -313,6 +313,31 @@
   animation: abi-sv-blink 1.1s steps(1) infinite;
 }
 
+/* Bases typed here, and where some were deleted: as edited calls are marked in
+   the trace viewer. */
+.abi-sv-typed {
+  height: 2px;
+  background: #3b82f6;
+  pointer-events: none;
+}
+
+.abi-sv-cut {
+  width: 2px;
+  margin-left: -1px;
+  background: #ef4444;
+}
+
+/* The bases are unlocked. */
+.abi-sv-editing .abi-sv-seq {
+  border-color: var(--st-primary-color);
+  cursor: text;
+}
+
+.abi-sv-bases-btn[aria-pressed="true"] {
+  border-color: var(--st-primary-color);
+  color: var(--st-primary-color);
+}
+
 @keyframes abi-sv-blink {
   50% {
     opacity: 0;
@@ -615,6 +640,12 @@
   flex: 1 1 320px;
   min-width: 220px;
   max-width: 460px;
+}
+
+/* In the header row there is less room, and a second row would move the
+   sequence down as Undo comes and goes. */
+.abi-sv-lifted .abi-sv-findbox {
+  min-width: 140px;
 }
 
 .abi-sv-findbox .abi-tv-find {

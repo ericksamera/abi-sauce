@@ -14,6 +14,10 @@ In the viewer, ``on_edit`` turns on Add feature (for the selected bases), Edit
 and Delete, in the status bar and a right-click menu. Each sends the
 ``edit_feature`` trigger; read it with ``read_edit_request``.
 
+With ``bases`` and ``on_bases`` it also offers Edit bases. Once unlocked, each
+edit is drawn as it is typed and sent as the ``edit_bases`` trigger; read it
+with ``read_base_edits_request``.
+
 With ``panes``, the viewer fills the window below its top: the sequence is the
 main pane (a circular record's loops when scrolled past either end), and the
 map, the circular map and the feature table are tabs of a bottom pane. With
@@ -65,6 +69,8 @@ def render_sequence_viewer(
     unsaved: str | None = None,
     tools: Mapping[str, str | None] | None = None,
     toolbar_into: str | None = None,
+    bases: Mapping[str, Any] | None = None,
+    on_bases: Callable[[], None] | None = None,
 ) -> None:
     """Mount the sequence view for one plain sequence record.
 
@@ -77,6 +83,8 @@ def render_sequence_viewer(
     Ctrl+Shift+Z, click those buttons, which the page can hide.
     With ``toolbar_into`` (a container's key), the toolbar moves up into that
     row of the page when it fits there.
+    ``bases`` says whether the bases are unlocked and what the last edit did
+    (``base_editor.base_editing_for_viewer``).
     Nothing may follow a viewer with ``panes`` on the page.
     """
     data = {
@@ -89,12 +97,15 @@ def render_sequence_viewer(
         "can_orient": on_orientation is not None and mode == "viewer",
         "unsaved": unsaved,
         "tools": dict(tools) if tools is not None else None,
+        "bases": dict(bases) if bases is not None and on_bases is not None else None,
         "toolbar_into": toolbar_into if panes and mode == "viewer" else None,
     }
     callbacks: dict[str, Any] = {
         "on_feature_change": on_feature,
         "on_edit_feature_change": on_edit,
     }
+    if on_bases is not None:
+        callbacks["on_edit_bases_change"] = on_bases
     if on_orientation is not None:
         callbacks["on_orientation_change"] = on_orientation
     _sequence_viewer(
@@ -137,6 +148,7 @@ def read_edit_request(key: str) -> dict[str, Any] | None:
     ``"direction"`` when it came from a search match; ``{"action": "add",
     "matches": [(start, end, direction), ...]}`` for a feature at every match;
     ``{"action": "edit", "id": int}``; or ``{"action": "delete", "ids": [int]}``.
+    For the bases: ``{"action": "unlock" | "lock" | "mark"}``.
     """
     component_state = st.session_state.get(key)
     if component_state is None:
@@ -160,6 +172,8 @@ def parse_edit_request(value: object) -> dict[str, Any] | None:
             number if isinstance(number, int) and not isinstance(number, bool) else None
         )
 
+    if action in ("unlock", "lock", "mark"):
+        return {"action": action}
     if action == "add":
         if "matches" in value:
             return _parse_matches(value.get("matches"))
@@ -192,6 +206,46 @@ def parse_edit_request(value: object) -> dict[str, Any] | None:
     return None
 
 
+def read_base_edits_request(key: str) -> dict[str, Any] | None:
+    """Return the edits to the bases the viewer sent, if that caused the rerun."""
+    component_state = st.session_state.get(key)
+    if component_state is None:
+        return None
+    if isinstance(component_state, Mapping):
+        value = component_state.get("edit_bases")
+    else:
+        value = getattr(component_state, "edit_bases", None)
+    return parse_base_edits_request(value)
+
+
+def parse_base_edits_request(value: object) -> dict[str, Any] | None:
+    """Check a value sent as the edits trigger; None unless it is well formed.
+
+    ``{"record": str, "client": str, "edits": [{"seq", "group", "start",
+    "end", "length", "text"}]}``: edges on the shown strand, ``length`` the
+    sequence's before the edit.
+    """
+    if not isinstance(value, Mapping):
+        return None
+    record, client, edits = (value.get(k) for k in ("record", "client", "edits"))
+    if not isinstance(record, str) or not isinstance(client, str):
+        return None
+    if not isinstance(edits, list) or not edits:
+        return None
+    parsed: list[dict[str, Any]] = []
+    for edit in edits:
+        if not isinstance(edit, Mapping) or not isinstance(edit.get("text"), str):
+            return None
+        numbers = {k: edit.get(k) for k in ("seq", "group", "start", "end", "length")}
+        if not all(
+            isinstance(number, int) and not isinstance(number, bool) and number >= 0
+            for number in numbers.values()
+        ):
+            return None
+        parsed.append({**numbers, "text": edit["text"]})
+    return {"record": record, "client": client, "edits": parsed}
+
+
 def _parse_matches(matches: object) -> dict[str, Any] | None:
     if not isinstance(matches, list) or not 1 <= len(matches) <= MAX_MATCH_FEATURES:
         return None
@@ -213,7 +267,9 @@ def _parse_matches(matches: object) -> dict[str, Any] | None:
 
 __all__ = [
     "MAX_MATCH_FEATURES",
+    "parse_base_edits_request",
     "parse_edit_request",
+    "read_base_edits_request",
     "read_edit_request",
     "read_feature_request",
     "read_sequence_orientation_request",

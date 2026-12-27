@@ -16,6 +16,10 @@
 // keys to extend, Ctrl/Cmd + A for all, Esc to clear. In the sequence and the
 // maps the right-click menu is always the viewer's (Shift + right-click gives
 // the browser's own).
+// Bases are locked until Edit bases (data.bases.editing). Then letters, Delete,
+// Backspace, cut and paste change them: each edit is drawn at once and sent as
+// the "edit_bases" trigger, numbered, until the page answers with the last
+// number it made (data.bases.ack).
 // Mounted with st.components.v2 (isolate_styles=False). Positions are 1-based
 // on the shown strand.
 
@@ -108,6 +112,15 @@ const COMPLEMENT = {
   V: "B",
   N: "N",
 };
+
+// Codons in a translation table's 64 letters: TTT, TTC, TTA, TTG, TCT…
+const CODON_ORDER = "TCAG";
+const BASE_LETTERS = new Set("ACGTURYKMSWBDHVN");
+// Edits typed this close together (ms) go to the page together.
+const SEND_AFTER = 40;
+// No answer for this long (ms): send them again.
+const RESEND_AFTER = 5000;
+const SAY_MS = 6000;
 
 const clamp = (value, lo, hi) => Math.max(lo, Math.min(hi, value));
 const fmt = (number) => number.toLocaleString("en-US");
@@ -264,6 +277,184 @@ function findMatches(sequence, rawQuery) {
   return [...found.values()].sort((a, b) => a[0] - b[0]);
 }
 
+// ---- editing bases: the same rules as abi_sauce/base_editing.py -----------
+
+// Where a range (edges [first, last]) is after the bases between two edges
+// became `added` others; null once none of it is left. Shown the other way
+// round (turned), an edge inside them keeps its place from their far end.
+function movedRange([first, last], start, end, added, turned) {
+  const shift = added - (end - start);
+  const inside = (edge) =>
+    turned
+      ? start + added - Math.min(end - edge, added)
+      : start + Math.min(edge - start, added);
+  const a =
+    first < start || (first === start && end > start)
+      ? first
+      : first >= end
+        ? first + shift
+        : inside(first);
+  const b = last <= start ? last : last >= end ? last + shift : inside(last);
+  return b > a ? [a, b] : null;
+}
+
+function movedParts(parts, start, end, added, data) {
+  const { length } = data;
+  const circular = data.topology === "circular";
+  const turned = data.orientation === "reverse_complement";
+  const edges = parts.map(([a, b]) => [a - 1, b]);
+  let moved = null;
+  if (start === end && added) {
+    // Typed where two parts of a feature meet: inside the feature.
+    const atOrigin = circular && (start === 0 || start === length);
+    const left = edges.findIndex(([, b]) => b === (atOrigin ? length : start));
+    const right = edges.findIndex(([a]) => a === (atOrigin ? 0 : start));
+    if (left >= 0 && right >= 0 && left !== right) {
+      const grown = (atOrigin ? start === 0 : turned) ? right : left;
+      moved = edges.map(([a, b], k) =>
+        k === grown
+          ? [a, b + added]
+          : a >= start
+            ? [a + added, b + added]
+            : [a, b],
+      );
+    }
+  }
+  moved ??= edges
+    .map((range) => movedRange(range, start, end, added, turned))
+    .filter(Boolean);
+  return moved.map(([a, b]) => [a + 1, b]);
+}
+
+// The payload as it will be once the page has made an edit.
+function withEdit(data, { start, end, text }) {
+  const added = text.length;
+  const shift = added - (end - start);
+  const sequence =
+    data.sequence.slice(0, start) + text + data.sequence.slice(end);
+  const next = { ...data, sequence, length: sequence.length };
+  next.features = data.features
+    .map((feature) => {
+      const parts = movedParts(feature.parts, start, end, added, data);
+      if (!parts.length) return null;
+      const moved = {
+        ...feature,
+        was: feature.was ?? feature.id,
+        parts,
+        start: Math.min(...parts.map(([a]) => a)),
+        end: Math.max(...parts.map(([, b]) => b)),
+        length: parts.reduce((sum, [a, b]) => sum + b - a + 1, 0),
+      };
+      if (
+        (feature.translation || feature.type === "CDS") &&
+        feature.start - 1 <= end &&
+        feature.end >= start
+      )
+        moved.translation = translated(moved, next);
+      return moved;
+    })
+    .filter(Boolean)
+    // The page numbers what is left the same way.
+    .map((feature, id) => ({ ...feature, id }));
+  const typed = [];
+  let fromFile = end - start;
+  for (const [first, last] of data.typed || []) {
+    const a = first - 1;
+    fromFile -= Math.max(0, Math.min(last, end) - Math.max(a, start));
+    if (a < start) typed.push([a, Math.min(last, start)]);
+    if (last > end) typed.push([Math.max(a, end) + shift, last + shift]);
+  }
+  if (added) typed.push([start, start + added]);
+  typed.sort((x, y) => x[0] - y[0]);
+  next.typed = typed
+    .reduce((merged, [a, b]) => {
+      const before = merged[merged.length - 1];
+      if (before && a <= before[1]) before[1] = Math.max(before[1], b);
+      else merged.push([a, b]);
+      return merged;
+    }, [])
+    .map(([a, b]) => [a + 1, b]);
+  const cuts = data.cuts || [];
+  next.cuts = cuts
+    .filter((cut) => cut <= start || cut >= end)
+    .map((cut) => (cut <= start ? cut : cut + shift));
+  if (!added && (fromFile || cuts.some((cut) => cut > start && cut < end)))
+    next.cuts.push(start);
+  next.cuts = [...new Set(next.cuts)];
+  return next;
+}
+
+// A coding feature's translation, until the page's own comes.
+function translated(feature, { sequence, codes }) {
+  const letters = codes?.[feature.table];
+  if (!letters) return null;
+  const dna = feature.parts
+    .map(([a, b]) => {
+      const piece = sequence.slice(a - 1, b);
+      return feature.strand === -1 ? reverseComplement(piece) : piece;
+    })
+    .join("")
+    .slice(feature.codon_start - 1);
+  let protein = "";
+  for (let k = 0; k + 3 <= dna.length; k += 3) {
+    const [a, b, c] = [0, 1, 2].map((n) => CODON_ORDER.indexOf(dna[k + n]));
+    protein += a < 0 || b < 0 || c < 0 ? "X" : letters[16 * a + 4 * b + c];
+  }
+  if (!protein) return null;
+  const stop = protein.indexOf("*");
+  return {
+    codon_start: feature.codon_start,
+    tone: "ok",
+    protein,
+    amino_acids: stop < 0 ? protein.length : stop,
+    note: null,
+  };
+}
+
+// Pasted text as bases: FASTA headers, numbers and spaces taken out. Returns
+// {bases} or {problem}.
+function readPaste(text) {
+  const lines = text.split(/\r?\n/);
+  if (lines.filter((line) => /^\s*>/.test(line)).length > 1)
+    return { problem: "That is more than one FASTA record" };
+  const bases = lines
+    .filter((line) => !/^\s*>/.test(line))
+    .join("")
+    .replace(/\bORIGIN\b/i, "")
+    .replace(/[\s\d/]+/g, "")
+    .toUpperCase()
+    .replaceAll("U", "T");
+  const other = [...new Set(bases)].filter((base) => !BASE_LETTERS.has(base));
+  if (other.length)
+    return { problem: `Not DNA letters: ${other.slice(0, 8).join(" ")}` };
+  return bases ? { bases } : { problem: "Nothing to paste" };
+}
+
+// Where the caret goes when the bases change from under it (an undo): after
+// what changed. In a run of one base that is several places: the one that goes
+// with where the caret was, if it is one of them.
+function changedEdge(before, after, caret) {
+  const edge = caret === null ? -1 : caret + after.length - before.length;
+  if (edge >= 0) {
+    const kept = Math.min(edge, caret);
+    if (
+      before.slice(0, kept) === after.slice(0, kept) &&
+      before.slice(caret) === after.slice(edge)
+    )
+      return edge;
+  }
+  const most = Math.min(before.length, after.length);
+  let head = 0;
+  while (head < most && before[head] === after[head]) head += 1;
+  let tail = 0;
+  while (
+    tail < most - head &&
+    before[before.length - 1 - tail] === after[after.length - 1 - tail]
+  )
+    tail += 1;
+  return after.length - tail;
+}
+
 function niceStep(length, targetTicks) {
   const rough = length / targetTicks;
   const magnitude = 10 ** Math.floor(Math.log10(Math.max(rough, 1)));
@@ -334,6 +525,7 @@ const TEMPLATE = `
         </span>
         <button type="button" class="abi-tv-btn abi-sv-undo" hidden>↶ Undo</button>
         <button type="button" class="abi-tv-btn abi-sv-redo" hidden>↷ Redo</button>
+        <button type="button" class="abi-tv-btn abi-sv-bases-btn" aria-pressed="false" hidden>Edit bases</button>
         <span class="abi-sv-drop" data-drop="copy">
           <button type="button" class="abi-tv-btn abi-sv-drop-btn abi-sv-copy" aria-haspopup="menu" aria-expanded="false">Copy ▾</button>
           <div class="abi-tv-menu abi-sv-pop" role="menu" hidden></div>
@@ -347,6 +539,7 @@ const TEMPLATE = `
       <div class="abi-tv-status abi-sv-status">
         <span class="abi-sv-detail"></span>
         <span class="abi-sv-note"></span>
+        <button type="button" class="abi-tv-btn abi-sv-mark" title="Add a variation feature over this change, with what was there in its note" hidden>Mark as a feature</button>
         <button type="button" class="abi-tv-btn abi-sv-save" hidden>Download GenBank</button>
         <span class="abi-tv-sel"></span>
         <span class="abi-tv-spacer"></span>
@@ -407,6 +600,8 @@ class SequenceViewer {
     this.undoBtn = $(".abi-sv-undo");
     this.redoBtn = $(".abi-sv-redo");
     this.saveBtn = $(".abi-sv-save");
+    this.basesBtn = $(".abi-sv-bases-btn");
+    this.markBtn = $(".abi-sv-mark");
     this.drops = Object.fromEntries(
       [...this.root.querySelectorAll(".abi-sv-drop")].map((drop) => [
         drop.dataset.drop,
@@ -493,6 +688,19 @@ class SequenceViewer {
     // An edge between two lines is the end of one and the start of the next:
     // whether the caret shows at the end.
     this.caretAtLineEnd = false;
+    // Editing bases: edits the page hasn't answered yet, numbered for this
+    // viewer; what waits for them to be; and the run of typing they belong to
+    // (one step to undo), which goes on while the caret is where it left it.
+    this.client = Math.random().toString(36).slice(2);
+    this.pending = [];
+    this.lastSeq = 0;
+    this.sentSeq = 0;
+    this.ackSeq = 0;
+    this.waiting = [];
+    this.holding = null;
+    this.run = { group: 0, kind: null, edge: null };
+    this.editFrame = 0;
+    this.said = null;
     this.selDrag = null;
     this.paintedSel = null;
     this.suppressClick = false;
@@ -520,7 +728,11 @@ class SequenceViewer {
     this.modalEl.remove();
     this.resizeObserver?.disconnect();
     clearTimeout(this.settleTimer);
+    clearTimeout(this.sendTimer);
+    clearTimeout(this.holdTimer);
+    clearTimeout(this.sayTimer);
     cancelAnimationFrame(this.scrollFrame);
+    cancelAnimationFrame(this.editFrame);
     for (const remove of this.listeners) remove();
     this.listeners = [];
     this.root.remove();
@@ -528,9 +740,11 @@ class SequenceViewer {
 
   // ---- data -------------------------------------------------------------
 
-  update(data, setTriggerValue) {
-    if (!data || !data.sequence) return;
+  update(payload, setTriggerValue) {
+    if (!payload || !payload.sequence) return;
     this.setTrigger = setTriggerValue || null;
+    const wasEditing = this.editingBases();
+    const data = this.takeAnswer(payload);
     const mode = data.mode === "features" ? "features" : "viewer";
     const editable = mode === "viewer" && Boolean(data.editable);
     this.setPanes(mode === "viewer" && data.panes === true);
@@ -538,7 +752,7 @@ class SequenceViewer {
     this.orientEl.hidden = !(mode === "viewer" && data.can_orient);
     this.rcInput.checked = data.orientation === "reverse_complement";
     this.rcInput.disabled = false;
-    const signature = `${mode}\u0000${data.record}\u0000${data.orientation}\u0000${data.length}\u0000${data.features.length}\u0000${data.features_key ?? ""}\u0000${data.sequence.slice(0, 64)}`;
+    const signature = `${mode}\u0000${data.record}\u0000${data.orientation}\u0000${data.length}\u0000${data.features.length}\u0000${data.features_key ?? ""}\u0000${data.sequence_key ?? ""}\u0000${this.pending.at(-1)?.seq ?? ""}`;
     if (signature !== this.signature) {
       this.signature = signature;
       this.mode = mode;
@@ -547,12 +761,20 @@ class SequenceViewer {
       this.load(data);
     } else {
       if (editable !== this.editable) this.editable = editable;
-      this.data = { ...this.data, unsaved: data.unsaved, tools: data.tools };
+      this.data = {
+        ...this.data,
+        unsaved: data.unsaved,
+        tools: data.tools,
+        bases: data.bases,
+      };
       this.updateStatus();
       // A rerun can change what sits above the view (a notice, say).
       this.fitToWindow();
     }
     this.applySelection(data);
+    if (this.editingBases() && !wasEditing) this.beginEditing();
+    this.root.classList.toggle("abi-sv-editing", this.editingBases());
+    this.afterAnswer(data);
     // On a first mount the page may not have laid out yet.
     if (this.panes) requestAnimationFrame(() => this.fitToWindow());
   }
@@ -800,12 +1022,28 @@ class SequenceViewer {
   // Click one of the page's own buttons (the feature tools, hidden in the
   // header row) by its widget key.
   clickPageButton(key) {
-    const button = key
-      ? document.querySelector(`.st-key-${cssKey(key)} button`)
-      : null;
-    if (!button || button.disabled) return false;
-    button.click();
-    return true;
+    this.whenSaved(() => {
+      const button = key
+        ? document.querySelector(`.st-key-${cssKey(key)} button`)
+        : null;
+      if (button && !button.disabled) button.click();
+    });
+  }
+
+  // Undo or redo: keys typed before its answer wait for it.
+  stepHistory(redo) {
+    this.whenSaved(() => {
+      const tools = this.data?.tools || {};
+      const key = redo ? tools.redo : tools.undo;
+      if (!key) return;
+      if (this.editingBases()) {
+        this.holding = this.answerKey(this.data);
+        clearTimeout(this.holdTimer);
+        this.holdTimer = setTimeout(() => this.release(), 3000);
+      }
+      const button = document.querySelector(`.st-key-${cssKey(key)} button`);
+      button?.click();
+    });
   }
 
   fillToolsMenu(pop) {
@@ -827,7 +1065,7 @@ class SequenceViewer {
       this.dropItem(
         "Download GenBank",
         this.data?.unsaved
-          ? "keeps the features changed here"
+          ? "keeps what was changed here"
           : "for ApE, SnapGene, Benchling",
         () => this.clickPageButton(tools.genbank),
         !tools.genbank,
@@ -837,7 +1075,7 @@ class SequenceViewer {
       items.push(el("div", "abi-tv-menu-rule"));
       items.push(
         this.dropItem(tools.undo_label, "Ctrl+Z", () =>
-          this.clickPageButton(tools.undo),
+          this.stepHistory(false),
         ),
       );
     }
@@ -845,7 +1083,7 @@ class SequenceViewer {
       if (!tools.undo_label) items.push(el("div", "abi-tv-menu-rule"));
       items.push(
         this.dropItem(tools.redo_label, "Ctrl+Shift+Z", () =>
-          this.clickPageButton(tools.redo),
+          this.stepHistory(true),
         ),
       );
     }
@@ -960,12 +1198,7 @@ class SequenceViewer {
       "abi-sv-mode-features",
       this.mode === "features",
     );
-    this.shownLength = Math.min(data.length, MAX_BASES);
-    this.features = data.features.map((feature) => ({
-      ...feature,
-      textColour: this.readableOn(feature.colour),
-    }));
-    this.assignLanes();
+    this.takeFeatures();
     const own = (feature) =>
       (feature && this.features.find((item) => item.id === feature.id)) || null;
     this.selected = own(place?.selected);
@@ -994,6 +1227,19 @@ class SequenceViewer {
     this.runFind(place?.hitIndex ?? -1);
     this.updateStatus();
     this.fitToWindow();
+    if (place?.changed) {
+      this.run.edge = null;
+      this.revealEdge(this.edgeFocus);
+    }
+  }
+
+  takeFeatures() {
+    this.shownLength = Math.min(this.data.length, MAX_BASES);
+    this.features = this.data.features.map((feature) => ({
+      ...feature,
+      textColour: feature.textColour ?? this.readableOn(feature.colour),
+    }));
+    this.assignLanes();
   }
 
   // What to keep when the same record comes back from a rerun: where the pane
@@ -1001,15 +1247,15 @@ class SequenceViewer {
   // the other way round, all of it is mirrored. Null for another record.
   keptPlace(data) {
     const old = this.data;
-    if (
-      !old ||
-      this.mode !== "viewer" ||
-      old.record !== data.record ||
-      old.length !== data.length
-    )
+    if (!old || this.mode !== "viewer" || old.record !== data.record)
       return null;
     const flipped = old.orientation !== data.orientation;
-    if (!flipped && old.sequence !== data.sequence) return null;
+    if (flipped && old.length !== data.length) return null;
+    // Other bases than it had: an edit undone, redone or refused.
+    const changed = !flipped && old.sequence !== data.sequence;
+    const caret = changed
+      ? changedEdge(old.sequence, data.sequence, this.edgeFocus)
+      : null;
     const length = data.length;
     if (flipped && this.shownLength !== length) return null;
     // The middle of the view stays in the middle when it is turned round.
@@ -1045,9 +1291,10 @@ class SequenceViewer {
     const translated = again(this.translated);
     return {
       hold,
-      anchor: edge(this.edgeAnchor),
-      focus: edge(this.edgeFocus),
-      selected: again(this.selected),
+      changed,
+      anchor: caret ?? edge(this.edgeAnchor),
+      focus: caret ?? edge(this.edgeFocus),
+      selected: changed ? null : again(this.selected),
       translated: translated?.translation ? translated : null,
       hitIndex: flipped ? -1 : this.hitIndex,
     };
@@ -1450,6 +1697,23 @@ class SequenceViewer {
     bases.dataset.start = String(start);
     bases.style.top = `${y}px`;
     body.appendChild(bases);
+    // What was typed here, underlined, and a bar where bases were deleted.
+    for (const [a, b] of data.typed || []) {
+      const from = Math.max(a, start);
+      const to = Math.min(b, end);
+      if (from > to) continue;
+      const mark = el("span", "abi-sv-typed");
+      mark.style.cssText = `top:${y + ROW.bases - 3}px;left:${ch(from)};width:${width(from, to)}`;
+      body.appendChild(mark);
+    }
+    for (const cut of data.cuts || []) {
+      const last = cut === this.shownLength && cut === end;
+      if (!(cut >= start - 1 && cut < end) && !last) continue;
+      const mark = el("span", "abi-sv-cut");
+      mark.title = "Bases were deleted here";
+      mark.style.cssText = `top:${y}px;left:${ch(cut + 1)};height:${ROW.bases}px`;
+      body.appendChild(mark);
+    }
     y += ROW.bases;
 
     if (prefs.bothStrands) {
@@ -2125,6 +2389,19 @@ class SequenceViewer {
           ),
         );
       }
+    } else if (this.editingBases()) {
+      const note = data.bases.note;
+      this.detailEl.textContent = note
+        ? note.label
+        : "Editing bases: click where to type, or drag over bases to replace them";
+      for (const text of note?.effects || [])
+        this.noteEl.appendChild(
+          el(
+            "span",
+            `abi-tv-badge abi-tv-badge-${note.warning ? "warning" : "info"}`,
+            text,
+          ),
+        );
     } else {
       const summary = [`${fmt(data.length)} bp`, data.topology];
       if (this.looping) summary.push("scrolls round past the origin");
@@ -2138,6 +2415,27 @@ class SequenceViewer {
           el("span", "abi-tv-badge abi-tv-badge-warning", data.unsaved),
         );
     }
+    if (this.said)
+      this.noteEl.replaceChildren(
+        el("span", "abi-tv-badge abi-tv-badge-warning abi-sv-said", this.said),
+      );
+    const bases = data.bases;
+    this.markBtn.hidden = !(
+      this.editingBases() &&
+      !feature &&
+      bases.note?.marks
+    );
+    this.basesBtn.hidden = !(this.editable && bases);
+    this.basesBtn.textContent = bases?.editing
+      ? "✓ Done editing"
+      : "Edit bases";
+    this.basesBtn.setAttribute("aria-pressed", String(Boolean(bases?.editing)));
+    this.basesBtn.disabled = Boolean(bases?.locked_because);
+    this.basesBtn.title =
+      bases?.locked_because ||
+      (bases?.editing
+        ? "Lock the bases again"
+        : "Unlock the bases, to type, delete and paste in the sequence");
     this.copyDnaBtn.hidden = !feature;
     this.copyProteinBtn.hidden = !feature?.translation;
     const hit = this.selRange || feature ? null : this.hits[this.hitIndex];
@@ -2159,7 +2457,11 @@ class SequenceViewer {
         ? `Copy ${feature.name} (Ctrl/Cmd + C), or the whole sequence`
         : "Copy the sequence, or as FASTA";
     const tools = data.tools || {};
-    this.saveBtn.hidden = !(data.unsaved && tools.genbank);
+    this.saveBtn.hidden = !(
+      data.unsaved &&
+      tools.genbank &&
+      !(feature && this.editingBases())
+    );
     this.drops.tools.el.hidden = !(
       this.editable &&
       (tools.add || tools.orfs || tools.genbank)
@@ -2606,7 +2908,305 @@ class SequenceViewer {
 
   sendEdit(request) {
     if (!this.editable || !this.setTrigger) return;
-    this.setTrigger("edit_feature", { ...request, nonce: Date.now() });
+    this.whenSaved(() =>
+      this.setTrigger?.("edit_feature", { ...request, nonce: Date.now() }),
+    );
+  }
+
+  // ---- editing bases --------------------------------------------------------
+
+  editingBases() {
+    return Boolean(this.editable && this.data?.bases?.editing);
+  }
+
+  toggleEditing() {
+    this.sendEdit({ action: this.editingBases() ? "lock" : "unlock" });
+    this.seqEl.focus({ preventScroll: true });
+  }
+
+  // Just unlocked: a caret, never a selection, so that the first letter typed
+  // can't replace a whole feature.
+  beginEditing() {
+    this.said = null;
+    const edge =
+      this.edgeFocus === null
+        ? (this.viewRange?.[0] ?? 1) - 1
+        : Math.min(this.edgeAnchor ?? this.edgeFocus, this.edgeFocus);
+    this.setEdges(clamp(edge, 0, this.shownLength));
+    this.updateStatus();
+    // The dialog that asked takes the focus with it as it goes.
+    for (const wait of [0, 300, 700])
+      setTimeout(() => {
+        const at = document.activeElement;
+        if (!at || at === document.body || at.closest?.(".abi-sv-toolbar"))
+          this.seqEl.focus({ preventScroll: true });
+      }, wait);
+  }
+
+  // A line in the status bar for a few seconds: why a key did nothing.
+  say(text) {
+    this.said = text;
+    clearTimeout(this.sayTimer);
+    this.sayTimer = setTimeout(() => {
+      this.said = null;
+      this.updateStatus();
+    }, SAY_MS);
+    this.updateStatus();
+  }
+
+  sayLocked() {
+    this.say(
+      this.data.bases?.locked_because ||
+        "The bases are locked: press Edit bases to change them",
+    );
+  }
+
+  // Letters at the caret or over the selected bases.
+  typeBases(text) {
+    if (this.holding !== null) {
+      this.waiting.push(() => this.typeBases(text));
+      return;
+    }
+    if (this.selected) {
+      this.say(
+        `${this.selected.name} is picked, not its bases: click where to type, or drag over the bases to replace`,
+      );
+      return;
+    }
+    if (this.edgeFocus === null) {
+      this.say("Click where to type first");
+      return;
+    }
+    const [start, end] = this.selRange
+      ? [this.selRange[0] - 1, this.selRange[1]]
+      : [this.edgeFocus, this.edgeFocus];
+    this.editBases(start, end, text.toUpperCase().replaceAll("U", "T"));
+  }
+
+  // Backspace and Delete.
+  deleteBases(back) {
+    if (this.holding !== null) {
+      this.waiting.push(() => this.deleteBases(back));
+      return;
+    }
+    if (this.selRange) {
+      this.editBases(this.selRange[0] - 1, this.selRange[1], "");
+      return;
+    }
+    const edge = this.edgeFocus;
+    if (edge === null) this.say("Click where to delete first");
+    else if (back && edge > 0) this.editBases(edge - 1, edge, "");
+    else if (!back && edge < this.shownLength)
+      this.editBases(edge, edge + 1, "");
+  }
+
+  // Make one edit: drawn now, sent to the page in a moment.
+  editBases(start, end, text, { group = null } = {}) {
+    const data = this.data;
+    const length = data.length - (end - start) + text.length;
+    if (length < 1) {
+      this.say("A sequence needs at least one base");
+      return;
+    }
+    if (length > data.bases.limit) {
+      this.say(`That would be over ${fmt(data.bases.limit)} bp`);
+      return;
+    }
+    const kind = text ? "type" : "delete";
+    // The run goes on if the caret is where it was left.
+    const goesOn =
+      !this.selRange &&
+      this.run.kind === kind &&
+      this.run.edge === this.edgeFocus;
+    if (group === null && !goesOn) this.run.group += 1;
+    this.lastSeq += 1;
+    const edit = {
+      seq: this.lastSeq,
+      group: group ?? this.run.group,
+      start,
+      end,
+      text,
+      length: data.length,
+    };
+    this.pending.push(edit);
+    this.said = null;
+    this.data = withEdit(data, edit);
+    const caret = start + text.length;
+    this.run = { group: this.run.group, kind, edge: caret };
+    this.selected = null;
+    this.edgeAnchor = this.edgeFocus = caret;
+    this.caretAtLineEnd = false;
+    this.selRange = null;
+    // The page's answer draws it all afresh.
+    this.signature = null;
+    if (!this.editFrame)
+      this.editFrame = requestAnimationFrame(() => this.drawEdits());
+    if (this.sentSeq <= this.ackSeq) this.sendSoon(SEND_AFTER);
+  }
+
+  // The lines after edits not answered yet. The map, the table and the search
+  // follow with the page's answer.
+  drawEdits() {
+    this.editFrame = 0;
+    const hold = this.capturePlace();
+    const translatedId = this.translated?.id;
+    this.takeFeatures();
+    this.translated =
+      this.features.find(
+        (feature) => feature.was === translatedId && feature.translation,
+      ) || null;
+    for (const feature of [...this.features, ...this.data.features])
+      delete feature.was;
+    this.hits = [];
+    this.paintedSel = null;
+    this.renderSequence(true, hold);
+    if (this.edgeFocus !== null) this.revealEdge(this.edgeFocus);
+    this.updateStatus();
+  }
+
+  sendSoon(wait) {
+    clearTimeout(this.sendTimer);
+    this.sendTimer = setTimeout(() => this.sendPending(), wait);
+  }
+
+  // Every edit not answered yet, again if need be: the page skips those it
+  // has made.
+  sendPending() {
+    clearTimeout(this.sendTimer);
+    if (!this.pending.length || !this.setTrigger || !this.data) return;
+    this.sentSeq = this.lastSeq;
+    this.setTrigger("edit_bases", {
+      record: this.data.record,
+      client: this.client,
+      edits: this.pending,
+      nonce: Date.now(),
+    });
+    this.sendSoon(RESEND_AFTER);
+  }
+
+  // The page's payload with the edits it hasn't made yet on top.
+  takeAnswer(payload) {
+    if (this.pending.length) {
+      const ack = payload.bases?.ack;
+      if (payload.record !== this.data?.record || !payload.bases?.editing)
+        this.pending = [];
+      else if (ack?.client === this.client) {
+        this.ackSeq = Math.max(this.ackSeq, ack.seq);
+        this.pending = this.pending.filter(({ seq }) => seq > this.ackSeq);
+      }
+      if (!this.pending.length) {
+        clearTimeout(this.sendTimer);
+        this.ackSeq = this.lastSeq;
+      }
+    }
+    if (this.editFrame) {
+      cancelAnimationFrame(this.editFrame);
+      this.drawEdits();
+    }
+    return this.pending.reduce(withEdit, payload);
+  }
+
+  answerKey(data) {
+    return `${data?.record}\u0000${data?.sequence_key}\u0000${data?.features_key}`;
+  }
+
+  afterAnswer(data) {
+    if (this.holding !== null && this.answerKey(data) !== this.holding)
+      this.release();
+    if (this.pending.length) {
+      if (this.sentSeq <= this.ackSeq) this.sendPending();
+    } else this.runWaiting();
+  }
+
+  release() {
+    clearTimeout(this.holdTimer);
+    this.holding = null;
+    if (!this.pending.length) this.runWaiting();
+  }
+
+  // After the page has made every edit: for what works on its copy of the
+  // sequence (undo, features, downloads).
+  whenSaved(action) {
+    if (!this.pending.length && this.holding === null && !this.waiting.length) {
+      action();
+      return;
+    }
+    this.waiting.push(action);
+    if (this.pending.length) this.sendPending();
+  }
+
+  runWaiting() {
+    if (!this.waiting.length || this.settling) return;
+    // Once the page has drawn its buttons for this answer.
+    this.settling = setTimeout(() => {
+      this.settling = 0;
+      while (
+        this.waiting.length &&
+        !this.pending.length &&
+        this.holding === null
+      )
+        this.waiting.shift()();
+      // Keys that waited are edits again: what is left waits for them.
+    }, 30);
+  }
+
+  // Delete with a feature picked while the bases are unlocked: which is meant?
+  askWhatToDelete(feature) {
+    const parts = [...feature.parts].sort((a, b) => b[0] - a[0]);
+    const others = this.features.filter(
+      (item) =>
+        item.id !== feature.id &&
+        item.parts.some(([a, b]) => parts.some(([c, d]) => a <= d && b >= c)),
+    );
+    const whole = others.filter((item) =>
+      item.parts.every(([a, b]) => parts.some(([c, d]) => a >= c && b <= d)),
+    );
+    const partly = others.filter((item) => !whole.includes(item));
+    const names = (items) =>
+      items.length > 3
+        ? `${items.length} features`
+        : items.map((item) => item.name).join(", ");
+    const effects = [];
+    if (whole.length) effects.push(`also deletes ${names(whole)}`);
+    if (partly.length) effects.push(`cuts into ${names(partly)}`);
+    const head = el("div", "abi-tv-menu-head");
+    head.append(
+      el("div", "abi-sv-menu-title", `Delete ${feature.name}?`),
+      el(
+        "div",
+        "abi-sv-menu-sub",
+        `${feature.type.replaceAll("_", " ")} · ${locationText(feature)}`,
+      ),
+    );
+    const bar = this.seqEl.querySelector(
+      `.abi-sv-lap:not(.abi-sv-lap-copy) .abi-sv-feat[data-feature="${feature.id}"]`,
+    );
+    const pane = this.seqEl.getBoundingClientRect();
+    const box = bar?.getBoundingClientRect();
+    const seen = box && box.top >= pane.top && box.bottom <= pane.bottom;
+    this.showMenu(
+      head,
+      [
+        this.menuItem("Feature only", "its bases stay · Enter", () => {
+          this.deleteFeatures([feature.id]);
+          this.seqEl.focus({ preventScroll: true });
+        }),
+        this.menuItem(
+          `Feature and ${fmt(feature.length)} bases`,
+          effects.join(", ") || "what follows moves up",
+          () => {
+            this.run.group += 1;
+            const { group } = this.run;
+            for (const [a, b] of parts) this.editBases(a - 1, b, "", { group });
+            this.run.edge = null;
+            this.seqEl.focus({ preventScroll: true });
+          },
+          "abi-sv-danger",
+        ),
+      ],
+      seen ? box.left + 12 : pane.left + 24,
+      seen ? box.bottom : pane.top + 24,
+    );
   }
 
   editPicked() {
@@ -2697,18 +3297,7 @@ class SequenceViewer {
     const data = this.data;
     const items = [];
     const head = el("div", "abi-tv-menu-head");
-    const add = (label, note, action, extra = "", disabled = false) => {
-      const item = el("button", `abi-tv-menu-item ${extra}`.trim());
-      item.type = "button";
-      item.disabled = disabled;
-      item.setAttribute("role", "menuitem");
-      item.append(el("span", "", label), el("span", "abi-tv-menu-note", note));
-      item.addEventListener("click", () => {
-        this.closeMenu();
-        action();
-      });
-      items.push(item);
-    };
+    const add = (...item) => items.push(this.menuItem(...item));
     const rule = () => items.push(el("div", "abi-tv-menu-rule"));
     if (feature) {
       head.append(
@@ -2799,6 +3388,16 @@ class SequenceViewer {
         el("div", "abi-sv-menu-title", `Selected ${fmt(start)}–${fmt(end)}`),
         el("div", "abi-sv-menu-sub", `${fmt(end - start + 1)} bp`),
       );
+      if (this.editingBases())
+        add(
+          "Delete these bases",
+          "Delete",
+          () => {
+            this.deleteBases(false);
+            this.seqEl.focus({ preventScroll: true });
+          },
+          "abi-sv-danger",
+        );
       if (this.editable)
         add("Add feature from selection", "", () => this.requestAdd());
       add("Copy selection", `${fmt(end - start + 1)} bp`, () =>
@@ -2872,6 +3471,12 @@ class SequenceViewer {
           () => this.setSelection(position < a ? b : a, position),
         );
       }
+      if (this.editable && data.bases && !data.bases.locked_because)
+        add(
+          this.editingBases() ? "Done editing" : "Edit bases…",
+          this.editingBases() ? "lock the bases" : "type, delete, paste",
+          () => this.toggleEditing(),
+        );
       add("Select all", `${fmt(this.shownLength)} bp`, () => {
         this.setSelection(1, this.shownLength);
         this.seqEl.focus({ preventScroll: true });
@@ -2891,6 +3496,24 @@ class SequenceViewer {
           "Shift + right-click: the browser's menu",
         ),
       );
+    this.showMenu(head, items, clientX, clientY);
+    return true;
+  }
+
+  menuItem(label, note, action, extra = "", disabled = false) {
+    const item = el("button", `abi-tv-menu-item ${extra}`.trim());
+    item.type = "button";
+    item.disabled = disabled;
+    item.setAttribute("role", "menuitem");
+    item.append(el("span", "", label), el("span", "abi-tv-menu-note", note));
+    item.addEventListener("click", () => {
+      this.closeMenu();
+      action();
+    });
+    return item;
+  }
+
+  showMenu(head, items, clientX, clientY) {
     this.menu.replaceChildren(head, ...items);
     this.menu.hidden = false;
     this.menuOpen = true;
@@ -2909,7 +3532,6 @@ class SequenceViewer {
     this.menu
       .querySelector("button:not(:disabled)")
       ?.focus({ preventScroll: true });
-    return true;
   }
 
   closeMenu() {
@@ -3164,9 +3786,9 @@ class SequenceViewer {
         if (!drop.pop.hidden && !drop.el.contains(event.target))
           this.closeDrops();
     });
-    this.listen(this.undoBtn, "click", () =>
-      this.clickPageButton(this.data?.tools?.undo),
-    );
+    this.listen(this.undoBtn, "click", () => this.stepHistory(false));
+    this.listen(this.basesBtn, "click", () => this.toggleEditing());
+    this.listen(this.markBtn, "click", () => this.sendEdit({ action: "mark" }));
     this.listen(this.saveBtn, "click", () =>
       this.clickPageButton(this.data?.tools?.genbank),
     );
@@ -3190,9 +3812,7 @@ class SequenceViewer {
     this.listen(this.deleteBtn, "click", () => {
       if (this.selected) this.deleteFeatures([this.selected.id]);
     });
-    this.listen(this.redoBtn, "click", () =>
-      this.clickPageButton(this.data?.tools?.redo),
-    );
+    this.listen(this.redoBtn, "click", () => this.stepHistory(true));
 
     // Right-click: a feature's menu, a search match's, the selected bases',
     // or the base's under the pointer. In the sequence and the maps it is
@@ -3286,9 +3906,30 @@ class SequenceViewer {
         event.preventDefault();
         this.editPicked();
       } else if (event.key === "Delete" || event.key === "Backspace") {
-        if (!this.selected || !this.editable || modifier) return;
+        if (!this.editable || modifier) return;
         event.preventDefault();
-        if (!event.repeat) this.deleteFeatures([this.selected.id]);
+        if (this.selected) {
+          if (event.repeat) return;
+          if (this.editingBases()) this.askWhatToDelete(this.selected);
+          else this.deleteFeatures([this.selected.id]);
+        } else if (this.editingBases())
+          this.deleteBases(event.key === "Backspace");
+        else if (this.selRange) this.sayLocked();
+      } else if (
+        key.length === 1 &&
+        /[a-z]/.test(key) &&
+        !modifier &&
+        !event.altKey &&
+        this.editable
+      ) {
+        // Streamlit's own shortcuts (R, C) are letters too.
+        event.preventDefault();
+        event.stopPropagation();
+        const letter = key.toUpperCase();
+        if (!this.editingBases()) {
+          if (BASE_LETTERS.has(letter)) this.sayLocked();
+        } else if (BASE_LETTERS.has(letter)) this.typeBases(letter);
+        else this.say(`${letter} isn't a base`);
       } else if (this.moveCaret(event)) event.preventDefault();
     });
     // Undo and redo work from anywhere on the page but a field or a dialog.
@@ -3308,9 +3949,7 @@ class SequenceViewer {
       )
         return;
       event.preventDefault();
-      const tools = this.data?.tools || {};
-      const redo = key === "y" || event.shiftKey;
-      this.clickPageButton(redo ? tools.redo : tools.undo);
+      this.stepHistory(key === "y" || event.shiftKey);
     });
     this.listen(this.menu, "keydown", (event) => {
       const buttons = [...this.menu.querySelectorAll("button:not(:disabled)")];
@@ -3338,15 +3977,54 @@ class SequenceViewer {
       event.preventDefault();
     });
 
+    this.listen(document, "cut", (event) => {
+      if (!this.data || document.activeElement !== this.seqEl) return;
+      if (!this.selRange) return;
+      event.clipboardData.setData("text/plain", this.selectedBases());
+      event.preventDefault();
+      if (this.editingBases()) this.deleteBases(false);
+      else this.sayLocked();
+    });
+    this.listen(document, "paste", (event) => {
+      if (!this.data || document.activeElement !== this.seqEl) return;
+      event.preventDefault();
+      if (!this.editingBases()) {
+        this.sayLocked();
+        return;
+      }
+      const { bases, problem } = readPaste(
+        event.clipboardData.getData("text/plain"),
+      );
+      if (problem) this.say(problem);
+      else {
+        this.run.edge = null; // a step of its own
+        this.typeBases(bases);
+        this.run.edge = null;
+      }
+    });
+    // About to go somewhere else on the page: send what is typed first.
+    this.listen(
+      document,
+      "pointerdown",
+      (event) => {
+        if (!this.root.contains(event.target)) this.sendPending();
+      },
+      true,
+    );
+
     // Reverse-complement: the page saves it with the sequence and reruns.
     this.listen(this.rcInput, "change", () => {
       if (!this.setTrigger || !this.data) return;
       this.rcInput.disabled = true;
-      this.setTrigger("orientation", {
-        record: this.data.record,
-        reverse_complement: this.rcInput.checked,
-        at: Date.now(),
-      });
+      const { record } = this.data;
+      const { checked } = this.rcInput;
+      this.whenSaved(() =>
+        this.setTrigger?.("orientation", {
+          record,
+          reverse_complement: checked,
+          at: Date.now(),
+        }),
+      );
     });
 
     // Panes: tabs, hide or show, and the divider above the bottom pane.

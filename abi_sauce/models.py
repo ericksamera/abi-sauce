@@ -184,6 +184,21 @@ class CallEdits:
         return len(self.changed) + len(self.removed) + len(self.added)
 
 
+@dataclass(frozen=True, slots=True)
+class BaseEdits:
+    """How a plain sequence's bases differ from its file's.
+
+    ``loaded`` is the file's sequence. ``typed`` are the ranges (0-based
+    half-open, on the sequence as it is now) typed or pasted here, and
+    ``cuts`` the places, by the number of bases before them, where some of the
+    file's bases were deleted. Both are sorted.
+    """
+
+    loaded: str
+    typed: tuple[tuple[int, int], ...] = ()
+    cuts: tuple[int, ...] = ()
+
+
 @dataclass(slots=True)
 class SequenceRecord:
     """Normalized application-level sequence record."""
@@ -205,6 +220,8 @@ class SequenceRecord:
     # caller's calls they were made against (``abi_sauce.call_editing``).
     call_edits: CallEdits | None = None
     base_caller: BaseCalls | None = None
+    # A plain sequence whose bases were edited here (``abi_sauce.base_editing``).
+    base_edits: BaseEdits | None = None
 
 
 def is_sequence_only(record: SequenceRecord) -> bool:

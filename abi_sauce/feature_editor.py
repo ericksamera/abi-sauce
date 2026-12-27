@@ -210,7 +210,7 @@ def _step_feature_history(record_name: str, *, redo: bool) -> None:
     update_active_parsed_record(
         st.session_state,
         source_filename=record_name,
-        record=replace(record, features=change.features),
+        record=change.applied_to(record),
     )
     st.session_state[_NOTICE_KEY] = (
         f"{'Redone' if redo else 'Undone'}: "
