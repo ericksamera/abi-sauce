@@ -39,6 +39,22 @@
   }
 }
 
+/* The overview above the sequence: the whole record in about 32 px. */
+.abi-sv-strip {
+  flex: none;
+  margin-bottom: 6px;
+  cursor: grab;
+  touch-action: none;
+}
+
+.abi-sv-strip:active {
+  cursor: grabbing;
+}
+
+.abi-sv-strip .abi-sv-map {
+  cursor: inherit;
+}
+
 .abi-sv-map {
   border: 1px solid var(--st-border-color);
   border-radius: var(--st-base-radius, 0.5rem);
@@ -250,6 +266,21 @@
   opacity: 0.5;
   user-select: none;
   -webkit-user-select: none;
+}
+
+/* Zoomed out: the bases as a strip, drawn to fit the zoom exactly. */
+.abi-sv-strip {
+  display: block;
+}
+
+.abi-sv-zoom {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.abi-sv-zoom-label {
+  min-width: 58px;
 }
 
 .abi-sv-hit {

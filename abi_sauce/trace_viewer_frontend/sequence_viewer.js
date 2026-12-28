@@ -44,6 +44,36 @@ const CIRCLE_LARGE = Object.freeze({
   minShare: 0.004,
 });
 const LINEAR = Object.freeze({ width: 1344, margin: 28, top: 44, lane: 22 });
+// The strip above the sequence, in the same units as LINEAR.
+const STRIP = Object.freeze({
+  height: 32,
+  text: 11,
+  bone: 16,
+  feature: 19,
+  featureHeight: 11,
+  featureText: 27.5,
+});
+// How near a box edge counts as taking hold of it.
+const STRIP_GRIP = 7;
+// The fewest bases a drag of the box's edge can zoom to.
+const MIN_ZOOM_BASES = 20;
+// Zoom: how many pixels a base gets. 100% is the letters as they are; below
+// that the bases are drawn as a strip, with letters while they are big enough,
+// then one block each, then a plain bar.
+const MIN_ZOOM_PX = 0.004;
+const ZOOM_STEP = 1.6;
+const STRIP_LETTER_SHARE = 0.5;
+const MIN_BLOCK_PX = 0.35;
+// How far apart the ruler's numbers are, at least.
+const TICK_GAP_PX = 64;
+const BASE_FILL = Object.freeze({
+  A: "#5aa469",
+  C: "#5b86b8",
+  G: "#c99a4e",
+  T: "#b96a6a",
+});
+const OTHER_FILL = "#94a3b8";
+
 const MAX_LABEL_ROWS = 4;
 // Features under a selection listed one by one in its menu.
 const MENU_FEATURES = 5;
@@ -59,8 +89,7 @@ const MIN_BOTTOM_HEIGHT = 96;
 const DEFAULT_BOTTOM_SHARE = 0.34;
 // Each tab keeps its own pane height. The map tab starts fitted to the map;
 // a drag that ends this close (px) to that height goes back to fitting it.
-const FIT_SNAP_PX = 16;
-const BOTTOM_TABS = ["map", "circular", "features"];
+const BOTTOM_TABS = ["circular", "features"];
 // A circular record's sequence loops when scrolled past either end: it is
 // drawn three times and the scroll kept in the middle copy. Up to this length
 // (the copies are real lines).
@@ -139,6 +168,7 @@ function loadPrefs() {
     bottomByTab: { map: null, circular: null, features: null },
     bottomOpen: true,
     bottomTab: "map",
+    zoom: null,
   };
   try {
     const stored = JSON.parse(window.localStorage.getItem(PREFS_KEY) || "{}");
@@ -162,6 +192,13 @@ function loadPrefs() {
       bottomTab: BOTTOM_TABS.includes(stored.bottomTab)
         ? stored.bottomTab
         : defaults.bottomTab,
+      // Pixels a base gets, "fit" for the whole sequence, or null for 100%.
+      zoom:
+        stored.zoom === "fit"
+          ? "fit"
+          : Number(stored.zoom) > 0
+            ? Number(stored.zoom)
+            : null,
     };
   } catch (_error) {
     return defaults;
@@ -455,6 +492,16 @@ function changedEdge(before, after, caret) {
   return after.length - tail;
 }
 
+// The ruler's step at this zoom: 10, 20, 50, 100 and so on.
+function tickStepFor(basePx) {
+  for (let power = 1; power <= 9; power += 1)
+    for (const lead of [1, 2, 5]) {
+      const step = lead * 10 ** power;
+      if (step * basePx >= TICK_GAP_PX) return step;
+    }
+  return 10 ** 9;
+}
+
 function niceStep(length, targetTicks) {
   const rough = length / targetTicks;
   const magnitude = 10 ** Math.floor(Math.log10(Math.max(rough, 1)));
@@ -526,6 +573,14 @@ const TEMPLATE = `
         <button type="button" class="abi-tv-btn abi-sv-undo" hidden>↶ Undo</button>
         <button type="button" class="abi-tv-btn abi-sv-redo" hidden>↷ Redo</button>
         <button type="button" class="abi-tv-btn abi-sv-bases-btn" aria-pressed="false" hidden>Edit bases</button>
+        <span class="abi-sv-zoom" hidden>
+          <button type="button" class="abi-tv-btn abi-sv-zoom-out" title="Zoom out (Ctrl+− or Ctrl+scroll)" aria-label="Zoom out">−</button>
+          <span class="abi-sv-drop" data-drop="zoom">
+            <button type="button" class="abi-tv-btn abi-sv-drop-btn abi-sv-zoom-label" aria-haspopup="menu" aria-expanded="false" title="How much of the sequence is shown at once">100% ▾</button>
+            <div class="abi-tv-menu abi-sv-pop" role="menu" hidden></div>
+          </span>
+          <button type="button" class="abi-tv-btn abi-sv-zoom-in" title="Zoom in (Ctrl++ or Ctrl+scroll)" aria-label="Zoom in">+</button>
+        </span>
         <span class="abi-sv-drop" data-drop="copy">
           <button type="button" class="abi-tv-btn abi-sv-drop-btn abi-sv-copy" aria-haspopup="menu" aria-expanded="false">Copy ▾</button>
           <div class="abi-tv-menu abi-sv-pop" role="menu" hidden></div>
@@ -535,6 +590,7 @@ const TEMPLATE = `
           <span class="abi-tv-find-count" role="status"></span>
         </span>
       </div>
+      <div class="abi-sv-strip" hidden></div>
       <div class="abi-sv-seq" tabindex="0" aria-label="Sequence with features"></div>
       <div class="abi-tv-status abi-sv-status">
         <span class="abi-sv-detail"></span>
@@ -553,14 +609,12 @@ const TEMPLATE = `
     <div class="abi-tv-divider abi-sv-divider" role="separator" aria-orientation="horizontal" tabindex="0" aria-label="Resize the bottom pane" title="Drag to resize the bottom pane. Double-click to hide or show it." hidden><i></i></div>
     <div class="abi-tv-bottom abi-sv-bottom" hidden>
       <div class="abi-tv-tabs" role="tablist" aria-label="About this sequence">
-        <button type="button" role="tab" class="abi-tv-tab" data-tab="map">Map</button>
         <button type="button" role="tab" class="abi-tv-tab" data-tab="circular">Circular map</button>
         <button type="button" role="tab" class="abi-tv-tab" data-tab="features">Features</button>
         <span class="abi-tv-spacer"></span>
         <button type="button" class="abi-tv-btn abi-sv-popout" title="Open the circular map larger, over the page (Esc closes it)" hidden>⤢ Open larger</button>
         <button type="button" class="abi-tv-btn abi-tv-collapse" aria-expanded="true"></button>
       </div>
-      <div class="abi-tv-panel" data-panel="map" role="tabpanel"></div>
       <div class="abi-tv-panel" data-panel="circular" role="tabpanel"><div class="abi-sv-map abi-sv-circmap"></div></div>
       <div class="abi-tv-panel" data-panel="features" role="tabpanel"></div>
     </div>
@@ -602,6 +656,10 @@ class SequenceViewer {
     this.saveBtn = $(".abi-sv-save");
     this.basesBtn = $(".abi-sv-bases-btn");
     this.markBtn = $(".abi-sv-mark");
+    this.zoomGroup = $(".abi-sv-zoom");
+    this.zoomInBtn = $(".abi-sv-zoom-in");
+    this.zoomOutBtn = $(".abi-sv-zoom-out");
+    this.zoomLabel = $(".abi-sv-zoom-label");
     this.drops = Object.fromEntries(
       [...this.root.querySelectorAll(".abi-sv-drop")].map((drop) => [
         drop.dataset.drop,
@@ -614,6 +672,7 @@ class SequenceViewer {
     );
     this.drops.tools.fill = (pop) => this.fillToolsMenu(pop);
     this.drops.copy.fill = (pop) => this.fillCopyMenu(pop);
+    this.drops.zoom.fill = (pop) => this.fillZoomMenu(pop);
     this.headerEl = null;
     this.copyDnaBtn = $(".abi-sv-copy-dna");
     this.copyProteinBtn = $(".abi-sv-copy-protein");
@@ -631,6 +690,7 @@ class SequenceViewer {
     this.orientEl = $(".abi-sv-orient");
     this.rcInput = $(".abi-sv-rc");
     this.dividerEl = $(".abi-sv-divider");
+    this.stripEl = $(".abi-sv-strip");
     this.bottomEl = $(".abi-sv-bottom");
     this.collapseBtn = $(".abi-sv-bottom .abi-tv-collapse");
     this.tabStrip = $(".abi-sv-bottom .abi-tv-tabs");
@@ -781,15 +841,16 @@ class SequenceViewer {
 
   // ---- panes ----------------------------------------------------------------
 
-  // Move the map and the table into the bottom pane's tabs (panes are only
-  // ever turned on: the dialog's view never has them).
+  // Move the map above the sequence, as a strip, and the table into the
+  // bottom pane (panes are only ever turned on: the dialog never has them).
   setPanes(on) {
     if (!on || this.panes) return;
     this.panes = true;
     this.root.classList.add("abi-sv-panes");
     this.dividerEl.hidden = false;
     this.bottomEl.hidden = false;
-    this.panels.map.appendChild(this.mapEl);
+    this.stripEl.appendChild(this.mapEl);
+    this.stripEl.hidden = false;
     this.panels.features.appendChild(this.tableWrap);
     const block = this.root.closest('[data-testid="stMainBlockContainer"]');
     if (block) this.resizeObserver?.observe(block);
@@ -839,17 +900,16 @@ class SequenceViewer {
         );
       };
       const total = this.fillHeight || this.root.clientHeight;
-      const others = [this.toolbarEl, this.statusEl, this.dividerEl].reduce(
-        (sum, node) => sum + outer(node),
-        0,
-      );
+      const others = [
+        this.toolbarEl,
+        this.stripEl,
+        this.statusEl,
+        this.dividerEl,
+      ].reduce((sum, node) => sum + outer(node), 0);
       const room = total - others;
       const tab = this.currentTab();
       const wanted =
-        prefs.bottomByTab[tab] ??
-        (tab === "map"
-          ? this.mapFitHeight()
-          : Math.round(room * DEFAULT_BOTTOM_SHARE));
+        prefs.bottomByTab[tab] ?? Math.round(room * DEFAULT_BOTTOM_SHARE);
       const height = clamp(
         wanted,
         MIN_BOTTOM_HEIGHT,
@@ -871,38 +931,17 @@ class SequenceViewer {
     return tabs.includes(prefs.bottomTab) ? prefs.bottomTab : tabs[0];
   }
 
-  // The pane's height that shows the whole linear map and no more: the tab
-  // strip, the panel's padding and the map (which scales with the width).
-  mapFitHeight() {
-    const panel = this.panels.map;
-    const style = getComputedStyle(panel);
-    const pane = getComputedStyle(this.bottomEl);
-    return Math.ceil(
-      this.tabStrip.offsetHeight +
-        parseFloat(style.paddingTop || "0") +
-        parseFloat(style.paddingBottom || "0") +
-        parseFloat(pane.borderTopWidth || "0") +
-        parseFloat(pane.borderBottomWidth || "0") +
-        this.mapEl.offsetHeight +
-        2,
-    );
-  }
-
-  // Remember a pane height (px) for the tab shown; near the map's fitted
-  // height, the map tab goes back to fitting it.
+  // Remember a pane height (px) for the tab shown.
   setBottomHeight(height) {
     const tab = this.currentTab();
+    if (!tab) return;
     prefs.bottomByTab[tab] = height;
     this.layoutPanes();
-    prefs.bottomByTab[tab] =
-      tab === "map" &&
-      Math.abs(this.bottomWanted - this.mapFitHeight()) < FIT_SNAP_PX
-        ? null
-        : this.bottomWanted;
+    prefs.bottomByTab[tab] = this.bottomWanted;
   }
 
   availableTabs() {
-    const tabs = ["map"];
+    const tabs = [];
     if (this.data?.topology === "circular") tabs.push("circular");
     if (this.features?.length) tabs.push("features");
     return tabs;
@@ -912,8 +951,11 @@ class SequenceViewer {
     if (!this.panes || !this.data) return;
     const tabs = this.availableTabs();
     const tab = tabs.includes(prefs.bottomTab) ? prefs.bottomTab : tabs[0];
+
+    // A linear record with no features has nothing to put in the pane.
+    this.bottomEl.hidden = !tabs.length;
+    this.dividerEl.hidden = !tabs.length;
     const labels = {
-      map: "Map",
       circular: "Circular map",
       features: `Features · ${fmt(this.features.length)}`,
     };
@@ -1407,6 +1449,7 @@ class SequenceViewer {
     const style = getComputedStyle(this.seqEl);
     this.probe.style.fontFamily = style.fontFamily;
     this.probe.style.fontSize = style.fontSize;
+    this.baseFontPx = parseFloat(style.fontSize) || 13;
     this.probe.textContent = "ACGTACGTAC";
     const width = this.probe.getBoundingClientRect().width / 10;
     this.probe.textContent = "";
@@ -1417,22 +1460,44 @@ class SequenceViewer {
   renderSequence(force, hold = this.capturePlace()) {
     const data = this.data;
     if (!data || this.mode !== "viewer") return;
-    const charW = this.charWidth();
-    this.charW = charW;
-    this.seqEl.style.setProperty("--abi-sv-ch", `${charW}px`);
+    const natural = this.charWidth();
     const digits = fmt(this.shownLength).length;
     const available = (this.seqEl.clientWidth || 800) - 28;
-    const perLine = clamp(
-      Math.floor((available / charW - digits - 5) / 10) * 10,
-      10,
-      200,
+    // Fit: the whole sequence in the width of one line.
+    this.fitPx = clamp(
+      this.bodyWidth() / this.shownLength,
+      MIN_ZOOM_PX,
+      natural,
     );
-    if (!force && perLine === this.perLine) return;
+    const wanted = prefs.zoom === "fit" ? this.fitPx : (prefs.zoom ?? natural);
+    const charW = clamp(wanted, this.fitPx, natural);
+    this.charW = charW;
+    this.letters = charW >= natural - 0.01;
+    this.seqEl.style.setProperty("--abi-sv-ch", `${charW}px`);
+    let perLine;
+    if (this.letters) {
+      perLine = clamp(
+        Math.floor((available / charW - digits - 5) / 10) * 10,
+        10,
+        200,
+      );
+    } else {
+      const room = Math.floor(this.bodyWidth() / charW);
+      perLine =
+        room >= this.shownLength
+          ? this.shownLength
+          : Math.max(10, Math.floor(room / 10) * 10);
+    }
+    this.updateZoom();
+    if (!force && perLine === this.perLine && charW === this.drawnCh) return;
     this.perLine = perLine;
+    this.drawnCh = charW;
 
     const translated = this.translated;
     const coding =
-      translated && prefs.translation ? this.codonsByLine(translated) : null;
+      translated && prefs.translation && this.letters
+        ? this.codonsByLine(translated)
+        : null;
     const lineCount = Math.ceil(this.shownLength / perLine);
     const segmentsByLine = Array.from({ length: lineCount }, () => []);
     if (prefs.features) {
@@ -1488,6 +1553,7 @@ class SequenceViewer {
     this.looping = false;
     this.seqEl.replaceChildren(fragment);
     this.setupLoop(hold, true);
+    this.drawStrips();
     // The selected bases survive a redraw (a feature picked, a search).
     this.paintedSel = null;
     this.paintSelection();
@@ -1544,6 +1610,7 @@ class SequenceViewer {
     return (
       this.mode === "viewer" &&
       data?.topology === "circular" &&
+      this.letters !== false &&
       data.length <= LOOP_MAX_BASES &&
       this.shownLength === data.length
     );
@@ -1598,6 +1665,7 @@ class SequenceViewer {
 
   onScroll() {
     this.closeMenu();
+    this.drawStrips();
     // Not while bases are being selected: the drag keeps to one copy of the
     // lines, and wraps when it ends.
     if (this.looping && !this.selDrag) {
@@ -1611,6 +1679,162 @@ class SequenceViewer {
         }, 160);
     }
     this.updateViewRange();
+  }
+
+  // ---- zoom ---------------------------------------------------------------
+
+  // The room a line's bases have, beside the line number.
+  bodyWidth() {
+    const digits = fmt(this.shownLength).length;
+    return Math.max(
+      80,
+      (this.seqEl.clientWidth || 800) - 28 - (digits + 5) * this.charWidth(),
+    );
+  }
+
+  // A line's bases, where they are too small to read: drawn as they come into
+  // view (see drawStrips), so that zooming out stays quick.
+  stripFor(start, end) {
+    const strip = el("canvas", "abi-sv-bases abi-sv-strip");
+    strip.dataset.from = String(start);
+    strip.dataset.to = String(end);
+    strip.style.width = `calc(var(--abi-sv-ch) * ${end - start + 1})`;
+    strip.style.height = `${ROW.bases}px`;
+    return strip;
+  }
+
+  drawStrips() {
+    if (this.letters || !this.lap) return;
+    const top = this.seqEl.scrollTop - this.seqEl.clientHeight;
+    const bottom = this.seqEl.scrollTop + this.seqEl.clientHeight * 2;
+    for (const strip of this.seqEl.querySelectorAll(".abi-sv-strip")) {
+      if (strip.dataset.drawn === "1") continue;
+      const row = strip.closest(".abi-sv-line");
+      if (!row) continue;
+      if (row.offsetTop + row.offsetHeight < top || row.offsetTop > bottom)
+        continue;
+      this.drawStrip(strip);
+    }
+  }
+
+  drawStrip(strip) {
+    const width = strip.offsetWidth;
+    const ctx = width ? strip.getContext("2d") : null;
+    if (!ctx) return;
+    const ratio = Math.min(2, window.devicePixelRatio || 1);
+    strip.width = Math.max(1, Math.round(width * ratio));
+    strip.height = Math.round(ROW.bases * ratio);
+    strip.dataset.drawn = "1";
+    ctx.scale(ratio, ratio);
+    const from = Number(strip.dataset.from);
+    const to = Number(strip.dataset.to);
+    const px = this.charW;
+    const height = ROW.bases - 6;
+    const sequence = this.data.sequence;
+    if (px < MIN_BLOCK_PX) {
+      // Finer than a line: one bar for the lot.
+      ctx.globalAlpha = 0.45;
+      ctx.fillStyle = OTHER_FILL;
+      ctx.fillRect(0, 3, width, height);
+      return;
+    }
+    const natural = this.charWidth();
+    if (px >= natural * STRIP_LETTER_SHARE) {
+      const style = getComputedStyle(this.seqEl);
+      ctx.font = `${(px / natural) * this.baseFontPx}px ${style.fontFamily}`;
+      ctx.fillStyle = style.color;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      for (let at = from; at <= to; at += 1)
+        ctx.fillText(sequence[at - 1], (at - from + 0.5) * px, ROW.bases / 2);
+      return;
+    }
+    ctx.globalAlpha = 0.6;
+    for (let at = from; at <= to; at += 1) {
+      ctx.fillStyle = BASE_FILL[sequence[at - 1]] || OTHER_FILL;
+      ctx.fillRect((at - from) * px, 3, Math.max(1, px - 0.2), height);
+    }
+  }
+
+  // The base in the middle of the view: what stays put while zooming.
+  middlePosition() {
+    const [from, to] = this.viewRange || [1, 1];
+    return clamp(Math.floor((from + to) / 2), 1, this.shownLength);
+  }
+
+  setZoom(value, at = null) {
+    const place = this.capturePlace(at ?? this.middlePosition());
+    prefs.zoom = value;
+    savePrefs();
+    this.renderSequence(true, place);
+    this.updateStatus();
+  }
+
+  zoomBy(factor, at = null) {
+    const natural = this.charWidth();
+    const next = clamp(
+      (this.charW || natural) * factor,
+      this.fitPx ?? MIN_ZOOM_PX,
+      natural,
+    );
+    this.setZoom(next >= natural - 0.01 ? null : next, at);
+  }
+
+  selectionRange() {
+    if (this.selRange) return this.selRange;
+    return this.selected ? [this.selected.start, this.selected.end] : null;
+  }
+
+  zoomToSelection() {
+    const range = this.selectionRange();
+    if (!range) return;
+    const natural = this.charWidth();
+    const px = clamp(
+      this.bodyWidth() / Math.max(1, range[1] - range[0] + 1),
+      this.fitPx ?? MIN_ZOOM_PX,
+      natural,
+    );
+    this.setZoom(px >= natural - 0.01 ? null : px, range[0]);
+    this.revealPosition(range[0]);
+  }
+
+  atFit() {
+    return prefs.zoom === "fit" || this.charW <= (this.fitPx ?? 0) + 0.001;
+  }
+
+  updateZoom() {
+    this.zoomGroup.hidden = !(this.mode === "viewer" && this.data);
+    if (this.zoomGroup.hidden) return;
+    const natural = this.charWidth();
+    this.zoomLabel.textContent = this.atFit()
+      ? "Fit ▾"
+      : `${Math.round((this.charW / natural) * 100)}% ▾`;
+    this.zoomOutBtn.disabled = this.atFit();
+    this.zoomInBtn.disabled = this.charW >= natural - 0.01;
+  }
+
+  fillZoomMenu(pop) {
+    const range = this.selectionRange();
+    pop.replaceChildren(
+      this.dropItem(
+        "Fit the whole sequence",
+        `${fmt(this.shownLength)} bp`,
+        () => this.setZoom("fit"),
+        this.atFit(),
+      ),
+      this.dropItem(
+        "Zoom to the selection",
+        range ? `${fmt(range[1] - range[0] + 1)} bp` : "nothing selected",
+        () => this.zoomToSelection(),
+        !range,
+      ),
+      this.dropItem(
+        "100%",
+        "the letters",
+        () => this.setZoom(null),
+        this.letters,
+      ),
+    );
   }
 
   // Codon boxes and amino-acid letters of the selected CDS, grouped by line.
@@ -1670,7 +1894,8 @@ class SequenceViewer {
     body.style.width = `calc(var(--abi-sv-ch) * ${perLine})`;
     row.append(number, body);
 
-    for (let tick = Math.ceil(start / 10) * 10; tick <= end; tick += 10) {
+    const step = this.letters ? 10 : tickStepFor(this.charW);
+    for (let tick = Math.ceil(start / step) * step; tick <= end; tick += step) {
       const label = el("span", "abi-sv-tick", fmt(tick));
       label.style.left = ch(tick);
       body.appendChild(label);
@@ -1689,11 +1914,9 @@ class SequenceViewer {
       mark.style.cssText = `top:${y}px;left:${ch(from)};width:${width(from, to)}`;
       body.appendChild(mark);
     }
-    const bases = el(
-      "div",
-      "abi-sv-bases",
-      data.sequence.slice(start - 1, end),
-    );
+    const bases = this.letters
+      ? el("div", "abi-sv-bases", data.sequence.slice(start - 1, end))
+      : this.stripFor(start, end);
     bases.dataset.start = String(start);
     bases.style.top = `${y}px`;
     body.appendChild(bases);
@@ -1716,7 +1939,7 @@ class SequenceViewer {
     }
     y += ROW.bases;
 
-    if (prefs.bothStrands) {
+    if (prefs.bothStrands && this.letters) {
       const other = el(
         "div",
         "abi-sv-complement",
@@ -1784,12 +2007,12 @@ class SequenceViewer {
       if (pointsLeft) bar.classList.add("abi-sv-feat-left");
       if (selected) bar.classList.add("abi-sv-feat-selected");
       bar.style.cssText = `top:${top}px;left:${ch(a)};width:${width(a, b)};background:${feature.colour};color:${feature.textColour}`;
-      const fits = length >= feature.name.length + 3;
+      const fits = this.labelFits(feature, length);
       if (index === 0 && fits) {
         bar.textContent = feature.name;
       } else if (
         index === visible.length - 1 &&
-        !visible.some(([x, z]) => z - x + 1 >= feature.name.length + 3)
+        !visible.some(([x, z]) => this.labelFits(feature, z - x + 1))
       ) {
         const outside = el("span", "abi-sv-feat-label", feature.name);
         outside.dataset.feature = String(feature.id);
@@ -1798,6 +2021,11 @@ class SequenceViewer {
       }
       body.appendChild(bar);
     });
+  }
+
+  // Whether a feature's name fits on a bar that many bases wide.
+  labelFits(feature, bases) {
+    return bases * this.charW >= feature.name.length * 7 + 12;
   }
 
   scrollToPosition(position, smooth = true) {
@@ -1856,7 +2084,8 @@ class SequenceViewer {
     const data = this.data;
     this.viewMarkers = [];
     let map = null;
-    if (this.mode === "viewer") map = this.linearMap();
+    if (this.mode === "viewer")
+      map = this.panes ? this.stripMap() : this.linearMap();
     else if (data.topology === "circular") map = this.circularMap();
     if (map) this.mapEl.replaceChildren(map);
     else this.mapEl.replaceChildren();
@@ -1871,6 +2100,125 @@ class SequenceViewer {
     }
     this.drawViewMarker();
     this.markSelection();
+  }
+
+  // The strip above the sequence: the whole record in about 32 px, the
+  // features on one lane, and a box for the part you are looking at. The
+  // ruler is left out but for the two ends, because every line of the
+  // sequence carries one.
+  stripMap() {
+    const data = this.data;
+    const root = svg("svg", {
+      viewBox: `0 0 ${LINEAR.width} ${STRIP.height}`,
+      role: "img",
+      "aria-label": `Map of ${data.name}. Drag the box to move through the sequence, its edges to zoom.`,
+    });
+    // Two boxes: the view of a looping record can run past its end.
+    const markers = [0, 1].map(() =>
+      svg("rect", {
+        class: "abi-sv-view",
+        y: 1,
+        height: STRIP.height - 2,
+        rx: 4,
+      }),
+    );
+    this.viewMarkers.push({ kind: "linear", nodes: markers });
+    root.append(...markers);
+    root.appendChild(
+      svg("line", {
+        x1: LINEAR.margin,
+        y1: STRIP.bone,
+        x2: LINEAR.width - LINEAR.margin,
+        y2: STRIP.bone,
+        class: "abi-sv-backbone",
+      }),
+    );
+    for (const [x, anchor, text] of [
+      [LINEAR.margin, "start", "1"],
+      [LINEAR.width - LINEAR.margin, "end", `${fmt(data.length)} bp`],
+    ])
+      root.appendChild(
+        svg(
+          "text",
+          { x, y: STRIP.text, class: "abi-sv-ticktext", "text-anchor": anchor },
+          text,
+        ),
+      );
+    // Longest first, so a feature inside another is drawn over it.
+    const order = [...this.features].sort(
+      (a, b) => b.end - b.start - (a.end - a.start),
+    );
+    for (const feature of order) {
+      const group = svg("g", {
+        class: "abi-sv-mapfeat",
+        "data-feature": feature.id,
+      });
+      group.appendChild(
+        svg("title", {}, `${feature.name} (${locationText(feature)})`),
+      );
+      // The widest part carries the name, so that a feature across the
+      // origin does not write its name over the whole strip.
+      let widest = null;
+      for (const [from, to] of feature.parts) {
+        const x0 = this.linearX(from);
+        const width = Math.max(2, this.linearX(to + 1) - x0);
+        group.appendChild(
+          svg("rect", {
+            x: x0,
+            y: STRIP.feature,
+            width,
+            height: STRIP.featureHeight,
+            rx: 2,
+            fill: feature.colour,
+          }),
+        );
+        if (!widest || width > widest[1]) widest = [x0, width];
+      }
+      if (widest && widest[1] >= feature.name.length * 6.6 + 18)
+        group.appendChild(
+          svg(
+            "text",
+            {
+              x: widest[0] + 5,
+              y: STRIP.featureText,
+              class: "abi-sv-barlabel",
+              fill: feature.textColour,
+            },
+            feature.name,
+          ),
+        );
+      root.appendChild(group);
+    }
+    return root;
+  }
+
+  // One step of a drag of the strip (see the pointer handlers).
+  dragStrip() {
+    const drag = this.stripDrag;
+    if (!drag || !this.data) return;
+    const at = drag.last;
+    if (drag.mode === "move") {
+      this.scrollToPosition(
+        clamp(at - drag.offset, 1, this.shownLength),
+        false,
+      );
+      return;
+    }
+    // An edge: the other one stays put, and the box's width sets the zoom.
+    // A line is as tall whatever the zoom, so the bases in view go as one
+    // over the pixels a base gets, and the two scale together.
+    const [from, to] = this.viewRange;
+    const anchor = drag.mode === "left" ? to : from;
+    const wanted = Math.max(MIN_ZOOM_BASES, Math.abs(anchor - at) + 1);
+    const natural = this.charWidth();
+    const px = clamp(
+      this.charW * ((to - from + 1) / wanted),
+      this.fitPx ?? MIN_ZOOM_PX,
+      natural,
+    );
+    const first = clamp(Math.min(anchor, at), 1, this.shownLength);
+    this.setZoom(px >= natural - 0.01 ? null : px, first);
+    this.scrollToPosition(first, false);
   }
 
   // Only the dialog draws a circular map; the viewer's overview is linear.
@@ -2258,8 +2606,10 @@ class SequenceViewer {
             [1, to],
           ]
         : [[from, to]];
+      // At Fit the box would cover the lot, and says nothing.
+      const whole = !wrapped && from <= 1 && to >= this.shownLength;
       nodes.forEach((marker, index) => {
-        const span = spans[index];
+        const span = whole ? null : spans[index];
         marker.style.display = span ? "" : "none";
         if (!span) return;
         const x0 = this.linearX(span[0]) - 3;
@@ -3604,11 +3954,95 @@ class SequenceViewer {
       );
       return true;
     };
-    this.listen(
-      this.mapEl,
-      "click",
-      mapClick(this.mapEl, () => this.showsCircularMap()),
-    );
+    this.listen(this.mapEl, "click", (event) => {
+      // The end of a drag of the strip is not a click on it.
+      if (this.strippedClick) {
+        this.strippedClick = false;
+        return true;
+      }
+      return mapClick(this.mapEl, () => this.showsCircularMap())(event);
+    });
+
+    // The strip: drag the box to move through the sequence, and its edges to
+    // zoom. A press that does not move is left to the click above, so that a
+    // tap on a feature still picks it.
+    const stripAt = (clientX) => {
+      const svgEl = this.stripEl.querySelector("svg");
+      if (!svgEl || !this.data) return null;
+      const box = svgEl.getBoundingClientRect();
+      const units = (clientX - box.left) * (LINEAR.width / box.width);
+      const fraction =
+        (units - LINEAR.margin) / (LINEAR.width - 2 * LINEAR.margin);
+      return clamp(
+        Math.round(fraction * this.shownLength) + 1,
+        1,
+        this.shownLength,
+      );
+    };
+    // STRIP_GRIP pixels of the strip, in bases.
+    const grip = () =>
+      Math.max(
+        1,
+        Math.round(
+          (STRIP_GRIP / (LINEAR.width - 2 * LINEAR.margin)) * this.shownLength,
+        ),
+      );
+    const edgeAt = (at) => {
+      if (at === null || !this.viewRange) return null;
+      const [from, to] = this.viewRange;
+      if (Math.abs(at - from) <= grip()) return "left";
+      if (Math.abs(at - to) <= grip()) return "right";
+      return null;
+    };
+    this.listen(this.stripEl, "pointermove", (event) => {
+      if (this.stripDrag) return;
+      this.stripEl.style.cursor = edgeAt(stripAt(event.clientX))
+        ? "col-resize"
+        : "";
+    });
+    this.listen(this.stripEl, "pointerdown", (event) => {
+      this.strippedClick = false;
+      if (event.button !== 0 || !this.panes || !this.viewRange) return;
+      const at = stripAt(event.clientX);
+      if (at === null) return;
+      const [from, to] = this.viewRange;
+      this.stripDrag = {
+        mode: edgeAt(at) ?? "move",
+        start: at,
+        last: at,
+        from,
+        to,
+        // Pressed away from the box: it comes to the pointer, middle first.
+        offset:
+          at >= from && at <= to ? at - from : -Math.round((to - from) / 2),
+        moved: false,
+        pointerId: event.pointerId,
+      };
+    });
+    this.listen(document, "pointermove", (event) => {
+      const drag = this.stripDrag;
+      if (!drag || event.pointerId !== drag.pointerId) return;
+      const at = stripAt(event.clientX);
+      if (at === null) return;
+      if (!drag.moved && Math.abs(at - drag.start) < grip()) return;
+      drag.moved = true;
+      drag.last = at;
+      event.preventDefault();
+      this.stripFrame ||= requestAnimationFrame(() => {
+        this.stripFrame = 0;
+        this.dragStrip();
+      });
+    });
+    const endStripDrag = (event) => {
+      const drag = this.stripDrag;
+      if (!drag || (event && event.pointerId !== drag.pointerId)) return;
+      this.stripDrag = null;
+      cancelAnimationFrame(this.stripFrame);
+      this.stripFrame = 0;
+      this.strippedClick = drag.moved;
+    };
+    this.listen(document, "pointerup", endStripDrag);
+    this.listen(document, "pointercancel", endStripDrag);
     this.listen(
       this.circEl,
       "click",
@@ -3787,6 +4221,23 @@ class SequenceViewer {
           this.closeDrops();
     });
     this.listen(this.undoBtn, "click", () => this.stepHistory(false));
+    this.listen(this.zoomInBtn, "click", () => this.zoomBy(ZOOM_STEP));
+    this.listen(this.zoomOutBtn, "click", () => this.zoomBy(1 / ZOOM_STEP));
+    this.listen(
+      this.seqEl,
+      "wheel",
+      (event) => {
+        if (!(event.ctrlKey || event.metaKey) || this.mode !== "viewer") return;
+        if (!this.data) return;
+        event.preventDefault();
+        const point = this.pointAt(event.clientX, event.clientY);
+        this.zoomBy(
+          event.deltaY < 0 ? ZOOM_STEP : 1 / ZOOM_STEP,
+          point?.position ?? null,
+        );
+      },
+      { passive: false },
+    );
     this.listen(this.basesBtn, "click", () => this.toggleEditing());
     this.listen(this.markBtn, "click", () => this.sendEdit({ action: "mark" }));
     this.listen(this.saveBtn, "click", () =>
@@ -3854,6 +4305,17 @@ class SequenceViewer {
       if (this.mode !== "viewer" || !this.data) return;
       const modifier = event.ctrlKey || event.metaKey;
       const key = event.key.toLowerCase();
+      if (
+        modifier &&
+        !event.altKey &&
+        ["=", "+", "-", "_", "0"].includes(key)
+      ) {
+        event.preventDefault();
+        if (key === "0") this.setZoom(null);
+        else
+          this.zoomBy(key === "-" || key === "_" ? 1 / ZOOM_STEP : ZOOM_STEP);
+        return;
+      }
       if (
         event.key === "ContextMenu" ||
         (event.shiftKey && event.key === "F10")
