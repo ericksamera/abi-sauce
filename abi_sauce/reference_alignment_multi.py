@@ -249,7 +249,7 @@ def align_trimmed_reads_to_reference(
         column_index += 1
 
     gapped_reference = "".join(column.ref_base for column in columns)
-    gapped_consensus = "".join(column.consensus_base for column in columns)
+    gapped_consensus, uncovered_gaps = _consensus_over_gaps(columns)
     consensus_sequence = "".join(base for base in gapped_consensus if base != "-")
     ambiguous_column_count = sum(column.ambiguous for column in columns)
     included_member_count = len(included_member_indices)
@@ -298,7 +298,34 @@ def align_trimmed_reads_to_reference(
                 if placements[index].member.included
             )
         ),
+        uncovered_gaps=uncovered_gaps,
     )
+
+
+def _consensus_over_gaps(
+    columns: list[ReferenceMultiAlignmentColumn],
+) -> tuple[str, tuple[tuple[int, int], ...]]:
+    """The gapped consensus, and the stretches between reads that none reaches.
+
+    Those read N, one per reference base: leaving them out would join two
+    stretches that aren't next to each other. Before the first read and after
+    the last there is no consensus, so those columns stay gaps.
+    """
+    bases = [column.consensus_base for column in columns]
+    covered = [
+        index
+        for index, column in enumerate(columns)
+        if column.resolution != "uncovered"
+    ]
+    gaps: list[tuple[int, int]] = []
+    for before, after in zip(covered, covered[1:]):
+        if after == before + 1:
+            continue
+        bases[before + 1 : after] = "N" * (after - before - 1)
+        first, last = columns[before + 1].ref_pos, columns[after - 1].ref_pos
+        assert first is not None and last is not None  # reference columns only
+        gaps.append((first, last))
+    return "".join(bases), tuple(gaps)
 
 
 def _resolved_reference_multi_member_input(
@@ -814,7 +841,7 @@ def _build_reference_multi_column(
         ref_base=ref_base,
         allow_deleted=anchor_kind == "reference",
     )
-    if anchor_kind == "reference" and consensus_base == "-":
+    if anchor_kind == "reference" and consensus_base == "-" and support_counts:
         resolution = "deleted"
     matches_reference = (
         None if anchor_kind == "insertion" else consensus_base == ref_base
@@ -872,7 +899,7 @@ def _resolve_reference_multi_consensus_column(
 ) -> tuple[str, ReferenceConsensusResolution]:
     if not support_counts:
         if allow_deleted:
-            return "-", "deleted"
+            return "-", "uncovered"
         return "N", "ambiguous"
 
     ranked_bases = sorted(

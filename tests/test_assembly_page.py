@@ -469,10 +469,7 @@ def test_the_header_is_one_row_and_the_menu_holds_the_rest() -> None:
         button.label for button in app.button
     }
     # (Show trimmed ends joins them when the consensus ends are trimmed.)
-    assert {toggle.label for toggle in app.toggle} == {
-        "Reverse-complement",
-        "Classic chart",
-    }
+    assert {toggle.label for toggle in app.toggle} == {"Reverse-complement"}
 
     _open_details(app)
     assert [tab.label for tab in app.tabs] == [

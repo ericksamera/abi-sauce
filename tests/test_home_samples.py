@@ -79,6 +79,7 @@ def test_reads_group_into_samples_by_file_name_in_order() -> None:
     assert [read.label for read in rows[0].reads] == ["27-F", "1492-R"]
     assert rows[0].problems == ()
     assert rows[0].result == "2 reads: 27-F, 1492-R"
+    assert rows[0].problems_text == ""
     assert rows[0].default_status == "ok"
 
 

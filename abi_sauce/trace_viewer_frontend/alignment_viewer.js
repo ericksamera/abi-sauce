@@ -144,6 +144,7 @@ const rowFilters = new Map();
 const appliedFocus = new Set();
 // Per alignment: the Samples tab's root ("mid" or a tip's index).
 const treeRoots = new Map();
+const OVERLAP_LEAD = 5; // columns shown before the overlap an assembly opens at
 const AROUND = 25; // "Copy consensus around here": this many columns either side
 const prefs = loadPrefs();
 
@@ -158,7 +159,7 @@ function loadPrefs() {
     zoom: "bases",
     stepAll: false,
     bottom: null,
-    bottomOpen: true,
+    paneOpen: false,
     bottomTab: "proteins",
     treeBeside: "names",
     treeValues: "identity",
@@ -177,7 +178,9 @@ function loadPrefs() {
       zoom: stored.zoom === "whole" ? "whole" : "bases",
       stepAll: stored.stepAll === true,
       bottom: Number.isFinite(bottom) && bottom > 0 ? bottom : null,
-      bottomOpen: stored.bottomOpen !== false,
+      // Closed until it is opened. ("bottomOpen", its older name, started open,
+      // so what it stored isn't a choice.)
+      paneOpen: stored.paneOpen === true,
       // A built-in tab, or a page's own table ("table:<id>").
       bottomTab:
         BOTTOM_TABS.includes(stored.bottomTab) ||
@@ -687,12 +690,12 @@ class AlignmentViewer {
   // fits with room to spare, the main pane stops at the last read and the
   // bottom pane gets what's left.
   bottomIsOpen() {
-    return this.paneOverride ?? prefs.bottomOpen;
+    return this.paneOverride ?? prefs.paneOpen;
   }
 
   setBottomOpen(open) {
     if (this.paneOverride !== null) this.paneOverride = open;
-    else prefs.bottomOpen = open;
+    else prefs.paneOpen = open;
   }
 
   layoutPanes() {
@@ -1024,16 +1027,8 @@ class AlignmentViewer {
     );
     if (this.treeId !== data.id) {
       this.treeId = data.id;
-      // An assembly whose reads agree has nothing to list: its table starts
-      // closed, and the traces get the room.
-      this.paneOverride =
-        !this.reference &&
-        !data.row_noun &&
-        !data.open_tab &&
-        this.rows.length === 2 &&
-        !this.allDisagreements.length
-          ? false
-          : null;
+      // The pane shows when the page asks for one of its tabs.
+      this.paneOverride = data.open_tab ? true : null;
       this.treePick = null;
       this.tabOverride = data.open_tab || null;
     } else if (this.treePick) {
@@ -1091,7 +1086,7 @@ class AlignmentViewer {
     } else {
       this.current = -1;
       this.selected = null;
-      this.offset = data.covered ? data.covered[0] : 0;
+      this.offset = this.overlapStart() ?? (data.covered ? data.covered[0] : 0);
     }
     // The reads keep the order they had, by where its disagreement is.
     this.orderItem = saved
@@ -1180,6 +1175,15 @@ class AlignmentViewer {
       }
     }
     return positions;
+  }
+
+  // Reads joined with no reference open where a second one begins, a few bases
+  // before it: at the first base there is only one read to see. Null with a
+  // reference, or where no two reads meet.
+  overlapStart() {
+    if (this.reference) return null;
+    const first = this.coverage.findIndex((depth) => depth >= 2);
+    return first < 0 ? null : Math.max(0, first - OVERLAP_LEAD);
   }
 
   computeCoverage() {
@@ -5490,13 +5494,16 @@ class AlignmentViewer {
     this.feedback(copied ? `Copied ${what}` : "Copy failed");
   }
 
-  // The consensus AROUND columns either side, without gaps, and its span.
+  // The consensus AROUND columns either side, without gaps, and its span. Bases
+  // between reads that no read covers are N, as in the downloads.
   consensusAround(column) {
     const first = Math.max(0, column - AROUND);
     const last = Math.min(this.data.length - 1, column + AROUND);
     const bases = this.data.consensus
       .slice(first, last + 1)
-      .replace(/[\s-]/g, "");
+      .trim()
+      .replace(/-/g, "")
+      .replace(/\s/g, "N");
     return { bases, span: this.positionText(first, last) };
   }
 

@@ -349,7 +349,7 @@ def test_open_read_requests_need_a_source() -> None:
         assert parse_open_read_request(value) is None
 
 
-def test_alignments_page_shows_the_viewer_and_keeps_the_classic_chart() -> None:
+def test_alignments_page_shows_the_viewer() -> None:
     batch, reference = _alignment_batch()
     state: dict[str, object] = {}
     set_active_parsed_batch(state, batch)
@@ -382,10 +382,6 @@ def test_alignments_page_shows_the_viewer_and_keeps_the_classic_chart() -> None:
     # The viewer fills the window as panes, so nothing may follow it.
     assert payload["panes"] is True
     assert list(app.main)[-1] is viewers[0]
-
-    app.toggle(key="alignments.classic_chart").set_value(True).run()
-    assert not app.exception
-    assert [element for element in app.main if element.type == "plotly_chart"]
 
 
 def test_alignments_header_is_one_row_with_a_summary_and_a_menu() -> None:

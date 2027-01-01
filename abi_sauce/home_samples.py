@@ -85,6 +85,11 @@ class SampleRead:
     edits: int = 0
 
     @property
+    def is_cut_short(self) -> bool:
+        """Nothing kept of it, or too little to be useful."""
+        return any(flag.kind in ("nothing_kept", "short") for flag in self.qc.flags)
+
+    @property
     def summary(self) -> str:
         """``27-F · 812 bp · Q38``, with the read's flags and edits after it."""
         if self.kept_length <= 0:
@@ -139,6 +144,12 @@ class SampleRow:
         return f"{count} read{'' if count == 1 else 's'}: {names}"
 
     @property
+    def problems_text(self) -> str:
+        """Home's Problems column: why the sample is To check, or nothing."""
+        texts = [*self.problems, *(problem.text for problem in self.job_problems)]
+        return "; ".join(text[:1].upper() + text[1:] for text in texts)
+
+    @property
     def joinable_reads(self) -> int:
         """Reads with bases kept: what an assembly of this sample would use."""
         return sum(1 for read in self.reads if read.kept_length > 0)
@@ -174,7 +185,7 @@ def _read_labels(filenames: Sequence[str], sample: str) -> dict[str, str]:
 
 
 def result_text(row: SampleRow, findings: Sequence[str] = ()) -> str:
-    """Home's Result: the problems, then what the sample's jobs found.
+    """A selected sample, in words: its problems, then what the sample's jobs found.
 
     With no jobs yet, ``row.result``: the problems, or the reads. ``findings``
     come from ``home_results`` ("Assembled: 1,440 bp, no disagreements").

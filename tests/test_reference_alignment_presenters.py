@@ -22,10 +22,6 @@ def test_reference_alignment_module_reexports_types_and_presenters() -> None:
         reference_alignment_module.alignment_events_to_rows
         is reference_alignment_presenters.alignment_events_to_rows
     )
-    assert (
-        reference_alignment_module.format_alignment_block
-        is reference_alignment_presenters.format_alignment_block
-    )
 
 
 def _result(

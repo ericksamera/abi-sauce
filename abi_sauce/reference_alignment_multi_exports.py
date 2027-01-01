@@ -36,6 +36,14 @@ def format_reference_multi_alignment_fasta(
     return "\n".join(lines) + "\n"
 
 
+def uncovered_gaps_text(result: ReferenceMultiAlignmentResult) -> str:
+    """The reference positions between reads that no read covers: "901–2,000"."""
+    return ", ".join(
+        f"{first:,}" if first == last else f"{first:,}–{last:,}"
+        for first, last in result.uncovered_gaps
+    )
+
+
 def consensus_record_from_reference_multi_result(
     result: ReferenceMultiAlignmentResult,
     *,
@@ -55,6 +63,11 @@ def consensus_record_from_reference_multi_result(
             + (
                 f", read from position {result.origin_offset + 1} of a circular reference"
                 if result.circular and result.origin_offset
+                else ""
+            )
+            + (
+                f", N where no read covers the reference ({uncovered_gaps_text(result)})"
+                if result.uncovered_gaps
                 else ""
             )
         ),
@@ -82,4 +95,5 @@ def consensus_record_from_reference_multi_result(
 __all__ = [
     "format_reference_multi_alignment_fasta",
     "consensus_record_from_reference_multi_result",
+    "uncovered_gaps_text",
 ]

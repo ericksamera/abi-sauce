@@ -1,6 +1,6 @@
 """What the assemblies and alignments found, for each sample on Home.
 
-Home's Result column ends in these once there are jobs: "Assembled: 1,440 bp,
+Home's Found column is made from these once there are jobs: "Assembled: 1,440 bp,
 no disagreements" for a sample's assembly, and "ref_16S: 2 disagreements" (or
 "Not placed on ref_16S") for each alignment on a reference that holds its
 reads. A sample is what Home calls one: what comes before the primer in the

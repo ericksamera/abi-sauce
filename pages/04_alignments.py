@@ -77,6 +77,7 @@ from abi_sauce.reference_alignment_exports import format_reference_alignment_fas
 from abi_sauce.reference_alignment_multi_exports import (
     consensus_record_from_reference_multi_result,
     format_reference_multi_alignment_fasta,
+    uncovered_gaps_text,
 )
 from abi_sauce.reference_alignment_presenters import (
     covered_span_summary,
@@ -911,6 +912,10 @@ def _render_reference_multi_result(
         + (", circular" if result.circular else ""),
         f"consensus {len(result.consensus_sequence):,} bp",
     ]
+    if result.uncovered_gaps:
+        summary_parts.append(
+            f"N at {uncovered_gaps_text(result)}, where no read reaches"
+        )
     if result.ambiguous_column_count:
         summary_parts.append(f"{result.ambiguous_column_count:,} ambiguous")
     if result.circular and result.origin_offset:

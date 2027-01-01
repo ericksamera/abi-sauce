@@ -14,6 +14,8 @@ ReferenceConsensusResolution: TypeAlias = Literal[
     "majority_resolved",
     "ambiguous",
     "deleted",
+    # No read reaches this reference base, so nothing is known about it.
+    "uncovered",
 ]
 ReferenceMultiAnchorKind: TypeAlias = Literal["reference", "insertion"]
 
@@ -153,6 +155,9 @@ class ReferenceMultiAlignmentResult:
     # Reads (member indices) that still run across the frame's ends: the reads
     # cover the whole circle, so one had to be cut.
     split_member_indices: tuple[int, ...] = ()
+    # Stretches between reads that no read reaches, as the reference's own
+    # 1-based first and last positions. The consensus has an N for each base.
+    uncovered_gaps: tuple[tuple[int, int], ...] = ()
 
 
 __all__ = [

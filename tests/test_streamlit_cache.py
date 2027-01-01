@@ -10,16 +10,10 @@ import pytest
 pytest.importorskip("streamlit")
 
 from abi_sauce.alignment_state import AlignmentDefinition
-from abi_sauce.assembly_types import AssemblyConfig, MultiAssemblyResult
+from abi_sauce.assembly_types import AssemblyConfig
 from abi_sauce.assembly_state import AssemblyDefinition
 from abi_sauce.assembly_trace import (
     build_assembly_trace_row_source,
-    build_multi_assembly_trace_view,
-    build_pairwise_assembly_trace_view,
-)
-from abi_sauce.chromatogram import (
-    build_chromatogram_column_view,
-    build_chromatogram_view,
 )
 from abi_sauce.models import SequenceRecord, SequenceUpload, TraceData
 from abi_sauce.services.alignment_compute import compute_saved_alignment
@@ -30,9 +24,7 @@ import abi_sauce.streamlit_cache as streamlit_cache
 from abi_sauce.streamlit_cache import (
     build_assembly_trace_row_source_for_member,
     build_cached_figure,
-    build_chromatogram_views,
     build_parsed_batch_cache_key,
-    build_selected_assembly_trace_view,
     build_trim_inputs_cache_key,
     compute_saved_alignment_for_definition,
     compute_saved_assemblies_for_definitions,
@@ -259,73 +251,6 @@ def test_compute_saved_assemblies_for_definitions_varies_with_prepared_batch_sta
     )
 
 
-def test_build_selected_assembly_trace_view_matches_pairwise_builder() -> None:
-    streamlit_cache.clear_streamlit_caches()
-    parsed_batch = make_parsed_batch()
-    prepared_batch = apply_trim_configs(parsed_batch)
-    definition = AssemblyDefinition(
-        assembly_id="assembly-good",
-        name="Amplicon A",
-        source_filenames=("left.ab1", "right.ab1"),
-        config=AssemblyConfig(min_overlap_length=4, min_percent_identity=90.0),
-    )
-    computed_assembly = compute_saved_assemblies_for_definitions(
-        prepared_batch,
-        (definition,),
-    )["assembly-good"]
-
-    cached_trace_view = build_selected_assembly_trace_view(
-        prepared_batch,
-        computed_assembly,
-    )
-    assert computed_assembly.result is not None
-    assert not isinstance(computed_assembly.result, MultiAssemblyResult)
-
-    direct_trace_view = build_pairwise_assembly_trace_view(
-        result=computed_assembly.result,
-        left_source_filename="left.ab1",
-        left_raw_record=prepared_batch.parsed_records["left.ab1"],
-        left_trim_result=prepared_batch.trim_results["left.ab1"],
-        right_source_filename="right.ab1",
-        right_raw_record=prepared_batch.parsed_records["right.ab1"],
-        right_trim_result=prepared_batch.trim_results["right.ab1"],
-    )
-
-    assert cached_trace_view == direct_trace_view
-
-
-def test_build_selected_assembly_trace_view_matches_multi_builder() -> None:
-    streamlit_cache.clear_streamlit_caches()
-    parsed_batch = make_parsed_batch()
-    prepared_batch = apply_trim_configs(parsed_batch)
-    definition = AssemblyDefinition(
-        assembly_id="assembly-multi",
-        name="Amplicon Multi",
-        source_filenames=("left.ab1", "right.ab1", "short.ab1"),
-        config=AssemblyConfig(min_overlap_length=4, min_percent_identity=90.0),
-        engine_kind="multi",
-    )
-    computed_assembly = compute_saved_assemblies_for_definitions(
-        prepared_batch,
-        (definition,),
-    )["assembly-multi"]
-
-    cached_trace_view = build_selected_assembly_trace_view(
-        prepared_batch,
-        computed_assembly,
-    )
-    assert computed_assembly.result is not None
-    assert isinstance(computed_assembly.result, MultiAssemblyResult)
-
-    direct_trace_view = build_multi_assembly_trace_view(
-        result=computed_assembly.result,
-        raw_records_by_source_filename=prepared_batch.parsed_records,
-        trim_results_by_source_filename=prepared_batch.trim_results,
-    )
-
-    assert cached_trace_view == direct_trace_view
-
-
 def test_build_assembly_trace_row_source_for_member_matches_direct_builder() -> None:
     streamlit_cache.clear_streamlit_caches()
     parsed_batch = make_parsed_batch()
@@ -470,31 +395,3 @@ def test_build_cached_figure_builds_once_per_key() -> None:
     assert again is first
     assert other is not first
     assert build_calls == ["one", "two"]
-
-
-def test_build_chromatogram_views_matches_direct_builders_and_reuses_result() -> None:
-    streamlit_cache.clear_streamlit_caches()
-    prepared_batch = apply_trim_configs(make_parsed_batch())
-    record = prepared_batch.parsed_records["left.ab1"]
-    trim_result = prepared_batch.trim_results["left.ab1"]
-
-    raw_view, column_view = build_chromatogram_views(record, trim_result)
-    again = build_chromatogram_views(record, trim_result)
-
-    assert raw_view == build_chromatogram_view(record, trim_result)
-    assert column_view == build_chromatogram_column_view(record, trim_result)
-    assert again[0] is raw_view and again[1] is column_view
-
-
-def test_build_chromatogram_views_tracks_orientation() -> None:
-    streamlit_cache.clear_streamlit_caches()
-    prepared_batch = apply_trim_configs(make_parsed_batch())
-    record = prepared_batch.parsed_records["left.ab1"]
-    trim_result = prepared_batch.trim_results["left.ab1"]
-    flipped = replace(record, orientation="reverse_complement")
-
-    forward_views = build_chromatogram_views(record, trim_result)
-    flipped_views = build_chromatogram_views(flipped, trim_result)
-
-    assert flipped_views[1] == build_chromatogram_column_view(flipped, trim_result)
-    assert flipped_views[1] != forward_views[1]

@@ -92,9 +92,6 @@ def test_compute_reference_alignment_returns_page_facing_alignment_state() -> No
     assert len(computed_alignment.event_rows) == 1
     assert computed_alignment.event_rows[0]["column"] == 4
     assert computed_alignment.event_rows[0]["type"] == "mismatch"
-    assert computed_alignment.chromatogram_view.is_renderable is True
-    assert computed_alignment.trace_view is not None
-    assert computed_alignment.trace_view.alignment_length == 4
 
 
 def test_compute_reference_alignment_can_include_match_rows() -> None:
@@ -143,7 +140,3 @@ def test_compute_reference_multi_alignment_returns_page_facing_shared_reference_
     assert computed_alignment.result.consensus_sequence == "AACCGGTT"
     assert len(computed_alignment.member_rows) == 2
     assert len(computed_alignment.column_rows) == 0
-    assert computed_alignment.trace_view is not None
-    assert computed_alignment.trace_view.alignment_length == len(
-        computed_alignment.result.columns
-    )

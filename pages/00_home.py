@@ -17,6 +17,7 @@ from abi_sauce.assembly_state import (
 )
 from abi_sauce.demo_batch import can_load_demo_sample, load_demo_sample
 from abi_sauce.file_drop import UPLOADER_SUFFIXES, add_dropped_files
+from abi_sauce.kept_bars import kept_bars
 from abi_sauce.home_samples import (
     FILTER_LABELS,
     STATUS_LABELS,
@@ -438,7 +439,8 @@ def _render_next(step: NextStep) -> None:
                 )
 
 
-def _names_caption(rows: Sequence[SampleRow]) -> str:
+def _names_caption(rows: Sequence[SampleRow]) -> tuple[str, bool]:
+    """How the samples were told apart, and whether primers were found to do it."""
     example = next(
         (
             (read, row)
@@ -451,13 +453,15 @@ def _names_caption(rows: Sequence[SampleRow]) -> str:
     if example is None:
         return (
             "Samples come from the file names. No primer label was found in "
-            "them, so each name is a sample of its own."
+            "them, so each name is a sample of its own.",
+            False,
         )
     read, row = example
     return (
         "Samples come from the file names: what comes before the primer. "
         f"`{read.filename}` is sample **{_md(row.sample)}**, read "
-        f"**{_md(split_filename(read.filename).primer or read.label)}**."
+        f"**{_md(split_filename(read.filename).primer or read.label)}**.",
+        True,
     )
 
 
@@ -465,14 +469,28 @@ def _samples_frame(
     rows: Sequence[SampleRow],
     statuses: dict[str, SampleStatus],
     findings: Mapping[str, tuple[str, ...]],
+    *,
+    longest: int,
+    with_problems: bool,
 ) -> pd.DataFrame:
     return pd.DataFrame(
         {
             "sample": [row.sample for row in rows],
             "status": [STATUS_LABELS[statuses[row.sample]] for row in rows],
+            # Only when some sample has a problem, whichever are shown.
+            **(
+                {"problems": [row.problems_text for row in rows]}
+                if with_problems
+                else {}
+            ),
             "reads": [[read.summary for read in row.reads] for row in rows],
-            "kept": [[read.kept_length for read in row.reads] for row in rows],
-            "result": [row.result for row in rows],
+            "kept": [
+                kept_bars(
+                    [(read.kept_length, read.is_cut_short) for read in row.reads],
+                    longest=longest,
+                )
+                for row in rows
+            ],
             # Only once some job has found something.
             **(
                 {"found": [found_texts(findings.get(row.sample, ())) for row in rows]}
@@ -563,7 +581,7 @@ def _render_samples(
     statuses: dict[str, SampleStatus],
     findings: Mapping[str, tuple[str, ...]],
 ) -> None:
-    st.subheader("Samples")
+    names, has_primers = _names_caption(rows)
     counts = status_counts(statuses)
     # The counts are in the labels, and the browser clears a segmented
     # control's choice when its labels change: so the key changes with them,
@@ -572,25 +590,37 @@ def _render_samples(
     widget_key = "home_status_filter_{}_{}".format(
         nonce, "_".join(str(counts[value]) for value in FILTER_LABELS)
     )
-    st.segmented_control(
-        "Show",
-        options=list(FILTER_LABELS),
-        format_func=lambda value: f"{FILTER_LABELS[value]} {counts[value]}",
-        default=_current_filter(),
-        key=widget_key,
-        on_change=_keep_filter,
-        args=(widget_key,),
-        label_visibility="collapsed",
-    )
+    with st.container(
+        horizontal=True, vertical_alignment="center", gap="medium", key="home_samples"
+    ):
+        st.subheader("Samples", width="content", help=names if has_primers else None)
+        st.segmented_control(
+            "Show",
+            options=list(FILTER_LABELS),
+            format_func=lambda value: f"{FILTER_LABELS[value]} {counts[value]}",
+            default=_current_filter(),
+            key=widget_key,
+            on_change=_keep_filter,
+            args=(widget_key,),
+            label_visibility="collapsed",
+        )
     status_filter = _current_filter()
-    st.caption(_names_caption(rows))
+    if not has_primers:
+        # Nothing told samples from reads, so say so where it is seen.
+        st.caption(names)
 
     shown = filter_rows(rows, statuses, status_filter)
     if not shown:
         st.info(f"No sample is marked {FILTER_LABELS[status_filter]}.")
         return
     longest = max((read.kept_length for row in rows for read in row.reads), default=0)
-    frame = _samples_frame(shown, statuses, findings)
+    frame = _samples_frame(
+        shown,
+        statuses,
+        findings,
+        longest=longest,
+        with_problems=any(row.problems_text for row in rows),
+    )
     nonce = int(st.session_state.get(_TABLE_NONCE_KEY, 0))
     event = st.dataframe(
         frame.style.map(lambda value: _STATUS_COLORS.get(value, ""), subset=["status"]),
@@ -607,19 +637,18 @@ def _render_samples(
                 "Reads",
                 help="Each read: its primer, bases kept after trimming, mean "
                 "quality of those bases, and its flags.",
-                width="large",
+                width=300,
             ),
-            "kept": st.column_config.BarChartColumn(
+            "kept": st.column_config.ImageColumn(
                 "Kept",
-                help="Bases kept of each read, against the longest read here.",
-                y_min=0,
-                y_max=max(longest, 1),
-                color="#5b8def",
+                help="Bases kept of each read, one bar per read, against the "
+                "longest read here. Amber: short, or nothing kept.",
                 width="small",
             ),
-            "result": st.column_config.TextColumn(
-                "Result",
-                help="The reads' problems, or which reads there are.",
+            "problems": st.column_config.TextColumn(
+                "Problems",
+                help="What is wrong with the sample's reads, or what its "
+                "assemblies and alignments disagree on. Blank: nothing.",
                 width="medium",
             ),
             "found": st.column_config.ListColumn(
@@ -850,19 +879,22 @@ findings = _job_findings(parsed_batch, prepared_batch) if sample_rows else {}
 sample_rows = with_job_findings(sample_rows, findings)
 statuses = sample_statuses(sample_rows, read_status_marks(st.session_state))
 
-st.subheader("This session")
 summary = _session_summary(
     read_count=len(read_records),
     sample_count=len(sample_rows),
     sequence_count=len(sequence_records),
     failed_count=len(parsed_batch.parse_errors),
 )
-if summary:
-    st.caption(summary)
-
 step = next_step(sample_rows, statuses)
-if step is not None:
-    _render_next(step)
+with st.container(
+    horizontal=True, vertical_alignment="center", gap="medium", key="home_header"
+):
+    with st.container(width="content", gap=None, key="home_title"):
+        st.subheader("This session")
+        if summary:
+            st.caption(summary)
+    if step is not None:
+        _render_next(step)
 
 if sample_rows:
     _render_samples(sample_rows, statuses, findings)
