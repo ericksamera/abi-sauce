@@ -33,15 +33,9 @@ from abi_sauce.assembly_types import AssemblyConfig, AssemblyStrand, MultiAssemb
 from abi_sauce.assembly_state import AssemblyDefinition
 from abi_sauce.assembly_trace import (
     AssemblyTraceRowSource,
-    AssemblyTraceView,
     build_assembly_trace_row_source,
-    build_multi_assembly_trace_view,
-    build_pairwise_assembly_trace_view,
 )
 from abi_sauce.chromatogram import (
-    ChromatogramColumnView,
-    ChromatogramView,
-    build_chromatogram_column_view,
     build_chromatogram_view,
 )
 from abi_sauce.home_results import (
@@ -99,10 +93,9 @@ from abi_sauce.trimming import TrimConfig, TrimResult, trim_sequence_record
 #   these results as immutable.
 # * Per-record trimming is not cached: trimming a 96-read plate takes a few
 #   milliseconds, which is cheaper than any cache lookup for it.
-# * Views and figures that pages rebuild on every rerun (chromatogram views,
-#   alignment/assembly figures) are cached per input key via
-#   ``build_chromatogram_views`` and ``build_cached_figure``, so a click elsewhere
-#   on a page does not resample traces or rebuild Plotly figures.
+# * The alignment viewer's payloads are cached per input key via
+#   ``build_cached_figure``, so a click elsewhere on a page does not resample
+#   traces or send a rebuilt payload.
 
 ParsedBatchCacheKey: TypeAlias = tuple[
     BatchSignature,
@@ -118,13 +111,6 @@ PreparedBatchCacheKey: TypeAlias = tuple[
     tuple[tuple[str, str], ...],
 ]
 AssemblyDefinitionsCacheKey: TypeAlias = tuple[AssemblyDefinition, ...]
-ComputedAssemblyCacheKey: TypeAlias = tuple[
-    AssemblyDefinition,
-    str,
-    str | None,
-    str | None,
-    str | None,
-]
 AssemblyTraceRowSourceCacheKey: TypeAlias = tuple[str, str, AssemblyStrand]
 FigureCacheKey: TypeAlias = tuple[object, ...]
 ChromatogramCacheKey: TypeAlias = tuple[str, str]
@@ -134,13 +120,11 @@ _PREPARED_BATCH_CACHE_VERSION = 4
 _COMPUTED_ASSEMBLIES_CACHE_VERSION = 2
 _COMPUTED_ALIGNMENT_CACHE_VERSION = 1
 _FIGURE_CACHE_VERSION = 1
-_CHROMATOGRAM_VIEWS_CACHE_VERSION = 1
 _TRACE_VIEWER_PAYLOAD_CACHE_VERSION = 4
 _SECONDARY_PEAKS_CACHE_VERSION = 2
 _READ_QC_CACHE_VERSION = 1
 _SAMPLE_ROWS_CACHE_VERSION = 2
 _ASSEMBLY_TRACE_ROW_SOURCE_CACHE_VERSION = 1
-_ASSEMBLY_TRACE_VIEW_CACHE_VERSION = 2
 _JOB_FINDINGS_CACHE_VERSION = 1
 
 
@@ -205,27 +189,6 @@ def build_assembly_definitions_cache_key(
     return tuple(definitions)
 
 
-def build_computed_assembly_cache_key(
-    computed_assembly: ComputedAssembly,
-) -> ComputedAssemblyCacheKey:
-    """Return a stable cache key for one computed assembly result."""
-    return (
-        computed_assembly.definition,
-        computed_assembly.status,
-        computed_assembly.status_reason,
-        (
-            None
-            if computed_assembly.result is None
-            else _stable_repr_digest(computed_assembly.result)
-        ),
-        (
-            None
-            if computed_assembly.consensus_record is None
-            else _sequence_record_cache_digest(computed_assembly.consensus_record)
-        ),
-    )
-
-
 def build_assembly_trace_row_source_cache_key(
     raw_record: SequenceRecord,
     trim_result: TrimResult,
@@ -246,7 +209,7 @@ def clear_streamlit_caches() -> None:
     st.cache_resource.clear()
 
 
-# Large alignment figures hold ~25 MB each; a handful covers the active views.
+# A payload can hold megabytes of traces; a handful covers the active views.
 @st.cache_resource(show_spinner=False, max_entries=8)
 def _build_figure_cached(
     *,
@@ -254,7 +217,7 @@ def _build_figure_cached(
     figure_key: FigureCacheKey,
     _build: Callable[[], object],
 ) -> object:
-    """Build one figure per key (see ``build_cached_figure``)."""
+    """Build one payload per key (see ``build_cached_figure``)."""
     return _build()
 
 
@@ -263,11 +226,11 @@ def build_cached_figure(
     figure_key: FigureCacheKey,
     build: Callable[[], _Built],
 ) -> _Built:
-    """Build a Plotly figure once per key and reuse it on later reruns.
+    """Build a viewer payload once per key and reuse it on later reruns.
 
-    ``figure_key`` must capture every input ``build`` depends on. The figure is
-    shared across reruns and sessions, so apply all layout changes inside
-    ``build`` and never mutate the returned figure. ``build`` may return
+    ``figure_key`` must capture every input ``build`` depends on. The payload
+    is shared across reruns and sessions, so make every change inside ``build``
+    and never mutate what is returned. ``build`` may return
     ``None`` (e.g. when its view cannot be built); that result is cached too.
     """
     return cast(
@@ -500,35 +463,6 @@ def build_chromatogram_cache_key(
     return (
         _sequence_record_cache_digest(record),
         _trim_result_cache_digest(trim_result),
-    )
-
-
-@st.cache_resource(show_spinner=False, max_entries=32)
-def _build_chromatogram_views_cached(
-    *,
-    cache_version: int,
-    chromatogram_key: ChromatogramCacheKey,
-    _record: SequenceRecord,
-    _trim_result: TrimResult,
-) -> tuple[ChromatogramView, ChromatogramColumnView]:
-    """Return the raw and column chromatogram views for one record and trim."""
-    raw_view = build_chromatogram_view(_record, _trim_result)
-    return (
-        raw_view,
-        build_chromatogram_column_view(_record, _trim_result, raw_view=raw_view),
-    )
-
-
-def build_chromatogram_views(
-    record: SequenceRecord,
-    trim_result: TrimResult,
-) -> tuple[ChromatogramView, ChromatogramColumnView]:
-    """Return cached raw and column chromatogram views (treat as read-only)."""
-    return _build_chromatogram_views_cached(
-        cache_version=_CHROMATOGRAM_VIEWS_CACHE_VERSION,
-        chromatogram_key=build_chromatogram_cache_key(record, trim_result),
-        _record=record,
-        _trim_result=trim_result,
     )
 
 
@@ -889,94 +823,6 @@ def job_findings_for_samples(
             )
         )
     return merge_findings(found)
-
-
-@st.cache_resource(show_spinner=False, max_entries=16)
-def _build_selected_assembly_trace_view_cached(
-    *,
-    cache_version: int,
-    prepared_batch_key: PreparedBatchCacheKey,
-    computed_assembly_key: ComputedAssemblyCacheKey,
-    cell_width: float,
-    samples_per_cell: int | None,
-    trace_row_height: float,
-    _prepared_batch: PreparedBatch,
-    _computed_assembly: ComputedAssembly,
-) -> AssemblyTraceView | None:
-    """Return a cached aligned trace view for one selected computed assembly."""
-    result = _computed_assembly.result
-    if result is None:
-        return None
-
-    if isinstance(result, MultiAssemblyResult):
-        row_sources_by_member_index = {
-            member.member_index: build_assembly_trace_row_source_for_member(
-                _prepared_batch.parsed_records[member.source_filename],
-                _prepared_batch.trim_results[member.source_filename],
-                strand=member.chosen_orientation,
-            )
-            for member in result.members
-            if member.included
-        }
-        return build_multi_assembly_trace_view(
-            result=result,
-            raw_records_by_source_filename=_prepared_batch.parsed_records,
-            trim_results_by_source_filename=_prepared_batch.trim_results,
-            cell_width=cell_width,
-            samples_per_cell=samples_per_cell,
-            trace_row_height=trace_row_height,
-            row_sources_by_member_index=row_sources_by_member_index,
-        )
-
-    source_filenames = _computed_assembly.definition.source_filenames
-    if len(source_filenames) != 2:
-        return None
-    left_source_filename, right_source_filename = source_filenames
-    left_row_source = build_assembly_trace_row_source_for_member(
-        _prepared_batch.parsed_records[left_source_filename],
-        _prepared_batch.trim_results[left_source_filename],
-        strand="forward",
-    )
-    right_row_source = build_assembly_trace_row_source_for_member(
-        _prepared_batch.parsed_records[right_source_filename],
-        _prepared_batch.trim_results[right_source_filename],
-        strand=result.chosen_right_orientation,
-    )
-    return build_pairwise_assembly_trace_view(
-        result=result,
-        left_source_filename=left_source_filename,
-        left_raw_record=_prepared_batch.parsed_records[left_source_filename],
-        left_trim_result=_prepared_batch.trim_results[left_source_filename],
-        right_source_filename=right_source_filename,
-        right_raw_record=_prepared_batch.parsed_records[right_source_filename],
-        right_trim_result=_prepared_batch.trim_results[right_source_filename],
-        cell_width=cell_width,
-        samples_per_cell=samples_per_cell,
-        trace_row_height=trace_row_height,
-        left_row_source=left_row_source,
-        right_row_source=right_row_source,
-    )
-
-
-def build_selected_assembly_trace_view(
-    prepared_batch: PreparedBatch,
-    computed_assembly: ComputedAssembly,
-    *,
-    cell_width: float = 1.0,
-    samples_per_cell: int | None = None,
-    trace_row_height: float = 3.0,
-) -> AssemblyTraceView | None:
-    """Return a cached aligned trace view for the selected assembly."""
-    return _build_selected_assembly_trace_view_cached(
-        cache_version=_ASSEMBLY_TRACE_VIEW_CACHE_VERSION,
-        prepared_batch_key=build_prepared_batch_cache_key(prepared_batch),
-        computed_assembly_key=build_computed_assembly_cache_key(computed_assembly),
-        cell_width=cell_width,
-        samples_per_cell=samples_per_cell,
-        trace_row_height=trace_row_height,
-        _prepared_batch=prepared_batch,
-        _computed_assembly=computed_assembly,
-    )
 
 
 def _sequence_record_cache_digest(record: SequenceRecord) -> str:

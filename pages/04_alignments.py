@@ -8,7 +8,6 @@ from pathlib import Path
 from typing import Any, Literal, Protocol, cast
 
 import pandas as pd
-import plotly.graph_objects as go
 import streamlit as st
 from streamlit.delta_generator import DeltaGenerator
 
@@ -48,7 +47,6 @@ from abi_sauce.assembly_presenters import (
     assembly_conflicts_to_rows,
     format_assembly_block,
 )
-from abi_sauce.assembly_trace_figure import build_assembly_trace_figure
 from abi_sauce.assembly_types import (
     AssemblyConfig,
     AssemblyResult,
@@ -80,15 +78,8 @@ from abi_sauce.reference_alignment_multi_exports import (
     consensus_record_from_reference_multi_result,
     format_reference_multi_alignment_fasta,
 )
-from abi_sauce.reference_alignment_multi_trace_figure import (
-    build_reference_multi_alignment_trace_figure,
-)
 from abi_sauce.reference_alignment_presenters import (
     covered_span_summary,
-    format_alignment_block,
-)
-from abi_sauce.reference_alignment_trace_figure import (
-    build_reference_alignment_trace_figure,
 )
 from abi_sauce.reference_alignment_types import StrandPolicy
 from abi_sauce.reference_library_state import (
@@ -102,9 +93,6 @@ from abi_sauce.services.alignment_compute import ComputedAlignment
 from abi_sauce.services.batch_trim import PreparedBatch
 from abi_sauce.streamlit_cache import (
     build_alignment_viewer_payload_for,
-    build_cached_figure,
-    build_prepared_batch_cache_key,
-    build_selected_assembly_trace_view,
     compute_saved_alignment_for_definition,
     prepare_batch_for_trim_state,
 )
@@ -126,12 +114,10 @@ from abi_sauce.viewer_state import (
 )
 
 _ALIGNMENT_SELECT_WIDGET_KEY = "alignments.selected_alignment_widget"
-_CLASSIC_CHART_KEY = "alignments.classic_chart"
 _OPEN_READ_REQUEST_KEY = "alignments.open_read_request"
 _TRIM_NOTICE_KEY = "alignments.trim_notice"
 _REMOVE_NOTICE_KEY = "alignments.remove_notice"
 _VIEWER_KEY_PREFIX = "alignments.viewer"
-_SELECTED_EVENT_WIDGET_KEY = "alignments.selected_event_widget"
 
 # Every widget of the New alignment dialog lives under this prefix, so the dialog
 # opens fresh after a create or a cancel.
@@ -178,10 +164,6 @@ _WORTH_A_LOOK_HELP = (
 ReferenceSourceMode = Literal["existing", "new"]
 NewReferenceInputMode = Literal["upload", "paste"]
 
-_ALIGNED_TRACE_ROW_HEIGHT_PX = 84
-_ALIGNED_TRACE_BASE_HEIGHT_PX = 72
-_ALIGNED_TRACE_MIN_HEIGHT_PX = 240
-_ALIGNED_TRACE_VISIBLE_COLUMNS = 150
 
 st.set_page_config(page_title="Alignments", layout="wide")
 
@@ -209,51 +191,6 @@ def _engine_label(engine_kind: AlignmentEngineKind) -> str:
 
 def _reference_required(engine_kind: AlignmentEngineKind) -> bool:
     return engine_kind in {"reference_single", "reference_multi"}
-
-
-def _centered_alignment_x_range(
-    *,
-    alignment_length: int,
-    cell_width: float,
-    center_column_index: int | None,
-    visible_columns: int = _ALIGNED_TRACE_VISIBLE_COLUMNS,
-) -> list[float]:
-    if alignment_length <= 0:
-        return [0.0, 1.0]
-
-    full_left = 0.0
-    full_right = float(alignment_length) * cell_width
-    visible_width = min(float(visible_columns) * cell_width, full_right - full_left)
-    if visible_width <= 0:
-        return [full_left, full_right]
-
-    if center_column_index is None:
-        return [full_left, full_left + visible_width]
-
-    center = (float(center_column_index) - 0.5) * cell_width
-    half_width = visible_width / 2.0
-    left = max(full_left, center - half_width)
-    right = min(full_right, center + half_width)
-    if right - left < visible_width:
-        if left <= full_left:
-            right = min(full_right, left + visible_width)
-        elif right >= full_right:
-            left = max(full_left, right - visible_width)
-    return [left, right]
-
-
-def _event_option_label(event_row: dict[str, object]) -> str:
-    event_type = str(event_row["type"])
-    ref_pos = event_row["ref_pos"]
-    query_pos = event_row["query_pos"]
-    ref_base = str(event_row["ref_base"])
-    query_base = str(event_row["query_base"])
-    qscore = event_row["qscore"]
-    qscore_label = "NA" if qscore is None else str(qscore)
-    return (
-        f"{event_type} | ref {ref_pos} | query {query_pos} | "
-        f"{ref_base}>{query_base} | Q={qscore_label}"
-    )
 
 
 def _remember_picked_alignment() -> None:
@@ -695,10 +632,9 @@ def _render_header_tools(
     downloads: Sequence[_Download] = (),
     details: Sequence[_DetailsTab] = (),
     summary_help: str | None = None,
-) -> bool:
+) -> None:
     """The rest of the header row: a one-line summary, then a ⋯ menu with the
-    downloads, the details dialog and Classic chart. Returns whether Classic
-    chart is on."""
+    downloads and the details dialog."""
     with header:
         # The summary takes the room left in the row (and wraps inside it on a
         # narrow window), which keeps the ⋯ menu at the row's end.
@@ -710,7 +646,7 @@ def _render_header_tools(
         with st.popover(
             "",
             icon=":material/more_vert:",
-            help="Downloads, details and the classic chart",
+            help="Downloads and details",
         ):
             for download in downloads:
                 st.download_button(
@@ -728,14 +664,8 @@ def _render_header_tools(
                 help=", ".join(label for label, _render in details),
                 width="stretch",
             )
-            use_classic_chart = st.toggle(
-                "Classic chart",
-                key=_CLASSIC_CHART_KEY,
-                help="Show the previous Plotly chart instead of the alignment viewer.",
-            )
     if open_details:
         _details_dialog(name, details)
-    return use_classic_chart
 
 
 def _plural(count: int, noun: str) -> str:
@@ -746,17 +676,12 @@ def _render_alignment_section(
     *,
     computed_alignment: ComputedAlignment,
     prepared_batch: PreparedBatch,
-    render_classic: Callable[[], None],
-    use_classic_chart: bool,
     tables: Sequence[Mapping[str, Any]] = (),
 ) -> None:
-    """The alignment viewer, or the previous Plotly chart. ``tables`` are more
-    tabs for the viewer's bottom pane (see ``render_alignment_viewer``)."""
+    """The alignment viewer. ``tables`` are more tabs for its bottom pane (see
+    ``render_alignment_viewer``)."""
     definition = computed_alignment.definition
     render_removal_notice(_REMOVE_NOTICE_KEY, definition.alignment_id)
-    if use_classic_chart:
-        render_classic()
-        return
     payload = build_alignment_viewer_payload_for(computed_alignment, prepared_batch)
     if payload is None:
         st.warning("The alignment viewer is unavailable for this alignment.")
@@ -799,7 +724,6 @@ def _render_pairwise_result(
     *,
     computed_alignment: ComputedAlignment,
     prepared_batch,
-    theme_type: str,
     header: DeltaGenerator,
 ) -> None:
     computed_assembly = computed_alignment.assembly
@@ -857,7 +781,7 @@ def _render_pairwise_result(
         details.append(
             ("Consensus", partial(st.code, consensus_fasta, wrap_lines=True))
         )
-    use_classic_chart = _render_header_tools(
+    _render_header_tools(
         header,
         name=computed_alignment.definition.name,
         summary=" · ".join(summary_parts),
@@ -865,57 +789,9 @@ def _render_pairwise_result(
         details=details,
     )
 
-    def _build_pairwise_figure() -> go.Figure | None:
-        assembly_trace_view = build_selected_assembly_trace_view(
-            prepared_batch,
-            computed_assembly,
-        )
-        if assembly_trace_view is None:
-            return None
-        figure = build_assembly_trace_figure(
-            assembly_trace_view,
-            theme_type=theme_type,
-        )
-        figure.update_xaxes(
-            range=_centered_alignment_x_range(
-                alignment_length=assembly_trace_view.alignment_length,
-                cell_width=assembly_trace_view.cell_width,
-                center_column_index=None,
-            )
-        )
-        figure.update_layout(
-            height=max(
-                _ALIGNED_TRACE_MIN_HEIGHT_PX,
-                _ALIGNED_TRACE_BASE_HEIGHT_PX
-                + (len(assembly_trace_view.rows) * _ALIGNED_TRACE_ROW_HEIGHT_PX),
-            ),
-            margin={"l": 24, "r": 24, "t": 24, "b": 56},
-        )
-        return figure
-
-    def _render_classic_pairwise() -> None:
-        # Pure function of (batch, definition, theme): reuse across reruns.
-        aligned_trace_figure = build_cached_figure(
-            figure_key=(
-                "pairwise",
-                build_prepared_batch_cache_key(prepared_batch),
-                computed_alignment.definition,
-                theme_type,
-            ),
-            build=_build_pairwise_figure,
-        )
-        if aligned_trace_figure is not None:
-            st.plotly_chart(
-                aligned_trace_figure,
-                width="stretch",
-                config={"scrollZoom": False},
-            )
-
     _render_alignment_section(
         computed_alignment=computed_alignment,
         prepared_batch=prepared_batch,
-        render_classic=_render_classic_pairwise,
-        use_classic_chart=use_classic_chart,
     )
 
 
@@ -923,7 +799,6 @@ def _render_msa_result(
     *,
     computed_alignment: ComputedAlignment,
     prepared_batch: PreparedBatch,
-    theme_type: str,
     header: DeltaGenerator,
 ) -> None:
     """Three reads or more aligned with each other, with no reference."""
@@ -961,7 +836,7 @@ def _render_msa_result(
         details.append(
             ("Consensus", partial(st.code, consensus_fasta, wrap_lines=True))
         )
-    use_classic_chart = _render_header_tools(
+    _render_header_tools(
         header,
         name=computed_alignment.definition.name,
         summary=msa_summary(result),
@@ -970,50 +845,9 @@ def _render_msa_result(
         details=details,
     )
 
-    def _build_msa_figure() -> go.Figure | None:
-        trace_view = build_selected_assembly_trace_view(
-            prepared_batch, computed_assembly
-        )
-        if trace_view is None:
-            return None
-        figure = build_assembly_trace_figure(trace_view, theme_type=theme_type)
-        figure.update_xaxes(
-            range=_centered_alignment_x_range(
-                alignment_length=trace_view.alignment_length,
-                cell_width=trace_view.cell_width,
-                center_column_index=None,
-            )
-        )
-        figure.update_layout(
-            height=max(
-                _ALIGNED_TRACE_MIN_HEIGHT_PX,
-                _ALIGNED_TRACE_BASE_HEIGHT_PX
-                + (len(trace_view.rows) * _ALIGNED_TRACE_ROW_HEIGHT_PX),
-            ),
-            margin={"l": 24, "r": 24, "t": 24, "b": 56},
-        )
-        return figure
-
-    def _render_classic_msa() -> None:
-        figure = build_cached_figure(
-            figure_key=(
-                "msa",
-                build_prepared_batch_cache_key(prepared_batch),
-                computed_alignment.definition,
-                theme_type,
-            ),
-            build=_build_msa_figure,
-        )
-        if figure is None:
-            st.warning("The classic chart is unavailable for this alignment.")
-            return
-        st.plotly_chart(figure, width="stretch", config={"scrollZoom": False})
-
     _render_alignment_section(
         computed_alignment=computed_alignment,
         prepared_batch=prepared_batch,
-        render_classic=_render_classic_msa,
-        use_classic_chart=use_classic_chart,
         tables=[msa_reads_table(result)],
     )
 
@@ -1022,7 +856,6 @@ def _render_reference_single_result(
     *,
     computed_alignment: ComputedAlignment,
     prepared_batch: PreparedBatch,
-    theme_type: str,
     header: DeltaGenerator,
 ) -> None:
     reference_alignment = computed_alignment.reference_alignment
@@ -1036,75 +869,8 @@ def _render_reference_single_result(
     alignment_result = reference_alignment.alignment_result
     filename_stem = _safe_filename_stem(computed_alignment.definition.name)
     alignment_fasta = format_reference_alignment_fasta(alignment_result)
-    event_rows = list(reference_alignment.event_rows)
 
-    debug = False
-    selected_event_row: dict[str, object] | None = None
-    if debug and event_rows:
-        selected_event_index = st.session_state.get(_SELECTED_EVENT_WIDGET_KEY, 0)
-        if isinstance(selected_event_index, int) and 0 <= selected_event_index < len(
-            event_rows
-        ):
-            selected_event_row = event_rows[selected_event_index]
-
-    trace_view = reference_alignment.trace_view
-
-    def _render_classic_single() -> None:
-        if trace_view is None:
-            st.warning("The classic chart is unavailable for this alignment.")
-            return
-        selected_column_index = (
-            None if selected_event_row is None else selected_event_row.get("column")
-        )
-        resolved_selected_column_index = (
-            int(selected_column_index)
-            if isinstance(selected_column_index, (int, float))
-            else None
-        )
-
-        def _build_reference_single_figure() -> go.Figure:
-            figure = build_reference_alignment_trace_figure(
-                trace_view,
-                theme_type=theme_type,
-                selected_column_index=resolved_selected_column_index,
-            )
-            if resolved_selected_column_index is not None:
-                figure.update_xaxes(
-                    range=_centered_alignment_x_range(
-                        alignment_length=trace_view.alignment_length,
-                        cell_width=trace_view.cell_width,
-                        center_column_index=resolved_selected_column_index,
-                    )
-                )
-            figure.update_layout(
-                height=max(
-                    _ALIGNED_TRACE_MIN_HEIGHT_PX,
-                    _ALIGNED_TRACE_BASE_HEIGHT_PX
-                    + (len(trace_view.rows) * _ALIGNED_TRACE_ROW_HEIGHT_PX),
-                ),
-                margin={"l": 24, "r": 24, "t": 24, "b": 56},
-            )
-            return figure
-
-        # The figure is a pure function of (batch, definition, theme, selection);
-        # reuse it across reruns instead of rebuilding thousands of columns.
-        aligned_trace_figure = build_cached_figure(
-            figure_key=(
-                "reference_single",
-                build_prepared_batch_cache_key(prepared_batch),
-                computed_alignment.definition,
-                theme_type,
-                resolved_selected_column_index,
-            ),
-            build=_build_reference_single_figure,
-        )
-        st.plotly_chart(
-            aligned_trace_figure,
-            width="stretch",
-            config={"scrollZoom": False},
-        )
-
-    use_classic_chart = _render_header_tools(
+    _render_header_tools(
         header,
         name=computed_alignment.definition.name,
         summary=covered_span_summary(alignment_result),
@@ -1119,62 +885,13 @@ def _render_reference_single_result(
     _render_alignment_section(
         computed_alignment=computed_alignment,
         prepared_batch=prepared_batch,
-        render_classic=_render_classic_single,
-        use_classic_chart=use_classic_chart,
     )
-
-    if debug:
-        (
-            metric_col_1,
-            metric_col_2,
-            metric_col_3,
-            metric_col_4,
-            metric_col_5,
-            metric_col_6,
-        ) = st.columns(6)
-        with metric_col_1:
-            st.metric("Strand", alignment_result.strand.replace("_", "-"))
-        with metric_col_2:
-            st.metric("Score", f"{alignment_result.score:.1f}")
-        with metric_col_3:
-            st.metric("Identity", percent_text(alignment_result.percent_identity))
-        with metric_col_4:
-            st.metric("Mismatches", alignment_result.mismatch_count)
-        with metric_col_5:
-            st.metric("Insertions", alignment_result.insertion_count)
-        with metric_col_6:
-            st.metric("Deletions", alignment_result.deletion_count)
-
-        st.caption(
-            f"Reference: {alignment_result.reference_name} | "
-            f"Reference span: {alignment_result.reference_start}–"
-            f"{alignment_result.reference_end} | "
-            f"Query span: {alignment_result.query_start}–{alignment_result.query_end}"
-        )
-
-        st.subheader("Gapped alignment")
-        st.code(format_alignment_block(alignment_result), wrap_lines=False)
-
-        st.subheader("Alignment events")
-        if event_rows:
-            st.dataframe(event_rows, hide_index=True, width="stretch")
-            st.selectbox(
-                "Center chromatogram on event",
-                options=list(range(len(event_rows))),
-                format_func=lambda index: _event_option_label(event_rows[index]),
-                key=_SELECTED_EVENT_WIDGET_KEY,
-            )
-        else:
-            st.success(
-                "No mismatch or indel events were detected in the current alignment."
-            )
 
 
 def _render_reference_multi_result(
     *,
     computed_alignment: ComputedAlignment,
     prepared_batch: PreparedBatch,
-    theme_type: str,
     header: DeltaGenerator,
 ) -> None:
     reference_multi_alignment = computed_alignment.reference_multi_alignment
@@ -1246,7 +963,7 @@ def _render_reference_multi_result(
         details.append(
             ("Consensus", partial(st.code, consensus_fasta, wrap_lines=True))
         )
-    use_classic_chart = _render_header_tools(
+    _render_header_tools(
         header,
         name=computed_alignment.definition.name,
         summary=" · ".join(summary_parts),
@@ -1254,54 +971,9 @@ def _render_reference_multi_result(
         details=details,
     )
 
-    trace_view = reference_multi_alignment.trace_view
-
-    def _render_classic_multi() -> None:
-        if trace_view is None:
-            st.warning(
-                "Aligned electropherogram view is unavailable for this "
-                "shared-reference alignment."
-            )
-            return
-
-        def _build_reference_multi_figure() -> go.Figure:
-            figure = build_reference_multi_alignment_trace_figure(
-                trace_view,
-                theme_type=theme_type,
-                selected_column_index=None,
-            )
-            figure.update_layout(
-                height=max(
-                    _ALIGNED_TRACE_MIN_HEIGHT_PX,
-                    _ALIGNED_TRACE_BASE_HEIGHT_PX
-                    + (len(trace_view.rows) * _ALIGNED_TRACE_ROW_HEIGHT_PX),
-                ),
-                margin={"l": 24, "r": 24, "t": 24, "b": 56},
-            )
-            return figure
-
-        # The figure is a pure function of (batch, definition, theme); reuse it
-        # across reruns instead of rebuilding every reference column.
-        aligned_trace_figure = build_cached_figure(
-            figure_key=(
-                "reference_multi",
-                build_prepared_batch_cache_key(prepared_batch),
-                computed_alignment.definition,
-                theme_type,
-            ),
-            build=_build_reference_multi_figure,
-        )
-        st.plotly_chart(
-            aligned_trace_figure,
-            width="stretch",
-            config={"scrollZoom": False},
-        )
-
     _render_alignment_section(
         computed_alignment=computed_alignment,
         prepared_batch=prepared_batch,
-        render_classic=_render_classic_multi,
-        use_classic_chart=use_classic_chart,
     )
 
 
@@ -2147,13 +1819,13 @@ def _delete_alignment_dialog(definition: AlignmentDefinition) -> None:
         confirm_clicked = st.button(
             "Delete",
             type="primary",
-            use_container_width=True,
+            width="stretch",
             key=f"alignments.dialog.delete.confirm.{definition.alignment_id}",
         )
     with cancel_col:
         cancel_clicked = st.button(
             "Cancel",
-            use_container_width=True,
+            width="stretch",
             key=f"alignments.dialog.delete.cancel.{definition.alignment_id}",
         )
 
@@ -2270,7 +1942,7 @@ if st.session_state.get(_ALIGNMENT_SELECT_WIDGET_KEY) not in (
     st.session_state.pop(_ALIGNMENT_SELECT_WIDGET_KEY, None)
 
 # One header row: the picker, New, Edit and Delete, then (from the result) a
-# one-line summary and a ⋯ menu with the downloads, details and Classic chart.
+# one-line summary and a ⋯ menu with the downloads and details.
 alignment_header = st.container(
     horizontal=True, vertical_alignment="center", gap="small"
 )
@@ -2345,44 +2017,29 @@ elif selected_computed_alignment.status == "not_implemented":
 elif selected_computed_alignment.status != "ok":
     st.error(status_message or "Saved alignment definition could not be resolved.")
 
-debug = False
-if debug:
-    summary: dict[str, object] = {
-        "engine_kind": selected_definition.engine_kind,
-        "members": list(selected_definition.source_filenames),
-    }
-    if _reference_required(selected_definition.engine_kind):
-        summary["reference_name"] = selected_definition.reference_name
-        summary["strand_policy"] = selected_definition.strand_policy
-    st.write(summary)
 
-theme_type = str(getattr(getattr(st.context, "theme", None), "type", "light"))
 if selected_definition.engine_kind == "pairwise":
     _render_pairwise_result(
         computed_alignment=selected_computed_alignment,
         prepared_batch=prepared_batch,
-        theme_type=theme_type,
         header=alignment_header,
     )
 elif selected_definition.engine_kind == "msa":
     _render_msa_result(
         computed_alignment=selected_computed_alignment,
         prepared_batch=prepared_batch,
-        theme_type=theme_type,
         header=alignment_header,
     )
 elif selected_definition.engine_kind == "reference_single":
     _render_reference_single_result(
         computed_alignment=selected_computed_alignment,
         prepared_batch=prepared_batch,
-        theme_type=theme_type,
         header=alignment_header,
     )
 elif selected_definition.engine_kind == "reference_multi":
     _render_reference_multi_result(
         computed_alignment=selected_computed_alignment,
         prepared_batch=prepared_batch,
-        theme_type=theme_type,
         header=alignment_header,
     )
 else:

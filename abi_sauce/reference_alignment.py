@@ -12,7 +12,6 @@ from abi_sauce.models import SequenceRecord
 from abi_sauce.oriented_reads import prepare_trimmed_read
 from abi_sauce.reference_alignment_presenters import (
     alignment_events_to_rows,
-    format_alignment_block,
 )
 from abi_sauce.reference_alignment_types import (
     AlignmentEvent,
@@ -459,5 +458,4 @@ __all__ = [
     "build_aligner",
     "align_trimmed_read_to_reference",
     "alignment_events_to_rows",
-    "format_alignment_block",
 ]

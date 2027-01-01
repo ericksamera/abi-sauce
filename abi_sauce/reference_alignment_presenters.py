@@ -33,22 +33,6 @@ def alignment_events_to_rows(
     return rows
 
 
-def format_alignment_block(
-    result: AlignmentResult,
-    *,
-    line_width: int = 80,
-) -> str:
-    """Render a three-line gapped alignment block for display."""
-    lines: list[str] = []
-    for start in range(0, len(result.aligned_reference), line_width):
-        end = start + line_width
-        lines.append(result.aligned_reference[start:end])
-        lines.append(result.match_line[start:end])
-        lines.append(result.aligned_query[start:end])
-        lines.append("")
-    return "\n".join(lines).rstrip()
-
-
 def _plural(count: int, noun: str, plural: str | None = None) -> str:
     return f"{count:,} {noun if count == 1 else (plural or noun + 's')}"
 
@@ -107,5 +91,4 @@ def covered_span_summary(result: AlignmentResult) -> str:
 __all__ = [
     "alignment_events_to_rows",
     "covered_span_summary",
-    "format_alignment_block",
 ]

@@ -50,10 +50,8 @@ const OVERVIEW_HEIGHT = 46;
 // stay put; a bottom pane holds Protein by sample, the disagreements and
 // Alleles by sample as tabs. Without panes (the Assembly page) the canvas is
 // as tall as its rows and the tables follow it.
-const FILL_GAP = 12;
 const MIN_FILL_HEIGHT = 560;
 const MIN_MAIN_HEIGHT = 200;
-const MIN_BOTTOM_HEIGHT = 96;
 const DEFAULT_BOTTOM_SHARE = 0.32;
 // How tall a trace gets when there is room to spare.
 const MAX_TRACE_HEIGHT = 240;
@@ -62,20 +60,6 @@ const BOTTOM_TABS = ["proteins", "disagreements", "alleles", "tree"];
 const MENU_DOTS = 22;
 const LOW_QUALITY_DEFAULT = 20;
 
-const LIGHT_TRACE = {
-  A: "#008000",
-  C: "#0000ff",
-  G: "#000000",
-  T: "#ff0000",
-  N: "#ff00ff",
-};
-const DARK_TRACE = {
-  A: "#22c55e",
-  C: "#3b82f6",
-  G: "#e5e7eb",
-  T: "#ef4444",
-  N: "#f472b6",
-};
 const KIND = Object.freeze({
   variant: { label: "Variant", tone: "error", colour: "#ef4444" },
   unconfirmed: { label: "One read", tone: "info", colour: "#60a5fa" },
@@ -222,19 +206,6 @@ function savePrefs() {
   }
 }
 
-function clamp(value, lo, hi) {
-  return Math.max(lo, Math.min(hi, value));
-}
-
-const fmt = (number) => number.toLocaleString("en-US");
-
-function el(tag, className, text) {
-  const node = document.createElement(tag);
-  if (className) node.className = className;
-  if (text !== undefined) node.textContent = text;
-  return node;
-}
-
 // A quick 32-bit hash (FNV-1a) of a string, to notice changed rows.
 function hashText(text) {
   let hash = 0x811c9dc5;
@@ -250,46 +221,6 @@ function decodeBytes(b64) {
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
   return bytes;
-}
-
-async function copyText(text) {
-  try {
-    if (navigator.clipboard && window.isSecureContext) {
-      await navigator.clipboard.writeText(text);
-      return true;
-    }
-  } catch (_error) {
-    // Fall through to the selection-based copy.
-  }
-  const area = document.createElement("textarea");
-  area.value = text;
-  area.setAttribute("readonly", "");
-  area.style.cssText = "position:fixed;top:0;left:0;opacity:0";
-  document.body.appendChild(area);
-  area.select();
-  let copied = false;
-  try {
-    copied = document.execCommand("copy");
-  } catch (_error) {
-    copied = false;
-  }
-  area.remove();
-  return copied;
-}
-
-function parseColor(value) {
-  const match = /rgba?\(([^)]+)\)/.exec(value || "");
-  if (!match) return null;
-  const parts = match[1]
-    .split(/[\s,/]+/)
-    .filter(Boolean)
-    .map(Number);
-  return {
-    r: parts[0],
-    g: parts[1],
-    b: parts[2],
-    a: parts.length > 3 ? parts[3] : 1,
-  };
 }
 
 function luminance({ r, g, b }) {

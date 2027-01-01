@@ -1,7 +1,7 @@
 """Streamlit mount for the sample viewer's trace component (st.components.v2).
 
 The frontend lives in ``trace_viewer_frontend/`` and is passed to Streamlit as
-inline CSS/JS, so no build step or package manifest is needed. Styles are not
+inline CSS/JS (see ``abi_sauce.viewer_frontend``). Styles are not
 isolated in a shadow root (``isolate_styles=False``) because the sequence panel
 relies on the page's native text selection; every selector is prefixed with
 ``abi-tv``.
@@ -10,7 +10,6 @@ relies on the page's native text selection; every selector is prefixed with
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from pathlib import Path
 from typing import Any, Final
 
 import streamlit as st
@@ -25,18 +24,15 @@ from abi_sauce.trace_viewer import (
     parse_orientation_request,
     parse_trim_window_request,
 )
+from abi_sauce.viewer_frontend import viewer_script, viewer_styles
 
-_FRONTEND_DIR: Final[Path] = Path(__file__).with_name("trace_viewer_frontend")
 _COMPONENT_NAME: Final[str] = "abi_sauce_trace_viewer"
 
 _trace_viewer = st.components.v2.component(
     _COMPONENT_NAME,
-    css=(_FRONTEND_DIR / "trace_viewer.css").read_text(encoding="utf-8"),
-    # The figure export is shared with the alignment viewer: its script goes
-    # first, so its names are top-level in the viewer's.
-    js=(_FRONTEND_DIR / "figure_export.js").read_text(encoding="utf-8")
-    + "\n"
-    + (_FRONTEND_DIR / "trace_viewer.js").read_text(encoding="utf-8"),
+    css=viewer_styles("trace_viewer.css"),
+    # The figure export is shared by the trace and alignment viewers.
+    js=viewer_script("figure_export.js", "trace_viewer.js"),
     isolate_styles=False,
 )
 

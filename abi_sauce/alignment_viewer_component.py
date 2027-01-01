@@ -20,8 +20,7 @@ Coordinates are explained in ``abi_sauce.read_navigation``.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from pathlib import Path
-from typing import Any, Final
+from typing import Any
 
 import streamlit as st
 
@@ -32,21 +31,13 @@ from abi_sauce.read_navigation import (
     parse_open_read_request,
     parse_trim_read_request,
 )
-
-_FRONTEND_DIR: Final[Path] = Path(__file__).with_name("trace_viewer_frontend")
+from abi_sauce.viewer_frontend import viewer_script, viewer_styles
 
 _alignment_viewer = st.components.v2.component(
     "abi_sauce_alignment_viewer",
-    css=(
-        (_FRONTEND_DIR / "trace_viewer.css").read_text(encoding="utf-8")
-        + "\n"
-        + (_FRONTEND_DIR / "alignment_viewer.css").read_text(encoding="utf-8")
-    ),
-    # The figure export is shared with the trace viewer: its script goes
-    # first, so its names are top-level in the viewer's.
-    js=(_FRONTEND_DIR / "figure_export.js").read_text(encoding="utf-8")
-    + "\n"
-    + (_FRONTEND_DIR / "alignment_viewer.js").read_text(encoding="utf-8"),
+    css=viewer_styles("trace_viewer.css", "alignment_viewer.css"),
+    # The figure export is shared by the trace and alignment viewers.
+    js=viewer_script("figure_export.js", "alignment_viewer.js"),
     isolate_styles=False,
 )
 

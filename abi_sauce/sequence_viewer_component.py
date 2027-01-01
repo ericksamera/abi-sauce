@@ -28,7 +28,6 @@ the ``orientation`` trigger; read it with ``read_sequence_orientation_request``.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from pathlib import Path
 from typing import Any, Final, Literal
 
 import streamlit as st
@@ -36,19 +35,15 @@ import streamlit as st
 from abi_sauce.feature_editing import DIRECTIONS as _DIRECTIONS
 from abi_sauce.sequence_viewer import parse_feature_request
 from abi_sauce.trace_viewer import OrientationRequest, parse_orientation_request
+from abi_sauce.viewer_frontend import viewer_script, viewer_styles
 
-_FRONTEND_DIR: Final[Path] = Path(__file__).with_name("trace_viewer_frontend")
 # The most search matches that become features in one go (as in the viewer).
 MAX_MATCH_FEATURES: Final[int] = 200
 
 _sequence_viewer = st.components.v2.component(
     "abi_sauce_sequence_viewer",
-    css=(
-        (_FRONTEND_DIR / "trace_viewer.css").read_text(encoding="utf-8")
-        + "\n"
-        + (_FRONTEND_DIR / "sequence_viewer.css").read_text(encoding="utf-8")
-    ),
-    js=(_FRONTEND_DIR / "sequence_viewer.js").read_text(encoding="utf-8"),
+    css=viewer_styles("trace_viewer.css", "sequence_viewer.css"),
+    js=viewer_script("sequence_viewer.js"),
     isolate_styles=False,
 )
 

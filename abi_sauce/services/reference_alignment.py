@@ -3,22 +3,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from abi_sauce.assembly_types import AssemblyConfig
-from abi_sauce.chromatogram import ChromatogramView, build_chromatogram_view
 from abi_sauce.reference_alignment import align_trimmed_read_to_reference
 from abi_sauce.reference_alignment_multi import align_trimmed_reads_to_reference
 from abi_sauce.reference_alignment_multi_presenters import (
     reference_multi_columns_to_rows,
     reference_multi_members_to_rows,
 )
-from abi_sauce.reference_alignment_multi_trace import (
-    ReferenceMultiAlignmentTraceView,
-    build_reference_multi_alignment_trace_view,
-)
 from abi_sauce.reference_alignment_presenters import alignment_events_to_rows
-from abi_sauce.reference_alignment_trace import (
-    ReferenceAlignmentTraceView,
-    build_reference_alignment_trace_view,
-)
 from abi_sauce.reference_alignment_types import (
     AlignmentResult,
     ReferenceMultiAlignmentResult,
@@ -34,8 +25,6 @@ class ComputedReferenceAlignment:
     source_filename: str
     alignment_result: AlignmentResult
     event_rows: tuple[dict[str, object], ...]
-    chromatogram_view: ChromatogramView
-    trace_view: ReferenceAlignmentTraceView | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,7 +35,6 @@ class ComputedReferenceMultiAlignment:
     result: ReferenceMultiAlignmentResult
     member_rows: tuple[dict[str, object], ...]
     column_rows: tuple[dict[str, object], ...]
-    trace_view: ReferenceMultiAlignmentTraceView | None = None
 
 
 def compute_reference_alignment(
@@ -82,13 +70,6 @@ def compute_reference_alignment(
                 alignment_result,
                 include_matches=include_matches,
             )
-        ),
-        chromatogram_view=build_chromatogram_view(raw_record, trim_result),
-        trace_view=build_reference_alignment_trace_view(
-            result=alignment_result,
-            source_filename=source_filename,
-            raw_record=raw_record,
-            trim_result=trim_result,
         ),
     )
 
@@ -140,17 +121,6 @@ def compute_reference_multi_alignment(
                 result,
                 include_reference_matches=include_reference_matches,
             )
-        ),
-        trace_view=build_reference_multi_alignment_trace_view(
-            result=result,
-            raw_records_by_source_filename={
-                source_filename: prepared_batch.parsed_records[source_filename]
-                for source_filename in resolved_source_filenames
-            },
-            trim_results_by_source_filename={
-                source_filename: prepared_batch.trim_results[source_filename]
-                for source_filename in resolved_source_filenames
-            },
         ),
     )
 

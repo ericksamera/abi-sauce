@@ -82,10 +82,8 @@ const MAX_MATCH_FEATURES = 200;
 // Panes (the Sequence Viewer page): the view fills the window below its top,
 // as the trace viewer does. The sequence is the main pane; the map, the
 // circular map and the feature table are tabs of a bottom pane.
-const FILL_GAP = 12;
 const MIN_FILL_HEIGHT = 520;
 const MIN_MAIN_HEIGHT = 160;
-const MIN_BOTTOM_HEIGHT = 96;
 const DEFAULT_BOTTOM_SHARE = 0.34;
 // Each tab keeps its own pane height. The map tab starts fitted to the map;
 // a drag that ends this close (px) to that height goes back to fitting it.
@@ -100,47 +98,6 @@ const DRAG_START_PX = 4;
 // its top or bottom edge, or past it: inside its padding, so selecting on
 // the first or last line in view doesn't scroll it.
 const AUTOSCROLL_EDGE = 8;
-// A Mac's Control-click is a right-click.
-const IS_MAC = /Mac|iPhone|iPad/.test(
-  navigator.platform || navigator.userAgent || "",
-);
-
-const IUPAC = {
-  A: "A",
-  C: "C",
-  G: "G",
-  T: "T",
-  U: "T",
-  R: "AG",
-  Y: "CT",
-  S: "CG",
-  W: "AT",
-  K: "GT",
-  M: "AC",
-  B: "CGT",
-  D: "AGT",
-  H: "ACT",
-  V: "ACG",
-  N: "ACGT",
-};
-const COMPLEMENT = {
-  A: "T",
-  C: "G",
-  G: "C",
-  T: "A",
-  U: "A",
-  R: "Y",
-  Y: "R",
-  S: "S",
-  W: "W",
-  K: "M",
-  M: "K",
-  B: "V",
-  D: "H",
-  H: "D",
-  V: "B",
-  N: "N",
-};
 
 // Codons in a translation table's 64 letters: TTT, TTC, TTA, TTG, TCT…
 const CODON_ORDER = "TCAG";
@@ -151,8 +108,6 @@ const SEND_AFTER = 40;
 const RESEND_AFTER = 5000;
 const SAY_MS = 6000;
 
-const clamp = (value, lo, hi) => Math.max(lo, Math.min(hi, value));
-const fmt = (number) => number.toLocaleString("en-US");
 const complement = (text) =>
   [...text].map((letter) => COMPLEMENT[letter] || "N").join("");
 const reverseComplement = (text) => [...complement(text)].reverse().join("");
@@ -217,13 +172,6 @@ function savePrefs() {
 // anything but letters, digits, _ and - as -.
 const cssKey = (key) => String(key).replace(/[^A-Za-z0-9_-]/g, "-");
 
-function el(tag, className, text) {
-  const node = document.createElement(tag);
-  if (className) node.className = className;
-  if (text !== undefined) node.textContent = text;
-  return node;
-}
-
 function svg(tag, attributes = {}, text) {
   const node = document.createElementNS(SVG_NS, tag);
   for (const [name, value] of Object.entries(attributes))
@@ -231,49 +179,6 @@ function svg(tag, attributes = {}, text) {
   if (text !== undefined) node.textContent = text;
   return node;
 }
-
-async function copyText(text) {
-  try {
-    if (navigator.clipboard && window.isSecureContext) {
-      await navigator.clipboard.writeText(text);
-      return true;
-    }
-  } catch (_error) {
-    // Fall through to the selection-based copy.
-  }
-  const area = document.createElement("textarea");
-  area.value = text;
-  area.setAttribute("readonly", "");
-  area.style.cssText = "position:fixed;top:0;left:0;opacity:0";
-  document.body.appendChild(area);
-  area.select();
-  let copied = false;
-  try {
-    copied = document.execCommand("copy");
-  } catch (_error) {
-    copied = false;
-  }
-  area.remove();
-  return copied;
-}
-
-// A Find query that is a base number ("250", "1,250") or a range ("200-300",
-// "200–300", "200..300", "200 to 300"): [first, last] as typed, else null.
-function parseGoTo(text) {
-  const match = /^(\d[\d,]*)(?:\s*(?:-|–|—|\.\.|to)\s*(\d[\d,]*))?$/i.exec(
-    text.trim(),
-  );
-  if (!match) return null;
-  const first = Number(match[1].replaceAll(",", ""));
-  const last = match[2] ? Number(match[2].replaceAll(",", "")) : first;
-  return Number.isSafeInteger(first) && Number.isSafeInteger(last)
-    ? [first, last]
-    : null;
-}
-
-// A range typed as far as its first number and the dash ("200-", "200 to").
-const partialGoTo = (text) =>
-  /^\d[\d,]*\s*(?:-|–|—|\.{1,2}|to?)\s*$/i.test(text.trim());
 
 // Matches of a base query on either strand, as [first, last, strand]: strand 1
 // where the query reads on the shown strand, -1 where its reverse complement

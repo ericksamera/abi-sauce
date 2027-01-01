@@ -175,11 +175,11 @@ def _upload_batch_dialog() -> None:
         load_clicked = st.button(
             "Add to session",
             type="primary",
-            use_container_width=True,
+            width="stretch",
             disabled=not uploaded_files,
         )
     with cancel_col:
-        cancel_clicked = st.button("Cancel", use_container_width=True)
+        cancel_clicked = st.button("Cancel", width="stretch")
 
     if cancel_clicked:
         _bump_uploader_nonce()

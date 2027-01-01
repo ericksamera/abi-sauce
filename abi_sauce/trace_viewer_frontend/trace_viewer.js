@@ -26,10 +26,8 @@ const TEXT_STYLES = ["plain", "quality", "bases"];
 // (app.py trims Streamlit's padding under the last element to match FILL_GAP).
 // The trace takes the height left over; the bottom pane holds the sequence,
 // the read's details and its flagged bases.
-const FILL_GAP = 12;
 const MIN_FILL_HEIGHT = 520;
 const MIN_TRACE_HEIGHT = 200;
-const MIN_BOTTOM_HEIGHT = 96;
 const DEFAULT_BOTTOM_SHARE = 0.32;
 const BOTTOM_TABS = ["sequence", "details", "flags", "edits"];
 const MAX_FLAG_ROWS = 500;
@@ -71,20 +69,6 @@ const OVERVIEW = Object.freeze({
   qualityHeight: 14,
 });
 
-const LIGHT_TRACE = {
-  A: "#008000",
-  C: "#0000ff",
-  G: "#000000",
-  T: "#ff0000",
-  N: "#ff00ff",
-};
-const DARK_TRACE = {
-  A: "#22c55e",
-  C: "#3b82f6",
-  G: "#e5e7eb",
-  T: "#ef4444",
-  N: "#f472b6",
-};
 const FLAG_COLOUR = "#f59e0b";
 // A call you removed: a red line where it was.
 const REMOVED_COLOUR = "#ef4444";
@@ -92,45 +76,6 @@ const REMOVED_COLOUR = "#ef4444";
 const CALL_LETTERS = "ACGTRYKMSWBDHVN";
 const IUPAC_PAIRS = { AG: "R", CT: "Y", GT: "K", AC: "M", CG: "S", AT: "W" };
 
-// IUPAC codes a search may use, as the set of bases each one stands for.
-const IUPAC = {
-  A: "A",
-  C: "C",
-  G: "G",
-  T: "T",
-  U: "T",
-  R: "AG",
-  Y: "CT",
-  S: "CG",
-  W: "AT",
-  K: "GT",
-  M: "AC",
-  B: "CGT",
-  D: "AGT",
-  H: "ACT",
-  V: "ACG",
-  N: "ACGT",
-};
-const COMPLEMENT = {
-  A: "T",
-  C: "G",
-  G: "C",
-  T: "A",
-  U: "A",
-  R: "Y",
-  Y: "R",
-  S: "S",
-  W: "W",
-  K: "M",
-  M: "K",
-  B: "V",
-  D: "H",
-  H: "D",
-  V: "B",
-  N: "N",
-};
-
-const clamp = (value, lo, hi) => Math.max(lo, Math.min(hi, value));
 const reverseComplement = (text) =>
   [...text]
     .reverse()
@@ -140,10 +85,6 @@ const reverseComplement = (text) =>
 // this close (px) to its top or bottom edge, or past it: no closer than the
 // pane's padding, so selecting on its first or last line doesn't scroll it.
 const AUTOSCROLL_EDGE = 5;
-// A Mac's Control-click is a right-click.
-const IS_MAC = /Mac|iPhone|iPad/.test(
-  navigator.platform || navigator.userAgent || "",
-);
 // So the call editor's click is Command-click on a Mac, Ctrl-click elsewhere.
 const EDIT_KEY = IS_MAC ? "⌘" : "Ctrl";
 function isEditClick(event) {
@@ -153,24 +94,6 @@ function isEditClick(event) {
 function iupacFor(a, b) {
   return IUPAC_PAIRS[[a, b].sort().join("")] || null;
 }
-
-// A Find query that is a base number ("250", "1,250") or a range ("200-300",
-// "200–300", "200..300", "200 to 300"): [first, last] as typed, else null.
-function parseGoTo(text) {
-  const match = /^(\d[\d,]*)(?:\s*(?:-|–|—|\.\.|to)\s*(\d[\d,]*))?$/i.exec(
-    text.trim(),
-  );
-  if (!match) return null;
-  const first = Number(match[1].replaceAll(",", ""));
-  const last = match[2] ? Number(match[2].replaceAll(",", "")) : first;
-  return Number.isSafeInteger(first) && Number.isSafeInteger(last)
-    ? [first, last]
-    : null;
-}
-
-// A range typed as far as its first number and the dash ("200-", "200 to").
-const partialGoTo = (text) =>
-  /^\d[\d,]*\s*(?:-|–|—|\.{1,2}|to?)\s*$/i.test(text.trim());
 
 const prefs = loadPrefs();
 const viewByRead = new Map();
@@ -492,21 +415,6 @@ function indexForColumn(read, col) {
   return col >= read.n ? read.sequenceLength : read.baseIndex[col];
 }
 
-function parseColor(value) {
-  const match = /rgba?\(([^)]+)\)/.exec(value || "");
-  if (!match) return null;
-  const parts = match[1]
-    .split(/[\s,/]+/)
-    .filter(Boolean)
-    .map(Number);
-  return {
-    r: parts[0],
-    g: parts[1],
-    b: parts[2],
-    a: parts.length > 3 ? parts[3] : 1,
-  };
-}
-
 function relativeLuminance({ r, g, b }) {
   return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
 }
@@ -539,31 +447,6 @@ function findMatches(bases, rawQuery) {
   }
   const hits = [...found.values()].sort((a, b) => a[0] - b[0]);
   return { query, hits, valid: true };
-}
-
-async function copyText(text) {
-  try {
-    if (navigator.clipboard && window.isSecureContext) {
-      await navigator.clipboard.writeText(text);
-      return true;
-    }
-  } catch (_error) {
-    // Fall through to the selection-based copy.
-  }
-  const area = document.createElement("textarea");
-  area.value = text;
-  area.setAttribute("readonly", "");
-  area.style.cssText = "position:fixed;top:0;left:0;opacity:0";
-  document.body.appendChild(area);
-  area.select();
-  let copied = false;
-  try {
-    copied = document.execCommand("copy");
-  } catch (_error) {
-    copied = false;
-  }
-  area.remove();
-  return copied;
 }
 
 const SHORTCUTS = [

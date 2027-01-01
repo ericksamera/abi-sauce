@@ -1,28 +1,48 @@
-# abi-sauce
+# ABI Sauce
 
-This repo is intended to hold the scripts for my "introductory bioinformatics" toolset.
+A Streamlit app for Sanger sequencing reads: look at traces and trim them, check
+reads against a reference, assemble each sample's reads, and annotate sequences
+for GenBank.
 
-## Installation
+## Install
 
-### Requirements
-
-- `biopython` >= `3.11`
-- `streamlit` >= `1.22.0`
-- `streamlit-ext` >= `0.1.7`
-- `plotly` >= `5.14.1`
-
-Installation using only `conda` has some errors. I'd recommend this order of installation:
+With conda (or mamba):
 
 ```
-conda create -n streamlit -c bioconda biopython plotly pip
-conda activate streamlit
-pip install streamlit streamlit-ext
+conda env create -f environment.yml
+conda activate abi-sauce
 ```
 
-## Usage
+`environment.yml` installs Biopython, Plotly, pytest and Streamlit 1.68 or newer.
 
-Like any other Streamlit app, running the apps in this repo use the following command:
+MAFFT is optional. With `mafft` on the PATH, aligning three or more reads with no
+reference uses it; without it, the app uses its built-in aligner.
 
 ```
-streamlit run main.py
+conda install -c conda-forge mafft
 ```
+
+## Run
+
+From the repository's folder:
+
+```
+streamlit run app.py
+```
+
+Then drop in `.ab1` traces, FASTA, GenBank or ApE files, or a `.zip` or folder of
+them. Nothing is saved: reloading the page clears the session.
+
+## Test
+
+```
+pytest
+```
+
+## Layout
+
+- `app.py`: navigation, the rail of session tools, and adding files.
+- `pages/`: Home, Sequence Viewer, Alignments and Assembly.
+- `abi_sauce/`: parsing, trimming, alignment, assembly and session state.
+- `abi_sauce/trace_viewer_frontend/`: the viewers' JavaScript and CSS. They are
+  read when the app starts, so restart Streamlit after changing them.

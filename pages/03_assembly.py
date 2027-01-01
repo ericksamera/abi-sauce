@@ -9,7 +9,6 @@ from typing import cast
 from urllib.parse import quote
 
 import pandas as pd
-import plotly.graph_objects as go
 import streamlit as st
 from streamlit.delta_generator import DeltaGenerator
 
@@ -42,10 +41,6 @@ from abi_sauce.assembly_planning import (
     guess_samples_from_files,
     plan_assemblies,
 )
-from abi_sauce.assembly_presenters import (
-    assembly_conflicts_to_rows,
-    format_assembly_block,
-)
 from abi_sauce.assembly_state import (
     AssemblyDefinition,
     AssemblyEngineKind,
@@ -57,15 +52,12 @@ from abi_sauce.assembly_state import (
     sync_assembly_session_state,
     update_assembly_definition,
 )
-from abi_sauce.assembly_trace_figure import build_assembly_trace_figure
 from abi_sauce.assembly_types import (
     AssemblyConfig,
     AssemblyResult,
     MultiAssemblyResult,
 )
 from abi_sauce.batch_retrim import trial_trim_results
-from abi_sauce.chromatogram import ChromatogramView, build_chromatogram_view
-from abi_sauce.chromatogram_figure import build_chromatogram_figure
 from abi_sauce.consensus_calling import DEFAULT_MIN_CONSENSUS_QUALITY, MIXED_CODES
 from abi_sauce.exceptions import ExportError
 from abi_sauce.export import to_fasta, to_fastq
@@ -80,9 +72,6 @@ from abi_sauce.streamlit_cache import (
     COMPARE_VIEWER_ID,
     build_assembly_comparison,
     build_assembly_viewer_payload_for,
-    build_cached_figure,
-    build_prepared_batch_cache_key,
-    build_selected_assembly_trace_view,
     compute_saved_assemblies_for_definitions,
     prepare_batch_for_trim_state,
 )
@@ -102,13 +91,6 @@ from abi_sauce.viewer_state import (
 )
 
 _ASSEMBLY_SELECT_WIDGET_KEY = "assembly.selected_assembly_widget"
-_SELECTED_CONFLICT_WIDGET_KEY = "assembly.selected_conflict"
-_EXPORT_SELECTED_WIDGET_KEY = "assembly.export_selected_widget"
-_EXPORT_CONCATENATE_WIDGET_KEY = "assembly.export_concatenate"
-_EXPORT_INCLUDE_REJECTED_WIDGET_KEY = "assembly.export_include_rejected"
-_EXPORT_INCLUDE_MANIFEST_WIDGET_KEY = "assembly.export_include_manifest"
-_EXPORT_FILENAME_STEM_WIDGET_KEY = "assembly.export_filename_stem"
-_ASSEMBLY_SIDEBAR_EXPORT_POPOVER_KEY = "assembly.sidebar.export_popover"
 _ASSEMBLY_SIDEBAR_EXPORT_CONCATENATE_WIDGET_KEY = "assembly.sidebar.export_concatenate"
 _ASSEMBLY_SIDEBAR_EXPORT_INCLUDE_MANIFEST_WIDGET_KEY = (
     "assembly.sidebar.export_include_manifest"
@@ -126,7 +108,6 @@ _EDIT_READS_WIDGET_KEY_PREFIX = "assembly.dialog.edit.reads"
 _EDIT_PREFIX = "assembly.dialog.edit."
 _EDIT_REVERSE_COMPLEMENT_WIDGET_KEY_PREFIX = "assembly.dialog.edit.reverse_complement"
 
-_CLASSIC_CHART_KEY = "assembly.classic_chart"
 _SHOW_TRIMMED_ENDS_KEY = "assembly.show_trimmed_ends"
 _INCLUDE_TRIMMED_ENDS_KEY = "assembly.downloads.include_trimmed_ends"
 _REVERSE_COMPLEMENT_KEY_PREFIX = "assembly.reverse_complement"
@@ -198,10 +179,6 @@ _NEW_MIN_OVERLAP = 30
 _NEW_MIN_IDENTITY = 80.0
 _NEW_IDENTITY_MIN_QUALITY = 20
 
-_ALIGNED_TRACE_ROW_HEIGHT_PX = 84
-_ALIGNED_TRACE_BASE_HEIGHT_PX = 72
-_ALIGNED_TRACE_MIN_HEIGHT_PX = 240
-_ALIGNED_TRACE_VISIBLE_COLUMNS = 150
 
 st.set_page_config(page_title="Assembly", layout="wide")
 
@@ -215,70 +192,6 @@ if isinstance(_open_read, str):
 _trim_notice = st.session_state.pop(_TRIM_NOTICE_KEY, None)
 if isinstance(_trim_notice, str):
     st.toast(_trim_notice, icon=":material/content_cut:")
-
-
-def _average_base_spacing(view: ChromatogramView) -> float:
-    steps = [
-        float(right.position - left.position)
-        for left, right in zip(view.base_calls, view.base_calls[1:])
-        if right.position > left.position
-    ]
-    if steps:
-        return sum(steps) / len(steps)
-    return 10.0
-
-
-def _centered_x_range(
-    view: ChromatogramView,
-    *,
-    center: float,
-    visible_bases: int = 25,
-) -> list[float]:
-    half_window = _average_base_spacing(view) * visible_bases
-    left = max(0.0, center - half_window)
-    right = min(float(max(view.trace_length - 1, 0)), center + half_window)
-    if right <= left:
-        right = min(float(max(view.trace_length - 1, 0)), left + max(half_window, 1.0))
-    return [left, right]
-
-
-def _centered_alignment_x_range(
-    *,
-    alignment_length: int,
-    cell_width: float,
-    center_column_index: int | None,
-    visible_columns: int = _ALIGNED_TRACE_VISIBLE_COLUMNS,
-) -> list[float]:
-    if alignment_length <= 0:
-        return [0.0, 1.0]
-
-    full_left = 0.0
-    full_right = float(alignment_length) * cell_width
-    visible_width = min(float(visible_columns) * cell_width, full_right - full_left)
-    if visible_width <= 0:
-        return [full_left, full_right]
-
-    if center_column_index is None:
-        return [full_left, full_left + visible_width]
-
-    center = (float(center_column_index) - 0.5) * cell_width
-    half_width = visible_width / 2.0
-    left = max(full_left, center - half_width)
-    right = min(full_right, center + half_width)
-    if right - left < visible_width:
-        if left <= full_left:
-            right = min(full_right, left + visible_width)
-        elif right >= full_right:
-            left = max(full_left, right - visible_width)
-    return [left, right]
-
-
-def _conflict_option_label(conflict_row: dict[str, object]) -> str:
-    return (
-        f"col {conflict_row['column']} | "
-        f"{conflict_row['left_base']}>{conflict_row['right_base']} | "
-        f"{conflict_row['resolution']}"
-    )
 
 
 def _assembly_select_label(
@@ -315,48 +228,6 @@ def _mean_quality(trim_results: Mapping[str, TrimResult], name: str) -> float | 
     if not qualities or not any(qualities):
         return None
     return sum(qualities) / len(qualities)
-
-
-def _assembly_summary_rows(
-    computed_assemblies: dict[str, ComputedAssembly],
-    *,
-    export_selected_ids: frozenset[str],
-) -> list[dict[str, object]]:
-    rows: list[dict[str, object]] = []
-    for assembly_id, computed_assembly in computed_assemblies.items():
-        result = computed_assembly.result
-        rows.append(
-            {
-                "assembly": computed_assembly.definition.name,
-                "engine_kind": computed_assembly.definition.engine_kind,
-                "members": ", ".join(computed_assembly.definition.source_filenames),
-                "selected_for_export": assembly_id in export_selected_ids,
-                "status": computed_assembly.status,
-                "status_reason": computed_assembly.status_reason,
-                "right_orientation": (
-                    None
-                    if result is None or isinstance(result, MultiAssemblyResult)
-                    else result.chosen_right_orientation.replace("_", "-")
-                ),
-                "overlap_length": (
-                    None
-                    if result is None or isinstance(result, MultiAssemblyResult)
-                    else result.overlap_length
-                ),
-                "percent_identity": (
-                    None
-                    if result is None or isinstance(result, MultiAssemblyResult)
-                    else result.percent_identity
-                ),
-                "included_members": (
-                    None
-                    if not isinstance(result, MultiAssemblyResult)
-                    else result.included_member_count
-                ),
-                "conflict_count": None if result is None else result.conflict_count,
-            }
-        )
-    return rows
 
 
 def _multi_alignment_rows(result: MultiAssemblyResult) -> list[dict[str, object]]:
@@ -581,24 +452,13 @@ def _render_assembly_section(
     *,
     computed_assembly: ComputedAssembly,
     prepared_batch: PreparedBatch,
-    render_classic: Callable[[], None],
-    use_classic_chart: bool,
     show_trimmed_ends: bool,
     member_rows: Sequence[Mapping[str, object]],
 ) -> None:
     """The alignment viewer, filling the window with the reads as a tab under
-    it; or the previous Plotly chart with the reads below."""
+    it."""
     definition = computed_assembly.definition
     render_removal_notice(_REMOVE_NOTICE_KEY, definition.assembly_id)
-    if use_classic_chart:
-        if computed_assembly.flipped:
-            st.caption(
-                "The classic chart shows the assembly as built, not "
-                "reverse-complemented."
-            )
-        render_classic()
-        st.dataframe(list(member_rows), hide_index=True, width="stretch")
-        return
     payload = build_assembly_viewer_payload_for(
         computed_assembly, prepared_batch, show_trimmed_ends=show_trimmed_ends
     )
@@ -811,10 +671,10 @@ def _render_header_tools(
     prepared_batch: PreparedBatch,
     computed_assemblies: dict[str, ComputedAssembly],
     export_selected_ids: frozenset[str],
-) -> tuple[bool, bool]:
+) -> bool:
     """The rest of the header row: a one-line summary, then a ⋯ menu with this
     assembly's downloads and details, its view switches, and the exports of
-    every assembly. Returns (Classic chart, Show trimmed ends)."""
+    every assembly. Returns whether Show trimmed ends is on."""
     definition = computed_assembly.definition
     with header:
         # The summary takes the room left in the row (and wraps inside it on a
@@ -868,9 +728,7 @@ def _render_header_tools(
                 ),
             )
             show_trimmed_ends = True
-            if computed_assembly.kept is not None and not st.session_state.get(
-                _CLASSIC_CHART_KEY, False
-            ):
+            if computed_assembly.kept is not None:
                 show_trimmed_ends = st.toggle(
                     "Show trimmed ends",
                     value=True,
@@ -880,11 +738,6 @@ def _render_header_tools(
                         "consensus; positions still count the whole consensus."
                     ),
                 )
-            use_classic_chart = st.toggle(
-                "Classic chart",
-                key=_CLASSIC_CHART_KEY,
-                help="Show the previous Plotly chart instead of the alignment viewer.",
-            )
             st.divider()
             export_all = st.button(
                 "Export all assemblies…",
@@ -915,7 +768,7 @@ def _render_header_tools(
     elif compare:
         st.session_state[_COMPARE_OPEN_KEY] = True
         st.rerun()
-    return bool(use_classic_chart), bool(show_trimmed_ends)
+    return bool(show_trimmed_ends)
 
 
 def _effective_export_selected_ids(
@@ -1604,14 +1457,14 @@ def _edit_assembly_dialog(
         save_clicked = st.button(
             "Save changes",
             type="primary",
-            use_container_width=True,
+            width="stretch",
             disabled=not selection_valid,
             key=f"assembly.dialog.edit.save.{definition.assembly_id}",
         )
     with cancel_col:
         cancel_clicked = st.button(
             "Cancel",
-            use_container_width=True,
+            width="stretch",
             key=f"assembly.dialog.edit.cancel.{definition.assembly_id}",
         )
 
@@ -1647,13 +1500,13 @@ def _delete_assembly_dialog(definition: AssemblyDefinition) -> None:
         confirm_clicked = st.button(
             "Delete",
             type="primary",
-            use_container_width=True,
+            width="stretch",
             key=f"assembly.dialog.delete.confirm.{definition.assembly_id}",
         )
     with cancel_col:
         cancel_clicked = st.button(
             "Cancel",
-            use_container_width=True,
+            width="stretch",
             key=f"assembly.dialog.delete.cancel.{definition.assembly_id}",
         )
 
@@ -1993,7 +1846,7 @@ if selected_definition is None:
 
 selected_computed_assembly = computed_assemblies[selected_definition.assembly_id]
 selected_result = selected_computed_assembly.result
-use_classic_chart, show_trimmed_ends = _render_header_tools(
+show_trimmed_ends = _render_header_tools(
     assembly_header,
     computed_assembly=selected_computed_assembly,
     prepared_batch=prepared_batch,
@@ -2008,184 +1861,12 @@ if selected_result is None:
     st.stop()
 
 consensus_record = selected_computed_assembly.consensus_record
-theme_type = str(getattr(getattr(st.context, "theme", None), "type", "light"))
-
-
-def _build_selected_assembly_figure() -> go.Figure | None:
-    assembly_trace_view = build_selected_assembly_trace_view(
-        prepared_batch,
-        selected_computed_assembly,
-    )
-    if assembly_trace_view is None:
-        return None
-    figure = build_assembly_trace_figure(
-        assembly_trace_view,
-        theme_type=theme_type,
-    )
-    figure.update_xaxes(
-        range=_centered_alignment_x_range(
-            alignment_length=assembly_trace_view.alignment_length,
-            cell_width=assembly_trace_view.cell_width,
-            center_column_index=None,
-        )
-    )
-    figure.update_layout(
-        height=max(
-            _ALIGNED_TRACE_MIN_HEIGHT_PX,
-            _ALIGNED_TRACE_BASE_HEIGHT_PX
-            + (len(assembly_trace_view.rows) * _ALIGNED_TRACE_ROW_HEIGHT_PX),
-        ),
-        margin={"l": 24, "r": 24, "t": 24, "b": 56},
-    )
-    return figure
-
-
-def _render_classic_chart() -> None:
-    # The trace view and figure are a pure function of (batch, definition,
-    # theme); reuse them across reruns instead of rebuilding every column.
-    aligned_trace_figure = build_cached_figure(
-        figure_key=(
-            "assembly",
-            build_prepared_batch_cache_key(prepared_batch),
-            selected_computed_assembly.definition,
-            theme_type,
-        ),
-        build=_build_selected_assembly_figure,
-    )
-    if aligned_trace_figure is None:
-        st.error("Aligned trace view could not be built for the selected assembly.")
-        return
-    st.plotly_chart(
-        aligned_trace_figure,
-        width="stretch",
-        config={"scrollZoom": False},
-    )
 
 
 # The viewer fills the window from here down: nothing may follow it.
 _render_assembly_section(
     computed_assembly=selected_computed_assembly,
     prepared_batch=prepared_batch,
-    render_classic=_render_classic_chart,
-    use_classic_chart=use_classic_chart,
     show_trimmed_ends=show_trimmed_ends,
     member_rows=member_rows,
 )
-
-if isinstance(selected_result, MultiAssemblyResult):
-    st.stop()
-
-left_source_filename, right_source_filename = selected_definition.source_filenames
-left_raw_record = prepared_batch.parsed_records[left_source_filename]
-right_raw_record = prepared_batch.parsed_records[right_source_filename]
-left_trim_result = prepared_batch.trim_results[left_source_filename]
-right_trim_result = prepared_batch.trim_results[right_source_filename]
-
-debug = False
-if debug:
-    st.subheader("Saved assemblies")
-    st.dataframe(
-        _assembly_summary_rows(
-            computed_assemblies,
-            export_selected_ids=effective_export_selected_ids,
-        ),
-        hide_index=True,
-        width="stretch",
-    )
-
-    st.subheader("Assembly members")
-    st.dataframe(member_rows, hide_index=True, width="stretch")
-
-    metric_col_1, metric_col_2, metric_col_3, metric_col_4, metric_col_5 = st.columns(5)
-    with metric_col_1:
-        st.metric(
-            "Right orientation",
-            selected_result.chosen_right_orientation.replace("_", "-"),
-        )
-    with metric_col_2:
-        st.metric(
-            "Score",
-            (
-                "NA"
-                if selected_result.score == float("-inf")
-                else f"{selected_result.score:.1f}"
-            ),
-        )
-    with metric_col_3:
-        st.metric("Overlap length", selected_result.overlap_length)
-    with metric_col_4:
-        st.metric("Identity", percent_text(selected_result.percent_identity))
-    with metric_col_5:
-        st.metric("Conflict columns", selected_result.conflict_count)
-
-    if selected_result.aligned_left:
-        st.subheader("Gapped assembly")
-        st.code(format_assembly_block(selected_result), wrap_lines=False)
-
-    conflict_rows = assembly_conflicts_to_rows(selected_result)
-    selected_conflict_row: dict[str, object] | None = None
-    if conflict_rows:
-        st.subheader("Consensus support / conflict columns")
-        st.dataframe(conflict_rows, hide_index=True, width="stretch")
-        selected_conflict_index = cast(
-            int,
-            st.selectbox(
-                "Center chromatograms on conflict",
-                options=list(range(len(conflict_rows))),
-                format_func=lambda index: _conflict_option_label(conflict_rows[index]),
-                key=_SELECTED_CONFLICT_WIDGET_KEY,
-            ),
-        )
-        selected_conflict_row = conflict_rows[selected_conflict_index]
-
-    left_view = build_chromatogram_view(left_raw_record, left_trim_result)
-    right_view = build_chromatogram_view(right_raw_record, right_trim_result)
-
-    if left_view.is_renderable and right_view.is_renderable:
-        st.subheader("Chromatograms")
-        left_figure = build_chromatogram_figure(left_view, theme_type=theme_type)
-        right_figure = build_chromatogram_figure(right_view, theme_type=theme_type)
-
-        left_trace_x = (
-            None
-            if selected_conflict_row is None
-            else selected_conflict_row.get("left_trace_x")
-        )
-        right_trace_x = (
-            None
-            if selected_conflict_row is None
-            else selected_conflict_row.get("right_trace_x")
-        )
-        if isinstance(left_trace_x, (int, float)):
-            left_figure.update_xaxes(
-                range=_centered_x_range(left_view, center=float(left_trace_x))
-            )
-        if isinstance(right_trace_x, (int, float)):
-            right_figure.update_xaxes(
-                range=_centered_x_range(right_view, center=float(right_trace_x))
-            )
-
-        left_figure.update_layout(
-            height=420,
-            margin={"l": 24, "r": 24, "t": 24, "b": 24},
-        )
-        right_figure.update_layout(
-            height=420,
-            margin={"l": 24, "r": 24, "t": 24, "b": 24},
-        )
-
-        left_plot_col, right_plot_col = st.columns(2)
-        with left_plot_col:
-            st.caption(f"Left: {selected_result.left_display_name}")
-            st.plotly_chart(
-                left_figure,
-                width="stretch",
-                config={"scrollZoom": False},
-            )
-        with right_plot_col:
-            st.caption(f"Right: {selected_result.right_display_name}")
-            st.plotly_chart(
-                right_figure,
-                width="stretch",
-                config={"scrollZoom": False},
-            )

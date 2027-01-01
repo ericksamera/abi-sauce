@@ -53,7 +53,6 @@ from abi_sauce.trim_state import (
     with_record_trim_config,
 )
 from abi_sauce.streamlit_cache import (
-    build_chromatogram_views,
     build_trace_viewer_payload_for_record,
     read_qc_by_record,
     prepare_batch_for_trim_state,
@@ -691,8 +690,7 @@ if is_sequence_only(record):
     _render_sequence_record(selected_record_name, page_header)
     st.stop()
 
-# Reverse-complement is in the viewer's toolbar (beside Base colours); the
-# classic Plotly chart is gone from this page for now.
+# Reverse-complement is in the viewer's toolbar (beside Base colours).
 with page_header:
     st.space("stretch")
     _render_trim_popover(orientation=record.orientation)
@@ -723,67 +721,3 @@ else:
         can_redo=can_redo(st.session_state, trim_state, parsed_records),
         focus=trace_focus,
     )
-
-
-debug = False
-if debug:
-    st.write(
-        {
-            "selected_record": selected_record_name,
-            "record_id": record.record_id,
-            "name": record.name,
-            "has_trace_data": record.trace_data is not None,
-            "quality_count": 0 if record.qualities is None else len(record.qualities),
-            "trim_scope": trim_state.trim_scope,
-            "quality_trim_enabled": effective_trim_config.quality_trim_enabled,
-            "error_probability_cutoff": effective_trim_config.error_probability_cutoff,
-            "custom_trim_override": record_annotations.custom_trim_flags_by_record.get(
-                selected_record_name,
-                False,
-            ),
-            "passed_min_length": trim_result.passed_min_length,
-        }
-    )
-
-    if not trim_result.passed_min_length:
-        st.warning("Trimmed sequence did not meet the minimum length.")
-
-    raw_chromatogram_view, column_chromatogram_view = build_chromatogram_views(
-        record,
-        trim_result,
-    )
-    with st.expander("Chromatogram debug info"):
-        st.write(
-            {
-                "trace_length": raw_chromatogram_view.trace_length,
-                "base_columns": column_chromatogram_view.base_count,
-                "channels": [
-                    f"{channel.data_key}:{channel.base}"
-                    for channel in raw_chromatogram_view.channels
-                ],
-                "base_calls": len(raw_chromatogram_view.base_calls),
-                "quality_segments": len(raw_chromatogram_view.quality_segments),
-                "left_trim_boundary": column_chromatogram_view.trim_boundaries.left,
-                "right_trim_boundary": column_chromatogram_view.trim_boundaries.right,
-            }
-        )
-
-    with st.expander("Batch/session info"):
-        st.write(
-            {
-                "uploaded_files": len(parsed_batch.uploads),
-                "parsed_files": len(parsed_records),
-                "failed_files": len(parse_errors),
-            }
-        )
-        if parse_errors:
-            for filename, message in parse_errors.items():
-                st.error(f"{filename}: {message}")
-
-    raw_col, trimmed_col = st.columns(2)
-    with raw_col:
-        st.subheader("Raw sequence")
-        st.code(record.sequence[:1000] or "<empty>")
-    with trimmed_col:
-        st.subheader("Trimmed sequence")
-        st.code(trim_result.record.sequence[:1000] or "<empty>")
