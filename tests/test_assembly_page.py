@@ -68,10 +68,8 @@ def test_new_assembly_makes_one_assembly_per_sample() -> None:
     assert not [box for box in app.selectbox if box.label == "Engine"]
     text = " ".join(str(markdown.value) for markdown in app.markdown)
     assert "**CL3**: 2 reads joined (CL3_F, CL3_R)" in text
-    assert (
-        "3 reads (CL6_F, CL6_mid-F, CL6_R), each aligned to the longest, CL6_F" in text
-    )
-    assert "CL6_R doesn't seem to overlap CL6_F, so it will likely be left out" in text
+    assert "**CL6**: 3 reads joined (CL6_F, CL6_mid-F, CL6_R)" in text
+    assert "likely be left out" not in text
     [create] = [button for button in app.button if button.label.startswith("Create")]
     assert create.label == "Create 3 assemblies"
     create.click().run()
@@ -139,7 +137,7 @@ def test_the_viewer_shows_an_assemblys_reads_as_one_sample() -> None:
     app.run()
     assert not app.exception
     payload = _component_payload(app, "abi_sauce_alignment_viewer")
-    # The walk's last read doesn't overlap the longest: it is left out, and said so.
+    # The walk's last read doesn't overlap the longest: it joins through the middle one.
     assert payload["kind"] == "assembly"
     assert payload["reference"] is None
     # The viewer fills the window, with the reads as a tab of its bottom pane;
@@ -152,16 +150,15 @@ def test_the_viewer_shows_an_assemblys_reads_as_one_sample() -> None:
         "D1_CL6_mid-F_20211013_183746.ab1",
         "E1_CL6_R_20211013_183747.ab1",
     ]
-    assert [row["muted"] for row in reads["rows"]] == [False, False, True]
+    assert [row["muted"] for row in reads["rows"]] == [False, False, False]
     assert list(app.main)[-1].type == "bidi_component"
     assert not app.dataframe
     assert not app.success
-    assert [row["name"] for row in payload["rows"]] == ["CL6_F", "CL6_midF"]
-    assert payload["samples"] == [{"name": "CL6", "rows": [0, 1]}]
+    assert [row["name"] for row in payload["rows"]] == ["CL6_F", "CL6_midF", "CL6_R"]
+    assert payload["samples"] == [{"name": "CL6", "rows": [0, 1, 2]}]
     assert payload["disagreements"] == []
-    alerts = " ".join(str(alert.value) for alert in app.warning)
-    assert "Left out: CL6_R" in alerts
-    assert _summary(app)[0].startswith("2 of 3 reads joined · consensus ")
+    assert not app.warning
+    assert _summary(app)[0].startswith("3 of 3 reads joined · consensus ")
 
     _created(
         app, "CL7", ("G1_CL7_F_20211013_183749.ab1", "H1_CL7_R_20211013_183750.ab1")
@@ -488,3 +485,39 @@ def test_the_header_is_one_row_and_the_menu_holds_the_rest() -> None:
         if getattr(button, "label", "") == "Download"
     ]
     assert download is not None
+
+
+def test_reads_that_join_each_other_but_not_the_rest_get_their_own_assembly() -> None:
+    app = _assembly_app()
+    app.session_state["abi_sauce.assembly.auto_prompted_signature"] = "skip"
+    app.run()
+    walk_end = ("D1_CL6_mid-F_20211013_183746.ab1", "E1_CL6_R_20211013_183747.ab1")
+    # Three reads of the template's start, and two that reach none of them.
+    start = (
+        "A1_CL3_F_20211013_183743.ab1",
+        "F1_CL5_F_20211013_183748.ab1",
+        "G1_CL7_F_20211013_183749.ab1",
+    )
+    first = create_assembly_definition(
+        app.session_state,
+        name="mixed",
+        source_filenames=start + walk_end,
+        config=AssemblyConfig(min_overlap_length=60),
+        engine_kind="multi",
+    )
+    app.run()
+    assert not app.exception
+    assert any("Left out: CL6_midF" in str(item.value) for item in app.warning)
+    [apart] = [b for b in app.button if b.label == "Assemble them on their own"]
+    apart.click().run()
+    assert not app.exception
+
+    state = read_assembly_session_state(app.session_state)
+    [created] = [
+        item
+        for item in state.assemblies_by_id.values()
+        if item.assembly_id != first.assembly_id
+    ]
+    assert created.source_filenames == walk_end
+    assert created.engine_kind == "pairwise"
+    assert state.selected_assembly_id == created.assembly_id

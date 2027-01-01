@@ -1932,19 +1932,13 @@ if _focus is not None and _focus["alignment_id"] in alignment_definitions_by_id:
 elif _focus is not None:
     clear_alignment_focus(st.session_state)
 select_options: list[str] = list(alignment_definitions_by_id)
-select_index = (
-    select_options.index(selected_alignment_id)
-    if selected_alignment_id in alignment_definitions_by_id
-    else 0
-)
-
-if st.session_state.get(_ALIGNMENT_SELECT_WIDGET_KEY) not in (
-    None,
-    selected_alignment_id,
-):
+if selected_alignment_id not in select_options:
+    selected_alignment_id = select_options[0]
+if st.session_state.get(_ALIGNMENT_SELECT_WIDGET_KEY) != selected_alignment_id:
     # The selection changed somewhere else (a new alignment, a deletion): the
-    # picker follows it rather than switching back to what it showed before.
-    st.session_state.pop(_ALIGNMENT_SELECT_WIDGET_KEY, None)
+    # picker follows it. Set rather than dropped, or the browser goes on showing
+    # the name it had.
+    st.session_state[_ALIGNMENT_SELECT_WIDGET_KEY] = selected_alignment_id
 
 # One header row: the picker, New, Edit and Delete, then (from the result) a
 # one-line summary and a ⋯ menu with the downloads and details.
@@ -1957,7 +1951,6 @@ with alignment_header:
         st.selectbox(
             "Alignment",
             options=select_options,
-            index=select_index,
             format_func=lambda alignment_id: _alignment_select_label(
                 alignment_definitions_by_id,
                 alignment_id,

@@ -210,6 +210,8 @@ class MultiAssemblyResult:
     # One per base of consensus_sequence.
     consensus_qualities: tuple[int, ...] = ()
     consensus_depths: tuple[int, ...] = ()
+    # Reads (file names) left out that join each other: contigs of their own.
+    other_contigs: tuple[tuple[str, ...], ...] = ()
     # A multiple alignment with no reference (abi_sauce.msa): which aligner
     # built the columns ("MAFFT v7.505", "built-in"), and why it isn't MAFFT
     # when MAFFT was looked for. None for an assembly.

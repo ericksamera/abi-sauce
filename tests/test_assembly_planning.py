@@ -114,9 +114,11 @@ def test_one_assembly_per_sample_with_the_engine_following_the_reads() -> None:
         "CL3_F.ab1": _TEMPLATE[0:700],
         "CL3_R.ab1": _reverse(_TEMPLATE[300:1000]),
         # CL6: a walk A-B-C; C overlaps B but not A, the longest read.
+        # D overlaps none of them.
         "CL6_A.ab1": _TEMPLATE[0:750],
         "CL6_B.ab1": _TEMPLATE[600:1250],
         "CL6_C.ab1": _reverse(_TEMPLATE[1100:1500]),
+        "CL6_D.ab1": _TEMPLATE[0:400][::-1],
         # CL5: one read only. CL7: nothing kept.
         "CL5_F.ab1": _TEMPLATE[0:700],
         "CL7_F.ab1": "",
@@ -134,9 +136,9 @@ def test_one_assembly_per_sample_with_the_engine_following_the_reads() -> None:
     em3, em6 = plan.assemblies
     assert (em3.name, em3.engine_kind, em3.apart) == ("CL3", "pairwise", ())
     assert em3.source_filenames == ("CL3_F.ab1", "CL3_R.ab1")
-    assert (em6.name, em6.engine_kind, em6.anchor) == ("CL6", "multi", "CL6_A.ab1")
-    # The multi-read engine aligns every read to the longest: C will be left out.
-    assert em6.apart == ("CL6_C.ab1",)
+    assert (em6.name, em6.engine_kind) == ("CL6", "multi")
+    # C joins through B.
+    assert em6.apart == ("CL6_D.ab1",)
     assert [(item.source_filename, item.reason) for item in plan.left_out] == [
         ("CL7_F.ab1", "nothing kept after trimming"),
         ("CL5_F.ab1", "the only read of sample CL5: nothing to join it to"),

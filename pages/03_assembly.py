@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -46,6 +47,7 @@ from abi_sauce.assembly_state import (
     AssemblyEngineKind,
     create_assembly_definition,
     delete_assembly_definition,
+    read_assembly_session_state,
     set_assembly_reverse_complement,
     set_export_selected_assembly_ids,
     set_selected_assembly_id,
@@ -55,6 +57,7 @@ from abi_sauce.assembly_state import (
 from abi_sauce.assembly_types import (
     AssemblyConfig,
     AssemblyResult,
+    MultiAssemblyMember,
     MultiAssemblyResult,
 )
 from abi_sauce.batch_retrim import trial_trim_results
@@ -159,7 +162,8 @@ _JOIN_CAPTION = (
     "columns where both reads call Q{q} or better, when there are at least 20; "
     "so a read's weak tail can't make a true overlap look poor, nor a junk "
     "overlap look good. Two reads are joined to each other; with three or more, "
-    "each is aligned to the longest read. Scoring: match +1, mismatch −1, gap "
+    "they are joined from the longest outward, each where it overlaps the ones "
+    "already joined. Scoring: match +1, mismatch −1, gap "
     "−3 to open and −1 per base, ends free."
 )
 _TRIM_ENDS_CAPTION = (
@@ -203,7 +207,7 @@ def _assembly_select_label(
 
 
 def _engine_label(engine_kind: AssemblyEngineKind) -> str:
-    return "Two reads joined" if engine_kind == "pairwise" else "Reads on the longest"
+    return "Two reads joined" if engine_kind == "pairwise" else "Reads joined"
 
 
 def _remember_picked_assembly() -> None:
@@ -259,6 +263,62 @@ def _read_name(prepared_batch: PreparedBatch, filename: str) -> str:
     return (record.name.strip() if record is not None else "") or Path(filename).stem
 
 
+def _why_left_out(member: MultiAssemblyMember) -> str:
+    """The engine's reason, in words: what it found and what it needed."""
+    reason = member.inclusion_reason or "not aligned"
+    if match := re.fullmatch(
+        r"overlap length below threshold \((\d+) < (\d+)\)", reason
+    ):
+        return f"overlaps by only {match[1]} bp at best; {match[2]} needed"
+    if match := re.fullmatch(
+        r"percent identity below threshold \(([\d.]+)% < ([\d.]+)%\)", reason
+    ):
+        return f"its best overlap is only {match[1]}% identical; {match[2]}% needed"
+    return reason
+
+
+def _assemble_apart(definition: AssemblyDefinition, reads: tuple[str, ...]) -> None:
+    """An assembly of its own for reads that join each other but not the rest."""
+    engine_kind = engine_for_reads(len(reads))
+    if engine_kind is None:
+        return
+    created = create_assembly_definition(
+        st.session_state,
+        name=f"{definition.name} (apart)",
+        source_filenames=reads,
+        config=definition.config,
+        engine_kind=engine_kind,
+    )
+    set_selected_assembly_id(st.session_state, created.assembly_id)
+
+
+def _render_other_contig(
+    computed_assembly: ComputedAssembly,
+    result: MultiAssemblyResult,
+    contig: tuple[str, ...],
+) -> None:
+    """Left-out reads that join each other: offer them an assembly of their own."""
+    assemblies = read_assembly_session_state(st.session_state).assemblies_by_id
+    if any(set(item.source_filenames) == set(contig) for item in assemblies.values()):
+        return
+    *first, last = [
+        member.display_name
+        for member in result.members
+        if member.source_filename in contig
+    ]
+    with st.container(horizontal=True, vertical_alignment="center", gap="small"):
+        st.markdown(
+            f"{', '.join(first)} and {last} join each other, but not the rest.",
+            width="content",
+        )
+        st.button(
+            "Assemble them on their own",
+            key=f"assembly.apart.{computed_assembly.definition.assembly_id}.{contig[0]}",
+            on_click=_assemble_apart,
+            args=(computed_assembly.definition, contig),
+        )
+
+
 def _render_problems(computed_assembly: ComputedAssembly) -> None:
     """Banners only for what went wrong: reads left out, or nothing joined.
     What was joined goes in the header's summary line."""
@@ -269,14 +329,14 @@ def _render_problems(computed_assembly: ComputedAssembly) -> None:
             st.warning(
                 "Left out: "
                 + "; ".join(
-                    f"{member.display_name} ({member.inclusion_reason})"
+                    f"{member.display_name} ({_why_left_out(member)})"
                     for member in left_out
                 )
-                + ". Every read is aligned to the longest one, "
-                f"{next((m.display_name for m in result.members if m.is_seed), '')}; "
-                "a read that doesn't overlap it is left out.",
+                + ". A read needs to overlap one of the joined reads.",
                 icon=":material/link_off:",
             )
+        for contig in result.other_contigs:
+            _render_other_contig(computed_assembly, result, contig)
     elif computed_assembly.status == "rejected":
         st.warning(
             "Not joined: "
@@ -372,12 +432,12 @@ def _member_rows(
                     else round(member.percent_identity, 1)
                 ),
                 "status": (
-                    "the longest: others are aligned to it"
+                    "joined (the longest read)"
                     if member.is_seed
                     else (
                         "joined"
                         if member.included
-                        else f"left out: {member.inclusion_reason}"
+                        else f"left out: {_why_left_out(member)}"
                     )
                 ),
             }
@@ -953,16 +1013,11 @@ def _plan_lines(plan: AssemblyPlan, label_of: dict[str, str]) -> None:
         if planned.engine_kind == "pairwise":
             how = f"2 reads joined ({reads})"
         else:
-            how = (
-                f"{len(planned.source_filenames)} reads ({reads}), each aligned to "
-                f"the longest, {label_of[planned.anchor]}"
-            )
+            how = f"{len(planned.source_filenames)} reads joined ({reads})"
         lines = [f"- **{planned.name}**: {how}"]
         for name in planned.apart:
             other = (
-                "the other read"
-                if planned.engine_kind == "pairwise"
-                else label_of[planned.anchor]
+                "the other read" if planned.engine_kind == "pairwise" else "the others"
             )
             lines.append(
                 f"    - :orange[{label_of[name]} doesn't seem to overlap {other}, "
@@ -1448,8 +1503,8 @@ def _edit_assembly_dialog(
         st.caption("The two reads are joined to each other.")
     else:
         st.caption(
-            f"{len(selected_reads)} reads: each is aligned to the longest, and a "
-            "read that doesn't overlap it is left out."
+            f"{len(selected_reads)} reads, joined where they overlap. A read that "
+            "overlaps none of the others is left out."
         )
 
     save_col, cancel_col = st.columns(2)
@@ -1777,19 +1832,13 @@ if st.session_state.get(_COMPARE_OPEN_KEY):
     st.stop()
 
 select_options: list[str] = list(assembly_definitions_by_id)
-select_index = (
-    select_options.index(selected_assembly_id)
-    if selected_assembly_id in assembly_definitions_by_id
-    else 0
-)
-
-if st.session_state.get(_ASSEMBLY_SELECT_WIDGET_KEY) not in (
-    None,
-    selected_assembly_id,
-):
+if selected_assembly_id not in assembly_definitions_by_id:
+    selected_assembly_id = select_options[0]
+if st.session_state.get(_ASSEMBLY_SELECT_WIDGET_KEY) != selected_assembly_id:
     # The selection changed somewhere else (a new assembly, a deletion): the
-    # picker follows it rather than switching back to what it showed before.
-    st.session_state.pop(_ASSEMBLY_SELECT_WIDGET_KEY, None)
+    # picker follows it. Set rather than dropped, or the browser goes on showing
+    # the name it had.
+    st.session_state[_ASSEMBLY_SELECT_WIDGET_KEY] = selected_assembly_id
 
 # One header row: the picker, New / Edit / Delete, a summary and a ⋯ menu.
 assembly_header = st.container(
@@ -1801,7 +1850,6 @@ with assembly_header:
         st.selectbox(
             "Assembly",
             options=select_options,
-            index=select_index,
             format_func=lambda assembly_id: _assembly_select_label(
                 assembly_definitions_by_id,
                 assembly_id,

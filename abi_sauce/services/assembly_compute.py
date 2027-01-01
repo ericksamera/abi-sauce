@@ -113,7 +113,7 @@ def assembly_is_flipped(
     An assembly reads on the strand of its first read, so that what you see
     doesn't change when trims change which read is longest: the pairwise
     engine builds on its first read already, the multi-read engine on its
-    longest. ``definition.reverse_complement`` flips that.
+    longest, growing from it. ``definition.reverse_complement`` flips that.
     """
     built_reversed = False
     if isinstance(result, MultiAssemblyResult):

@@ -1,6 +1,19 @@
+"""The multi-read assembly engine.
+
+Reads are joined by growing a backbone. It starts as the longest read; every
+read is aligned to it. Where some don't reach it, the backbone is extended by
+the joined reads' overhangs and the rest are tried again, until no more join. So
+a primer walk A-B-C joins through B, though A and C never meet. A backbone base
+is only a place to line reads up: the consensus comes from the reads' votes.
+
+Reads that join each other but not the rest are another contig. The result is
+the contig with the most reads; ``other_contigs`` names the reads of the others.
+"""
+
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 
 from Bio import Align
@@ -25,6 +38,12 @@ from abi_sauce.models import SequenceRecord
 from abi_sauce.oriented_reads import PreparedTrimmedRead, prepare_trimmed_reads
 from abi_sauce.trace_coordinates import trace_position_for_oriented_query_index
 from abi_sauce.trimming import TrimResult
+
+# A read joins through others only with an overlap worth this many matches
+# (matches less mismatches and gaps). The best match of two unrelated reads
+# scored 11 at most in 900 tries, up to 6 kb; 40 bases that really overlap score
+# 20 or more at a few errors in a hundred.
+_SURE_MATCHES = 18
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,6 +77,24 @@ class _PlacedMultiMember:
     insertion_cells_by_bucket: dict[int, tuple[_ProjectedMultiCell, ...]]
 
 
+@dataclass(frozen=True, slots=True)
+class _Contig:
+    """One seed's reads, placed on the backbone grown from it."""
+
+    seed: _ResolvedMultiMemberInput
+    backbone_length: int
+    # Every read tried, by member index: the ones that didn't join too.
+    placements: dict[int, _PlacedMultiMember]
+
+    @property
+    def joined(self) -> tuple[int, ...]:
+        return tuple(
+            index
+            for index, placement in self.placements.items()
+            if placement.member.included
+        )
+
+
 def assemble_trimmed_multi(
     *,
     source_filenames: tuple[str, ...] | list[str],
@@ -67,10 +104,11 @@ def assemble_trimmed_multi(
     aligner: Align.PairwiseAligner | None = None,
     seed_source_filename: str | None = None,
 ) -> MultiAssemblyResult:
-    """Assemble multiple currently trimmed reads onto one seed-aligned grid.
+    """Assemble multiple currently trimmed reads onto one shared grid.
 
-    The seed is the longest kept read, or ``seed_source_filename`` when that
-    read has bases kept.
+    The seed is the longest kept read, and reads join through each other (see
+    the module's notes). With ``seed_source_filename`` every read is aligned to
+    that one alone: a read that doesn't reach it is left out.
     """
     resolved_config = AssemblyConfig() if config is None else config
     resolved_aligner = (
@@ -128,27 +166,37 @@ def assemble_trimmed_multi(
             ambiguous_column_count=0,
         )
 
-    seed_member_input = _select_multi_seed_member(
-        non_empty_member_inputs, seed_source_filename=seed_source_filename
-    )
-    seed_sequence = seed_member_input.display_sequence
-
-    placements: list[_PlacedMultiMember] = [_build_seed_multi_member(seed_member_input)]
-    for member_input in member_inputs:
-        if member_input.member_index == seed_member_input.member_index:
-            continue
-        placements.append(
-            _place_member_against_multi_seed(
-                seed_member_input=seed_member_input,
-                member_input=member_input,
+    if seed_source_filename is not None:
+        seed = _select_multi_seed_member(
+            non_empty_member_inputs, seed_source_filename=seed_source_filename
+        )
+        contigs = [
+            _grown_contig(
+                seed,
+                non_empty_member_inputs,
                 config=resolved_config,
                 aligner=resolved_aligner,
+                extend=False,
             )
+        ]
+    else:
+        contigs = _contigs(
+            non_empty_member_inputs, config=resolved_config, aligner=resolved_aligner
         )
-
-    placements_by_index = {
-        placement.member.member_index: placement for placement in placements
+    # The first of the largest: with a tie, the one with the longest read.
+    contig = max(contigs, key=lambda item: len(item.joined))
+    seed_member_input = contig.seed
+    backbone_length = contig.backbone_length
+    placements_by_index = contig.placements
+    filenames = {
+        member_input.member_index: member_input.source_filename
+        for member_input in member_inputs
     }
+    other_contigs = tuple(
+        tuple(filenames[index] for index in sorted(other.joined))
+        for other in contigs
+        if other is not contig and len(other.joined) >= 2
+    )
     ordered_placements = tuple(
         placements_by_index.get(member_input.member_index)
         or _excluded_multi_member_for_empty_sequence(member_input)
@@ -172,7 +220,7 @@ def assemble_trimmed_multi(
             included_member_indices=included_member_indices,
             aligner=resolved_aligner,
         )
-        for bucket_index in range(len(seed_sequence) + 1)
+        for bucket_index in range(backbone_length + 1)
     }
 
     aligned_sequences_by_member_index: dict[int, list[str]] = {
@@ -181,7 +229,7 @@ def assemble_trimmed_multi(
     columns: list[MultiAssemblyColumn] = []
     column_index = 1
 
-    for bucket_index in range(len(seed_sequence) + 1):
+    for bucket_index in range(backbone_length + 1):
         for bucket_column in bucket_columns_by_index[bucket_index]:
             column = _build_multi_assembly_column(
                 column_index=column_index,
@@ -196,7 +244,7 @@ def assemble_trimmed_multi(
                     member_cell.base
                 )
             column_index += 1
-        if bucket_index >= len(seed_sequence):
+        if bucket_index >= backbone_length:
             continue
         column = _build_multi_assembly_column(
             column_index=column_index,
@@ -277,6 +325,213 @@ def assemble_trimmed_multi(
         ambiguous_column_count=ambiguous_column_count,
         consensus_qualities=consensus_qualities,
         consensus_depths=consensus_depths,
+        other_contigs=other_contigs,
+    )
+
+
+def _contigs(
+    member_inputs: Sequence[_ResolvedMultiMemberInput],
+    *,
+    config: AssemblyConfig,
+    aligner: Align.PairwiseAligner,
+) -> list[_Contig]:
+    """Contigs grown from the longest read, then from the longest one left.
+
+    Each is placed against every read, so the largest can say why the others
+    aren't in it.
+    """
+    contigs: list[_Contig] = []
+    left = list(member_inputs)
+    while left and (not contigs or len(left) >= 2):
+        seed = _select_multi_seed_member(tuple(left))
+        contig = _grown_contig(
+            seed, member_inputs, config=config, aligner=aligner, extend=True
+        )
+        contigs.append(contig)
+        joined = set(contig.joined)
+        left = [item for item in left if item.member_index not in joined]
+    return contigs
+
+
+def _grown_contig(
+    seed: _ResolvedMultiMemberInput,
+    member_inputs: Sequence[_ResolvedMultiMemberInput],
+    *,
+    config: AssemblyConfig,
+    aligner: Align.PairwiseAligner,
+    extend: bool,
+) -> _Contig:
+    """Every read placed on the backbone grown from ``seed``."""
+    others = [
+        member_input
+        for member_input in member_inputs
+        if member_input.member_index != seed.member_index
+    ]
+
+    def placed_on(
+        backbone: _ResolvedMultiMemberInput,
+        reads: Sequence[_ResolvedMultiMemberInput],
+    ) -> dict[int, _PlacedMultiMember]:
+        return {
+            read.member_index: _place_member_against_multi_seed(
+                seed_member_input=backbone,
+                member_input=read,
+                config=config,
+                aligner=aligner,
+            )
+            for read in reads
+        }
+
+    backbone = seed
+    seed_offset = 0
+    placements = placed_on(backbone, others)
+    # Reads that pass the thresholds against the seed, but no better than chance
+    # could: with others to place, they wait for a better match elsewhere.
+    waiting: set[int] = set()
+    if extend and not all(item.member.included for item in placements.values()):
+        waiting = {
+            index
+            for index, placement in placements.items()
+            if placement.member.included and not _is_sure(placement, config)
+        }
+
+    def left_to_place() -> list[_ResolvedMultiMemberInput]:
+        return [
+            read
+            for read in others
+            if read.member_index in waiting
+            or not placements[read.member_index].member.included
+        ]
+
+    while extend:
+        left = left_to_place()
+        joined = [read for read in others if read not in left]
+        if not left or not joined:
+            break
+        longer, added_before = _extended_backbone(
+            backbone, [placements[read.member_index] for read in joined]
+        )
+        if longer is None:
+            break
+        tried = placed_on(longer, left)
+        sure = {
+            index
+            for index, placement in tried.items()
+            if placement.member.included and _is_sure(placement, config)
+        }
+        for index, placement in tried.items():
+            if index in sure:
+                placements[index] = placement
+                waiting.discard(index)
+            elif index not in waiting:
+                # How it did against the longer backbone says why it's left out.
+                placements[index] = (
+                    _left_out_as_chance(placement)
+                    if placement.member.included
+                    else placement
+                )
+        if not sure:
+            break
+        # Longer by reads that reach further: put the joined ones on it again.
+        backbone = longer
+        seed_offset += added_before
+        placements.update(_replaced(placements, placed_on(backbone, joined)))
+
+    if waiting and backbone is not seed:
+        # Nothing better came up: their match with the seed stands.
+        waiting_reads = [read for read in others if read.member_index in waiting]
+        placements.update(_replaced(placements, placed_on(backbone, waiting_reads)))
+
+    placements[seed.member_index] = _build_seed_multi_member(
+        seed, offset=seed_offset, backbone_length=len(backbone.display_sequence)
+    )
+    return _Contig(
+        seed=seed,
+        backbone_length=len(backbone.display_sequence),
+        placements=placements,
+    )
+
+
+def _is_sure(placement: _PlacedMultiMember, config: AssemblyConfig) -> bool:
+    """Whether a read's match is better than unrelated sequence could give."""
+    score = placement.member.alignment_score
+    return score is not None and score >= _SURE_MATCHES * config.match_score
+
+
+def _left_out_as_chance(placement: _PlacedMultiMember) -> _PlacedMultiMember:
+    return _PlacedMultiMember(
+        member=replace(
+            placement.member,
+            included=False,
+            inclusion_reason="its best match is too weak to tell from chance",
+        ),
+        seed_column_cells=(),
+        insertion_cells_by_bucket={},
+    )
+
+
+def _replaced(
+    before: dict[int, _PlacedMultiMember], after: dict[int, _PlacedMultiMember]
+) -> dict[int, _PlacedMultiMember]:
+    """Reads put on a longer backbone, with the overlap and identity they joined
+    by: the backbone may hold their own bases now, which would all agree."""
+    return {
+        index: replace(
+            placement,
+            member=replace(
+                placement.member,
+                alignment_score=before[index].member.alignment_score,
+                overlap_length=before[index].member.overlap_length,
+                percent_identity=before[index].member.percent_identity,
+            ),
+        )
+        for index, placement in after.items()
+    }
+
+
+def _extended_backbone(
+    backbone: _ResolvedMultiMemberInput,
+    placements: Sequence[_PlacedMultiMember],
+) -> tuple[_ResolvedMultiMemberInput | None, int]:
+    """The backbone with its joined reads' longest overhangs, and how many bases
+    that put before it; None when no read reaches past it."""
+    end = len(backbone.display_sequence)
+
+    def longest_overhang(bucket: int) -> tuple[_ProjectedMultiCell, ...]:
+        return max(
+            (
+                placement.insertion_cells_by_bucket.get(bucket, ())
+                for placement in placements
+            ),
+            key=len,
+            default=(),
+        )
+
+    before, after = longest_overhang(0), longest_overhang(end)
+    if not before and not after:
+        return None, 0
+
+    def bases(cells: tuple[_ProjectedMultiCell, ...]) -> str:
+        return "".join(cell.base for cell in cells)
+
+    def qualities(cells: tuple[_ProjectedMultiCell, ...]) -> list[int]:
+        return [0 if cell.quality is None else cell.quality for cell in cells]
+
+    return (
+        replace(
+            backbone,
+            display_sequence=bases(before) + backbone.display_sequence + bases(after),
+            display_qualities=(
+                None
+                if backbone.display_qualities is None
+                else [
+                    *qualities(before),
+                    *backbone.display_qualities,
+                    *qualities(after),
+                ]
+            ),
+        ),
+        len(before),
     )
 
 
@@ -319,6 +574,9 @@ def _select_multi_seed_member(
 
 def _build_seed_multi_member(
     seed_member_input: _ResolvedMultiMemberInput,
+    *,
+    offset: int,
+    backbone_length: int,
 ) -> _PlacedMultiMember:
     seed_oriented_qualities = oriented_qualities(
         seed_member_input.display_qualities,
@@ -334,6 +592,12 @@ def _build_seed_multi_member(
             oriented_qualities=seed_oriented_qualities,
         )
         for query_index, base in enumerate(seed_member_input.display_sequence)
+    )
+    after = backbone_length - offset - len(seed_column_cells)
+    seed_column_cells = (
+        (_gap_multi_projected_cell(),) * offset
+        + seed_column_cells
+        + (_gap_multi_projected_cell(),) * after
     )
     return _PlacedMultiMember(
         member=MultiAssemblyMember(

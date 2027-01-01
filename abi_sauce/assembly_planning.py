@@ -18,10 +18,10 @@ follows it (DNA prep, additive, well, run date) only describes the read, so
 are both sample ``SMP-AB3``.
 
 The engine follows the number of reads: two are joined pairwise, three or more
-are each aligned to the longest read (the multi-read engine). That engine
-leaves out a read that doesn't overlap the longest one, so each plan screens
-its reads against that read with shared 15-base words and names the reads that
-will likely be left out. The screen only warns; the engine decides.
+are joined wherever they overlap, as a primer walk's are (the multi-read engine).
+That engine leaves out a read that overlaps none of the others, so each plan
+links its reads by shared 15-base words and names the ones that will likely be
+left out. The screen only warns; the engine decides.
 """
 
 from __future__ import annotations
@@ -145,9 +145,7 @@ class PlannedAssembly:
     sample: str | None  # None for one assembly of every ticked read
     source_filenames: tuple[str, ...]
     engine_kind: AssemblyEngineKind
-    # The read the others are aligned to: the longest (multi-read engine).
-    anchor: str
-    # Reads that share no words with the anchor: likely left out.
+    # Reads that share too few words with the others: likely left out.
     apart: tuple[str, ...]
 
 
@@ -334,7 +332,7 @@ def anchor_read(
     kept: Mapping[str, str],
     mean_quality: Mapping[str, float] | None = None,
 ) -> str:
-    """The read the multi-read engine aligns the others to: the longest kept."""
+    """The read the multi-read engine starts from: the longest kept."""
     mean_quality = mean_quality or {}
     return min(
         reads,
@@ -354,14 +352,31 @@ def reads_apart(
     kept: Mapping[str, str],
     min_overlap: int = 25,
 ) -> tuple[str, ...]:
-    """Reads that share too few words with the anchor to overlap it."""
-    words = reference_words(kept[anchor])
+    """Reads that likely won't join the rest.
+
+    Reads join through each other, as a primer walk's do: what counts is the
+    largest group linked by shared words, and with a tie the ``anchor``'s.
+    """
     needed = overlap_words(min_overlap)
-    return tuple(
-        name
-        for name in reads
-        if name != anchor and shared_word_count(kept[name], words) < needed
-    )
+    words = {name: reference_words(kept[name]) for name in reads}
+    groups: list[set[str]] = []
+    left = [anchor, *(name for name in reads if name != anchor)]
+    while left:
+        group = {left.pop(0)}
+        frontier = list(group)
+        while frontier:
+            name = frontier.pop()
+            met = [
+                other
+                for other in left
+                if shared_word_count(kept[other], words[name]) >= needed
+            ]
+            group.update(met)
+            frontier += met
+            left = [other for other in left if other not in group]
+        groups.append(group)
+    joined = max(groups, key=len)
+    return tuple(name for name in reads if name not in joined)
 
 
 def _planned(
@@ -381,7 +396,6 @@ def _planned(
         sample=sample,
         source_filenames=tuple(reads),
         engine_kind=engine_kind,
-        anchor=anchor,
         apart=reads_apart(reads, anchor=anchor, kept=kept, min_overlap=min_overlap),
     )
 

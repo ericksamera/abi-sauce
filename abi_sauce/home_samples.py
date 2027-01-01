@@ -13,7 +13,7 @@ Before any job, a sample's problems are said in read terms:
 - a read that kept nothing after trimming, is short, or has no quality scores;
 - mixed peaks in one read, or in every read (two templates?);
 - reads that likely won't join: they share too few 15-base words with the
-  longest read, the screen the New assembly dialog runs
+  others, the screen the New assembly dialog runs
   (``assembly_planning.reads_apart``).
 
 Once there are jobs, what they found counts too: a sample whose assembly or
